@@ -19,9 +19,10 @@ use rustc_middle::ty::{
 };
 use rustc_hir::def_id::DefId;
 use rustc_span::{Span, Spanned};
-use rustc_target::callconv::{ArgAbi, FnAbi, PassMode};
-use rustc_target::spec::{HasTargetSpec, Target};
+use rustc_target::callconv::{ArgAbi, CastTarget, FnAbi, IndirectMode, PassMode};
+use rustc_target::spec::{HasTargetSpec, Os, Target};
 
+use crate::abi::{Assign, Loc};
 use crate::gmir::{self, *};
 
 /// A stack slot plus byte offset.
@@ -60,6 +61,22 @@ pub enum Rhs {
     S(S),
     I(i64),
 }
+
+/// An outgoing argument, before it is assigned to registers or the stack.
+#[derive(Copy, Clone)]
+enum Arg {
+    /// Slot, size and flags of a register-sized value.
+    Val(S, u64, u8),
+    /// A 128-bit integer.
+    Pair(S),
+    /// The value behind this pointer is copied to the stack: pointer, size, alignment.
+    ByVal(S, u64, u64),
+}
+
+/// One register's worth of a value: offset, size, flags. `PAIR` marks the low half of a 128-bit
+/// integer, whose high half follows.
+type Part = (u64, u64, u8);
+const PAIR: u8 = 0x80;
 
 #[derive(Copy, Clone)]
 enum Callee {
@@ -118,7 +135,8 @@ fn env<'tcx>() -> ty::TypingEnv<'tcx> {
 
 impl<'tcx> ModCx<'tcx> {
     pub fn new(tcx: TyCtxt<'tcx>) -> Self {
-        ModCx { tcx, m: Module::default(), names: Default::default(), allocs: Default::default(), todo: vec![] }
+        let m = Module { linux: tcx.sess.target.os == Os::Linux, ..Default::default() };
+        ModCx { tcx, m, names: Default::default(), allocs: Default::default(), todo: vec![] }
     }
 
     pub fn sym(&mut self, name: &str) -> u32 {
@@ -126,7 +144,7 @@ impl<'tcx> ModCx<'tcx> {
             return s;
         }
         let id = self.m.syms.len() as u32;
-        self.m.syms.push(Symbol { name: name.into(), linkage: Linkage::Import });
+        self.m.syms.push(Symbol { name: name.into(), linkage: Linkage::Import, tls: false });
         self.names.insert(name.into(), id);
         id
     }
@@ -158,10 +176,13 @@ impl<'tcx> ModCx<'tcx> {
         if attrs.import_linkage.is_some() {
             self.unsupported(span, "weak extern statics");
         }
-        if attrs.flags.contains(CodegenFnAttrFlags::THREAD_LOCAL) {
+        let tls = attrs.flags.contains(CodegenFnAttrFlags::THREAD_LOCAL);
+        if tls && !self.m.linux {
             self.unsupported(span, "thread-local statics");
         }
-        self.instance_sym(Instance::mono(self.tcx, def))
+        let s = self.instance_sym(Instance::mono(self.tcx, def));
+        self.m.syms[s as usize].tls = tls;
+        s
     }
 
     /// Symbol an allocation id refers to, or `None` for integer-like type ids.
@@ -217,6 +238,14 @@ impl<'tcx> ModCx<'tcx> {
             let alloc = self.tcx.global_alloc(id).unwrap_memory();
             self.define_data(sym, alloc.inner(), None, rustc_span::DUMMY_SP);
         }
+        if self.m.linux {
+            // Symbols visible outside this unit may end up in a shared library.
+            for o in &mut self.m.ops {
+                if o.op == op::SYMADDR && o.cc == access::DIRECT && self.m.syms[o.c as usize].linkage != Linkage::Local {
+                    o.cc = access::GOT;
+                }
+            }
+        }
         self.m
     }
 
@@ -232,7 +261,8 @@ impl<'tcx> ModCx<'tcx> {
     /// Allocator shim entry: forwards `nargs` integer arguments to `to`.
     pub fn forward(&mut self, from: &str, to: &str, nargs: usize, ret: bool) {
         self.synth(from, |r| {
-            let slots: Vec<S> = (0..nargs).map(|i| r.param(i, 8, false)).collect();
+            let mut abi = r.assign();
+            let slots: Vec<S> = (0..nargs).map(|_| r.param(&mut abi, 8, false)).collect();
             let c = r.cx.sym(to);
             let out = r.call_c(Callee::Sym(c), &slots, ret);
             if let Some(o) = out {
@@ -249,8 +279,9 @@ impl<'tcx> ModCx<'tcx> {
     /// The C `main`, which calls `std::rt::lang_start(main, argc, argv, sigpipe)`.
     pub fn entry(&mut self, name: &str, start: Instance<'tcx>, user_main: Instance<'tcx>, sigpipe: u8) {
         self.synth(name, |r| {
-            let argc32 = r.param(0, 4, false);
-            let argv = r.param(1, 8, false);
+            let mut abi = r.assign();
+            let argc32 = r.param(&mut abi, 4, false);
+            let argv = r.param(&mut abi, 8, false);
             let argc = r.ext(argc32, 4, 8, true);
             let ms = r.cx.instance_sym(user_main);
             let mainp = r.symaddr(ms, 0);
@@ -303,8 +334,12 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
         // symbol unconditionally would leave an unused undefined symbol for no_std programs.
         let bytes: u64 = m.locals[m.funcs[self.fidx].local_start as usize..]
             .iter().map(|l| l.size as u64 + l.align as u64).sum::<u64>() + m.funcs[self.fidx].out_area as u64;
-        let probe = if bytes >= 4000 { self.cx.sym("__chkstk") } else { 0 };
-        self.cx.m.ops[start].a = probe;
+        if self.cx.m.linux {
+            self.cx.m.ops[start].cc = 1;
+        } else {
+            let probe = if bytes >= 4000 { self.cx.sym("__chkstk") } else { 0 };
+            self.cx.m.ops[start].a = probe;
+        }
     }
 
     pub fn op(&mut self, o: Op) {
@@ -423,24 +458,80 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
             self.op(Op { op: op::COPY, dst: d.0, doff: d.1, a: s.0, aoff: s.1, c: size as u32, ..Default::default() });
         }
     }
-    fn param(&mut self, i: usize, w: u64, float: bool) -> S {
+    fn assign(&self) -> Assign {
+        Assign::new(self.cx.m.linux)
+    }
+    fn param(&mut self, abi: &mut Assign, w: u64, float: bool) -> S {
         let d = self.tmp(w);
-        self.op(Op { op: op::PARAM, w: w as u8, cc: i as u8, f: if float { F_FLOAT } else { 0 }, dst: d.0, ..Default::default() });
+        let l = abi.next(w, float);
+        self.param_to(d, w, l);
         d
     }
+    fn param_to(&mut self, d: S, w: u64, l: Loc) {
+        let o = Op { op: op::PARAM, w: w as u8, dst: d.0, doff: d.1, ..Default::default() };
+        self.op(match l {
+            Loc::Gpr(r) => Op { cc: r, ..o },
+            Loc::Xmm(r) => Op { cc: r, f: F_FLOAT, ..o },
+            // Above the saved rbp and the return address.
+            Loc::Stack(at) => Op { c: at + 16, f: F_STACK, ..o },
+        });
+    }
 
-    /// Loads arguments and calls. Each entry is (slot, width, flags) in ABI position order.
-    fn call_raw(&mut self, callee: Callee, args: &[(S, u64, u8)]) {
-        if args.len() > 255 {
-            self.cx.tcx.dcx().fatal("rustc_codegen_gpu: more than 255 call arguments");
+    fn call_raw(&mut self, callee: Callee, args: &[Arg]) {
+        self.call_with(callee, args, false)
+    }
+
+    /// Loads arguments and calls.
+    fn call_with(&mut self, callee: Callee, args: &[Arg], variadic: bool) {
+        let mut abi = self.assign();
+        let (mut regs, mut stack) = (vec![], vec![]);
+        for &a in args {
+            let mut put = |s: S, w: u64, f: u8, l: Loc| {
+                let o = Op { op: op::ARG, w: w as u8, f: f & F_SIGNED, a: s.0, aoff: s.1, ..Default::default() };
+                match l {
+                    Loc::Gpr(r) => regs.push(Op { cc: r, ..o }),
+                    Loc::Xmm(r) => regs.push(Op { cc: r, f: F_FLOAT, ..o }),
+                    Loc::Stack(at) => stack.push(Op { c: at, f: o.f | F_STACK, ..o }),
+                }
+            };
+            match a {
+                Arg::Val(s, w, f) => {
+                    let l = abi.next(w, f & F_FLOAT != 0);
+                    put(s, w, f, l);
+                    if variadic && !self.cx.m.linux && let Loc::Xmm(i) = l {
+                        // Win64 variadic callees read floats from the integer registers.
+                        put(s, w, 0, Loc::Gpr([1, 2, 8, 9][i as usize]));
+                    }
+                }
+                Arg::Pair(s) => {
+                    let [lo, hi] = abi.pair();
+                    put(s, 8, 0, lo);
+                    put((s.0, s.1 + 8), 8, 0, hi);
+                }
+                Arg::ByVal(p, size, align) => {
+                    let c = abi.stack_offset(size, align);
+                    let d = self.tmp(8);
+                    self.op(Op { op: op::LEA, f: F_STACK, cc: 1, c, dst: d.0, ..Default::default() });
+                    if size <= INLINE_COPY {
+                        let t = self.load(p, 0, size);
+                        self.store(d, 0, t, size);
+                    } else {
+                        // Uses registers only, so it cannot disturb the outgoing stack area.
+                        let n = self.konst(size as u128, 8);
+                        self.call_lib("memcpy", &[d, p, n], false);
+                    }
+                }
+            }
         }
         // Stack arguments go first: loading them uses rax, never an argument register.
-        for (i, &(s, w, f)) in args.iter().enumerate().rev() {
-            self.op(Op { op: op::ARG, w: w as u8, cc: i as u8, f, a: s.0, aoff: s.1, ..Default::default() });
+        for o in stack.into_iter().chain(regs) {
+            self.op(o);
         }
-        let out = (args.len().max(4) * 8) as u32;
+        if variadic && self.cx.m.linux {
+            self.op(Op { op: op::SETAL, c: abi.floats as u32, ..Default::default() });
+        }
         let f = &mut self.cx.m.funcs[self.fidx];
-        f.out_area = f.out_area.max(out);
+        f.out_area = f.out_area.max(abi.area());
         self.op(match callee {
             Callee::Sym(c) => Op { op: op::CALL, c, ..Default::default() },
             Callee::Ptr(p) => Op { op: op::CALLP, a: p.0, aoff: p.1, ..Default::default() },
@@ -451,7 +542,7 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
     }
     /// Call taking and returning only pointer-sized integers.
     fn call_c(&mut self, callee: Callee, args: &[S], ret: bool) -> Option<S> {
-        let a: Vec<_> = args.iter().map(|&s| (s, 8, 0)).collect();
+        let a: Vec<_> = args.iter().map(|&s| Arg::Val(s, 8, 0)).collect();
         self.call_raw(callee, &a);
         ret.then(|| {
             let d = self.tmp(8);
@@ -863,9 +954,8 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         else if matches!(s.primitive(), Primitive::Int(_, rustc_abi::Signedness::Signed)) { F_SIGNED }
         else { 0 }
     }
-    /// Register-sized parts of a directly passed value: (offset, size, flags). 128-bit integers
-    /// take two consecutive integer positions, matching LLVM on this target.
-    fn scalar_parts(&mut self, l: TyAndLayout<'tcx>) -> Vec<(u64, u64, u8)> {
+    /// Register-sized parts of a directly passed value.
+    fn scalar_parts(&mut self, l: TyAndLayout<'tcx>) -> Vec<Part> {
         let c = &*self.r.cx;
         let scalars = match l.backend_repr {
             BackendRepr::Scalar(a) => vec![(0, a)],
@@ -880,7 +970,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         for (off, s) in scalars {
             let (size, f) = (s.size(c).bytes(), self.scalar_flags(s));
             if size == 16 && f & F_FLOAT == 0 {
-                out.extend([(off, 8, 0), (off + 8, 8, 0)]);
+                out.extend([(off, 8, PAIR), (off + 8, 8, 0)]);
             } else {
                 out.push((off, size, f));
             }
@@ -888,9 +978,65 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         out
     }
 
+    /// Register-sized parts of a value passed as the registers in `cast`. Integer parts are always
+    /// 8 bytes, so the value must be in a slot padded to a multiple of that.
+    fn cast_parts(&mut self, cast: &CastTarget) -> Vec<Part> {
+        let part = |off, r: rustc_abi::Reg| (off, r.size.bytes(), if r.kind == rustc_abi::RegKind::Integer { 0 } else { F_FLOAT });
+        let (mut out, mut off) = (vec![], 0);
+        for &r in &cast.prefix {
+            out.push(part(off, r));
+            off += r.size.bytes();
+        }
+        off = cast.rest_offset.map_or(off, |o| o.bytes());
+        let (unit, end) = (cast.rest.unit, off + cast.rest.total.bytes());
+        while off < end {
+            let p = part(off, unit);
+            if p.2 == 0 {
+                out.push((off, 8, 0));
+                off += 8;
+            } else {
+                out.push(p);
+                off += p.1;
+            }
+        }
+        for p in &mut out {
+            if p.2 == 0 {
+                p.1 = 8;
+            } else if !matches!(p.1, 4 | 8 | 16) {
+                self.unsup("passing vectors larger than 128 bits by value");
+                return vec![];
+            }
+        }
+        out
+    }
+
+    /// Copies a value to a slot that `cast_parts` can be read from.
+    fn cast_slot(&mut self, l: TyAndLayout<'tcx>, parts: &[Part]) -> u32 {
+        let end = parts.iter().map(|p| p.0 + p.1).max().unwrap_or(0);
+        self.slot(l.size.bytes().max(end).next_multiple_of(8), 16)
+    }
+
     /// Win64 passes 128-bit vectors by reference even when rustc calls them direct.
-    fn by_ref_vector(l: TyAndLayout<'tcx>) -> bool {
-        matches!(l.backend_repr, BackendRepr::SimdVector { .. }) && l.size.bytes() == 16
+    fn by_ref_vector(&self, l: TyAndLayout<'tcx>) -> bool {
+        !self.r.cx.m.linux && matches!(l.backend_repr, BackendRepr::SimdVector { .. }) && l.size.bytes() == 16
+    }
+
+    fn set_ret(&mut self, parts: &[Part], s: impl Fn(&mut Self, Part) -> S) {
+        let (mut ints, mut floats) = (0, 0);
+        for &p in parts {
+            let v = s(self, p);
+            let reg = if p.2 & F_FLOAT != 0 { &mut floats } else { &mut ints };
+            self.r.op(Op { op: op::RETSET, w: p.1 as u8, cc: *reg, f: p.2 & !PAIR, a: v.0, aoff: v.1, ..Default::default() });
+            *reg += 1;
+        }
+    }
+    fn get_ret(&mut self, parts: &[Part], t: u32) {
+        let (mut ints, mut floats) = (0, 0);
+        for &(off, w, f) in parts {
+            let reg = if f & F_FLOAT != 0 { &mut floats } else { &mut ints };
+            self.r.retget((t, off as u32), w, *reg, f & F_FLOAT);
+            *reg += 1;
+        }
     }
 
     /// Returns false if the function can never be entered.
@@ -909,10 +1055,9 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             }
         }
         // All incoming registers are saved first; anything else could clobber them.
-        let mut n = 0;
+        let mut n = self.assign();
         if matches!(abi.ret.mode, PassMode::Indirect { .. }) {
-            self.ret_ptr = Some(self.param(0, 8, false));
-            n = 1;
+            self.ret_ptr = Some(self.param(&mut n, 8, false));
         }
         let mut deferred = vec![];
         let mut incoming = vec![];
@@ -961,45 +1106,60 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         true
     }
 
-    fn receive(&mut self, a: &ArgAbi<'tcx, Ty<'tcx>>, n: &mut usize, later: &mut Vec<(S, S, u64)>) -> Place<'tcx> {
+    fn receive_parts(&mut self, n: &mut Assign, t: u32, parts: &[Part]) {
+        let mut hi = None;
+        for &(off, w, f) in parts {
+            let l = match hi.take() {
+                Some(l) => l,
+                None if f & PAIR != 0 => {
+                    let [lo, h] = n.pair();
+                    hi = Some(h);
+                    lo
+                }
+                None => n.next(w, f & F_FLOAT != 0),
+            };
+            self.param_to((t, off as u32), w, l);
+        }
+    }
+
+    fn receive(&mut self, a: &ArgAbi<'tcx, Ty<'tcx>>, n: &mut Assign, later: &mut Vec<(S, S, u64)>) -> Place<'tcx> {
         let l = a.layout;
         match &a.mode {
             PassMode::Ignore => self.stack(l),
-            PassMode::Direct(_) if Self::by_ref_vector(l) => {
-                let ptr = self.param(*n, 8, false);
-                *n += 1;
+            PassMode::Direct(_) if self.by_ref_vector(l) => {
+                let ptr = self.param(n, 8, false);
                 Place { base: Base::Ptr(ptr), off: 0, meta: None, layout: l }
             }
             PassMode::Direct(_) | PassMode::Pair(..) => {
                 let p = self.stack(l);
                 let Base::Slot(s) = p.base else { unreachable!() };
-                for (off, w, f) in self.scalar_parts(l) {
-                    self.op(Op { op: op::PARAM, w: w as u8, cc: *n as u8, f: f & F_FLOAT, dst: s, doff: off as u32, ..Default::default() });
-                    *n += 1;
-                }
+                let parts = self.scalar_parts(l);
+                self.receive_parts(n, s, &parts);
                 p
             }
-            PassMode::Cast { .. } => {
-                let size = l.size.bytes();
-                let t = self.slot(size.next_multiple_of(8), 8);
-                for i in 0..size.div_ceil(8) {
-                    self.op(Op { op: op::PARAM, w: 8, cc: *n as u8, dst: t, doff: 8 * i as u32, ..Default::default() });
-                    *n += 1;
-                }
+            PassMode::Cast { cast, .. } => {
+                let parts = self.cast_parts(cast);
+                let t = self.cast_slot(l, &parts);
+                self.receive_parts(n, t, &parts);
                 let p = self.stack(l);
                 let Base::Slot(s) = p.base else { unreachable!() };
-                later.push(((s, 0), (t, 0), size));
+                later.push(((s, 0), (t, 0), l.size.bytes()));
                 p
             }
+            PassMode::Indirect { attrs, mode: IndirectMode::OnStack, .. } => {
+                let align = attrs.pointee_align.unwrap_or(l.align).bytes();
+                let c = n.stack_offset(l.size.bytes(), align) + 16;
+                let ptr = self.tmp(8);
+                self.op(Op { op: op::LEA, f: F_STACK, c, dst: ptr.0, ..Default::default() });
+                Place { base: Base::Ptr(ptr), off: 0, meta: None, layout: l }
+            }
             PassMode::Indirect { .. } => {
-                let ptr = self.param(*n, 8, false);
-                *n += 1;
+                let ptr = self.param(n, 8, false);
                 Place { base: Base::Ptr(ptr), off: 0, meta: None, layout: l }
             }
             PassMode::IndirectUnsized { .. } => {
-                let ptr = self.param(*n, 8, false);
-                let meta = self.param(*n + 1, 8, false);
-                *n += 2;
+                let ptr = self.param(n, 8, false);
+                let meta = self.param(n, 8, false);
                 Place { base: Base::Ptr(ptr), off: 0, meta: Some(meta), layout: l }
             }
         }
@@ -1010,30 +1170,20 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         match &self.abi.ret.mode {
             PassMode::Ignore => {}
             PassMode::Indirect { .. } | PassMode::IndirectUnsized { .. } => {
-                let p = self.ret_ptr.unwrap(); // Win64 returns the pointer in rax
+                let p = self.ret_ptr.unwrap(); // both conventions return the pointer in rax
                 self.op(Op { op: op::RETSET, w: 8, a: p.0, aoff: p.1, ..Default::default() });
             }
             PassMode::Direct(_) | PassMode::Pair(..) => {
-                let (mut ints, mut floats) = (0, 0);
-                for (off, w, f) in self.scalar_parts(v.layout) {
-                    let s = self.part(v, off, w);
-                    let reg = if f & F_FLOAT != 0 { &mut floats } else { &mut ints };
-                    self.r.op(Op { op: op::RETSET, w: w as u8, cc: *reg, f, a: s.0, aoff: s.1, ..Default::default() });
-                    *reg += 1;
-                }
+                let parts = self.scalar_parts(v.layout);
+                self.set_ret(&parts, |fx, p| fx.part(v, p.0, p.1));
             }
             PassMode::Cast { cast, .. } => {
+                let parts = self.cast_parts(cast);
+                let t = self.cast_slot(v.layout, &parts);
                 let size = v.layout.size.bytes();
-                let t = self.slot(size.next_multiple_of(8), 16);
                 let s = self.part(v, 0, size);
                 self.copy((t, 0), s, size);
-                if cast.rest.unit.size.bytes() == 16 && cast.rest.unit.kind != rustc_abi::RegKind::Integer {
-                    self.op(Op { op: op::RETSET, w: 16, a: t, ..Default::default() });
-                } else {
-                    for i in 0..size.div_ceil(8) {
-                        self.op(Op { op: op::RETSET, w: 8, cc: i as u8, a: t, aoff: 8 * i as u32, ..Default::default() });
-                    }
-                }
+                self.set_ret(&parts, |_, p| (t, p.0 as u32));
             }
         }
         self.op(Op { op: op::RET, ..Default::default() });
@@ -1042,7 +1192,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
     // --- calls ---
 
     fn call_abi(&mut self, callee: Callee, abi: &FnAbi<'tcx, Ty<'tcx>>, args: &[V<'tcx>], self_ptr: Option<S>, dest: Place<'tcx>) {
-        let mut out: Vec<(S, u64, u8)> = vec![];
+        let mut out: Vec<Arg> = vec![];
         let mut dest = dest;
         if let Base::Ptr(p) = dest.base {
             // The callee may change the variable this pointer came from.
@@ -1050,75 +1200,73 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             self.copy(c, p, 8);
             dest.base = Base::Ptr(c);
         }
+        let ptr = |s| Arg::Val(s, 8, 0);
         if matches!(abi.ret.mode, PassMode::Indirect { .. }) {
-            out.push((self.addr(dest), 8, 0));
+            out.push(ptr(self.addr(dest)));
         }
         for (i, (&v, a)) in args.iter().zip(&abi.args).enumerate() {
             if i == 0 && let Some(p) = self_ptr {
-                out.push((p, 8, 0));
+                out.push(ptr(p));
                 continue;
             }
             let size = v.layout.size.bytes();
             match &a.mode {
                 PassMode::Ignore => {}
-                PassMode::Direct(_) if Self::by_ref_vector(a.layout) => {
+                PassMode::Direct(_) if self.by_ref_vector(a.layout) => {
                     let t = self.stack(v.layout);
                     self.write(t, v);
-                    out.push((self.addr(t), 8, 0));
+                    out.push(ptr(self.addr(t)));
                 }
                 PassMode::Direct(_) | PassMode::Pair(..) => {
-                    for (off, w, f) in self.scalar_parts(a.layout) {
-                        out.push((self.part(v, off, w), w, f));
+                    let mut parts = self.scalar_parts(a.layout).into_iter();
+                    while let Some((off, w, f)) = parts.next() {
+                        if f & PAIR != 0 {
+                            parts.next();
+                            out.push(Arg::Pair(self.part(v, off, 16)));
+                        } else {
+                            out.push(Arg::Val(self.part(v, off, w), w, f));
+                        }
                     }
                 }
-                PassMode::Cast { .. } => {
-                    let t = self.slot(size.next_multiple_of(8), 8);
+                PassMode::Cast { cast, .. } => {
+                    let parts = self.cast_parts(cast);
+                    let t = self.cast_slot(v.layout, &parts);
                     let s = self.part(v, 0, size);
                     self.copy((t, 0), s, size);
-                    for i in 0..size.div_ceil(8) {
-                        out.push(((t, 8 * i as u32), 8, 0));
-                    }
+                    out.extend(parts.iter().map(|&(off, w, f)| Arg::Val((t, off as u32), w, f)));
                 }
-                PassMode::Indirect { .. } => {
+                PassMode::Indirect { attrs, mode, .. } => {
                     let t = self.stack(v.layout);
                     self.write(t, v);
-                    out.push((self.addr(t), 8, 0));
+                    let p = self.addr(t);
+                    out.push(if *mode == IndirectMode::OnStack {
+                        Arg::ByVal(p, size, attrs.pointee_align.unwrap_or(a.layout.align).bytes())
+                    } else {
+                        ptr(p)
+                    });
                 }
                 PassMode::IndirectUnsized { .. } => {
                     let Kind::Mem(p) = v.k else { unreachable!() };
-                    out.push((self.addr(p), 8, 0));
-                    out.push((p.meta.unwrap(), 8, 0));
+                    out.push(ptr(self.addr(p)));
+                    out.push(ptr(p.meta.unwrap()));
                 }
             }
         }
-        if abi.c_variadic && out.iter().any(|a| a.2 & F_FLOAT != 0) {
-            self.unsup("passing floats to C-variadic functions");
-        }
-        self.call_raw(callee, &out);
+        self.call_with(callee, &out, abi.c_variadic);
         match &abi.ret.mode {
             PassMode::Ignore | PassMode::Indirect { .. } | PassMode::IndirectUnsized { .. } => {}
             PassMode::Direct(_) | PassMode::Pair(..) => {
                 let t = self.stack(abi.ret.layout);
                 let Base::Slot(ts) = t.base else { unreachable!() };
-                let (mut ints, mut floats) = (0, 0);
-                for (off, w, f) in self.scalar_parts(abi.ret.layout) {
-                    let reg = if f & F_FLOAT != 0 { &mut floats } else { &mut ints };
-                    self.r.retget((ts, off as u32), w, *reg, f & F_FLOAT);
-                    *reg += 1;
-                }
+                let parts = self.scalar_parts(abi.ret.layout);
+                self.get_ret(&parts, ts);
                 let v = self.read(t);
                 self.write(dest, v);
             }
             PassMode::Cast { cast, .. } => {
-                let size = abi.ret.layout.size.bytes();
-                let t = self.slot(size.next_multiple_of(8), 16);
-                if cast.rest.unit.size.bytes() == 16 && cast.rest.unit.kind != rustc_abi::RegKind::Integer {
-                    self.retget((t, 0), 16, 0, 0);
-                } else {
-                    for i in 0..size.div_ceil(8) {
-                        self.retget((t, 8 * i as u32), 8, i as u8, 0);
-                    }
-                }
+                let parts = self.cast_parts(cast);
+                let t = self.cast_slot(abi.ret.layout, &parts);
+                self.get_ret(&parts, t);
                 let v = self.val((t, 0), abi.ret.layout);
                 self.write(dest, v);
             }
@@ -1384,7 +1532,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 {
                     let v = self.operand(value);
                     let s = self.scalar(v);
-                    self.op(Op { op: op::ARG, w: 4, a: s.0, aoff: s.1, ..Default::default() });
+                    self.op(Op { op: op::ARG, w: 4, cc: 1, a: s.0, aoff: s.1, ..Default::default() });
                     self.op(Op { op: op::TRAP, cc: 1, ..Default::default() });
                 } else {
                     self.unsup("inline assembly");
@@ -1448,6 +1596,11 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                     let i = Instance { def: InstanceKind::Shim(ShimKind::ThreadLocal(*def)), args: ty::GenericArgs::empty() };
                     let c = self.r.cx.instance_sym(i);
                     let p = self.call_c(Callee::Sym(c), &[], true).unwrap();
+                    self.write_s(d, p);
+                } else if self.r.cx.m.linux {
+                    let c = self.r.cx.static_sym(*def, self.span);
+                    let p = self.tmp(8);
+                    self.op(Op { op: op::SYMADDR, cc: access::TLS, dst: p.0, c, ..Default::default() });
                     self.write_s(d, p);
                 } else {
                     self.unsup("thread-local statics");
@@ -1600,7 +1753,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             let (x, y) = (self.scalar(a), self.scalar(b));
             if o == BinOp::Rem {
                 let c = self.r.cx.sym(if fw == 4 { "fmodf" } else { "fmod" });
-                self.call_raw(Callee::Sym(c), &[(x, fw, F_FLOAT), (y, fw, F_FLOAT)]);
+                self.call_raw(Callee::Sym(c), &[Arg::Val(x, fw, F_FLOAT), Arg::Val(y, fw, F_FLOAT)]);
                 let t = self.tmp(fw);
                 self.retget(t, fw, 0, F_FLOAT);
                 return self.write_s(d, t);
@@ -1722,8 +1875,19 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         (d, (d.0, w as u32))
     }
 
-    /// 128-bit runtime call: operands by pointer, result in xmm0.
+    /// 128-bit runtime call. Win64 takes operands by pointer and returns in xmm0.
     fn call128(&mut self, name: &str, x: S, y: S, ovf: Option<S>) -> S {
+        if self.r.cx.m.linux {
+            let mut args = vec![Arg::Pair(x), Arg::Pair(y)];
+            if let Some(o) = ovf {
+                args.push(Arg::Val(self.lea(o), 8, 0));
+            }
+            let c = self.r.cx.sym(name);
+            self.call_raw(Callee::Sym(c), &args);
+            let t = self.tmp(16);
+            self.get_ret(&[(0, 8, 0), (8, 8, 0)], t.0);
+            return t;
+        }
         // The callee may assume 16-byte alignment and may overwrite its arguments.
         let (a, b) = (self.tmp(16), self.tmp(16));
         self.copy(a, x, 16);

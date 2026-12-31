@@ -19,8 +19,10 @@ extern crate rustc_target;
 #[allow(unused_extern_crates)]
 extern crate rustc_driver;
 
+mod abi;
 mod coff;
 mod driver;
+mod elf;
 mod gmir;
 mod gpu;
 mod lower;
@@ -47,8 +49,8 @@ impl CodegenBackend for GpuBackend {
     }
 
     fn init(&mut self, sess: &EarlySession) -> (CodegenBackendInit, TargetConfig) {
-        if sess.target.arch != Arch::X86_64 || sess.target.os != Os::Windows {
-            sess.dcx().fatal("rustc_codegen_gpu only supports x86_64 Windows targets for now");
+        if sess.target.arch != Arch::X86_64 || !matches!(sess.target.os, Os::Windows | Os::Linux) {
+            sess.dcx().fatal("rustc_codegen_gpu only supports x86_64 Windows and Linux targets for now");
         }
         let init = CodegenBackendInit {
             backend_target_features: vec![],

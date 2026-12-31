@@ -29,7 +29,7 @@ use rustc_symbol_mangling::mangle_internal_symbol;
 
 use crate::gmir::{Linkage, Module};
 use crate::lower::{ModCx, lower_fn};
-use crate::{coff, gpu};
+use crate::{coff, elf, gpu};
 
 #[derive(Copy, Clone)]
 pub struct GpuDriver;
@@ -139,7 +139,8 @@ impl WriteBackendMethods for GpuDriver {
         let m = &module.module_llvm;
         let path = cgcx.output_filenames.temp_path_for_cgu(OutputType::Object, &module.name);
         let res = gpu::compile(m)
-            .and_then(|code| std::fs::write(&path, coff::write(m, &code)).map_err(|e| format!("{}: {e}", path.display())));
+            .map(|code| if m.linux { elf::write(m, &code) } else { coff::write(m, &code) })
+            .and_then(|obj| std::fs::write(&path, obj).map_err(|e| format!("{}: {e}", path.display())));
         if let Err(e) = res {
             dcx.handle().fatal(format!("GPU code generation failed: {e}"));
         }

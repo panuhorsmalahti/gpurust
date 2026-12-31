@@ -13,7 +13,7 @@ extern "C" __global__ void k_size(const Op* ops, const Func* funcs, const u32* o
                                   u32* size, u32* rels) {
     u32 i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    Enc e = {nullptr, 0, 0, 0, 0};
+    Enc e = {nullptr, 0, 0, 0, 0, 0};
     Frame fr = {off, funcs, nullptr};
     encode(e, ops[i], i, fr);
     size[i] = e.n;
@@ -57,8 +57,8 @@ extern "C" __global__ void k_emit(const Op* ops, const Func* funcs, const u32* o
                                   const u32* op_off, const u32* rel_idx, u8* code, Reloc* relocs) {
     u32 i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    Enc e = {code + op_off[i], 0, 0, 0, 0};
+    Enc e = {code + op_off[i], 0, 0, 0, 0, 0};
     Frame fr = {off, funcs, op_off};
     encode(e, ops[i], i, fr);
-    if (e.rel_cnt) { Reloc r = {op_off[i] + e.rel_off, e.rel_sym}; relocs[rel_idx[i]] = r; }
+    if (e.rel_cnt) { Reloc r = {op_off[i] + e.rel_off, e.rel_sym, e.rel_kind}; relocs[rel_idx[i]] = r; }
 }

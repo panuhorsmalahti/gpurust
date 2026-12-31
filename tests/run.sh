@@ -3,7 +3,7 @@
 # stdout, stderr and exit code. Usage: tests/run.sh [name...]   (JOBS=n limits parallelism, FLAGS adds rustc flags)
 cd "$(dirname "$0")/.." || exit 1
 export ROOT=$PWD OUT=${OUT:-$PWD/target/run-tests}
-export BACKEND=$(cygpath -m "$ROOT/target/debug/rustc_codegen_gpu.dll")
+source tests/backend.sh
 mkdir -p "$OUT"
 one() {
     n=$1; src=tests/run/$n.rs; o=$OUT/$n; mkdir -p "$o"

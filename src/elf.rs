@@ -1,0 +1,173 @@
+//! Minimal x86-64 ELF object writer.
+use std::collections::BTreeMap;
+
+use crate::gmir::*;
+
+const PROGBITS: u32 = 1;
+const SYMTAB: u32 = 2;
+const STRTAB: u32 = 3;
+const RELA: u32 = 4;
+const W: u64 = 1;
+const A: u64 = 2;
+const X: u64 = 4;
+const INFO_LINK: u64 = 0x40;
+const TLS: u64 = 0x400;
+
+const R_64: u64 = 1;
+const R_PC32: u64 = 2;
+const R_PLT32: u64 = 4;
+const R_GOTTPOFF: u64 = 22;
+const R_REX_GOTPCRELX: u64 = 42;
+
+#[derive(Default)]
+struct Section {
+    name: String,
+    ty: u32,
+    flags: u64,
+    align: u64,
+    entsize: u64,
+    link: u32,
+    info: u32,
+    bytes: Vec<u8>,
+    /// (offset, symbol, type, addend)
+    relocs: Vec<(u64, u32, u64, i64)>,
+}
+
+fn section_type(name: &str) -> u32 {
+    match name.split('.').nth(1) {
+        Some("init_array") => 14,
+        Some("fini_array") => 15,
+        Some("preinit_array") => 16,
+        Some("note") => 7,
+        _ => PROGBITS,
+    }
+}
+
+pub fn write(m: &Module, code: &Code) -> Vec<u8> {
+    let mut secs = vec![
+        Section::default(),
+        Section { name: ".text".into(), ty: PROGBITS, flags: A | X, align: 16, bytes: code.bytes.clone(), ..Default::default() },
+        // Without this section the linker would make the stack executable.
+        Section { name: ".note.GNU-stack".into(), ty: PROGBITS, align: 1, ..Default::default() },
+    ];
+    for r in &code.relocs {
+        let at = r.off as usize;
+        let (ty, addend) = match r.kind {
+            REL_PC => (R_PC32, i32::from_le_bytes(code.bytes[at..at + 4].try_into().unwrap()) as i64),
+            REL_CALL => (R_PLT32, 0),
+            REL_GOT => (R_REX_GOTPCRELX, 0),
+            REL_TPOFF => (R_GOTTPOFF, 0),
+            k => unreachable!("relocation kind {k}"),
+        };
+        // ELF measures from the start of the 4-byte field, the CPU from its end.
+        secs[1].relocs.push((at as u64, r.sym, ty, addend - 4));
+    }
+
+    // Where each defined symbol lives: (section, offset, size).
+    let mut defs: Vec<Option<(u16, u64, u64, u8)>> = vec![None; m.syms.len()];
+    let ends = code.func_offsets.iter().skip(1).copied().chain([code.bytes.len() as u32]);
+    for ((&s, &o), end) in m.func_syms.iter().zip(&code.func_offsets).zip(ends) {
+        defs[s as usize] = Some((1, o as u64, (end - o) as u64, 2));
+    }
+    let mut by_name: BTreeMap<(String, u64), usize> = BTreeMap::new();
+    for d in &m.data {
+        let tls = m.syms[d.sym as usize].tls;
+        // Pointers are filled in at load time, so constants containing them must start writable.
+        let relro = !d.writable && !d.relocs.is_empty();
+        let default = if tls { ".tdata" } else if d.writable { ".data" } else if relro { ".data.rel.ro" } else { ".rodata" };
+        let name = d.section.clone().unwrap_or(default.into());
+        let ty = section_type(&name);
+        let flags = A | if d.writable || relro || tls || (14..=16).contains(&ty) { W } else { 0 } | if tls { TLS } else { 0 };
+        let i = *by_name.entry((name.clone(), flags)).or_insert_with(|| {
+            secs.push(Section { name, ty, flags, align: 1, ..Default::default() });
+            secs.len() - 1
+        });
+        let s = &mut secs[i];
+        s.align = s.align.max(d.align as u64);
+        let at = s.bytes.len().next_multiple_of(d.align.max(1) as usize);
+        s.bytes.resize(at, 0);
+        s.bytes.extend_from_slice(&d.bytes);
+        for &(o, t) in &d.relocs {
+            let addend = i64::from_le_bytes(d.bytes[o as usize..o as usize + 8].try_into().unwrap());
+            s.relocs.push(((at + o as usize) as u64, t, R_64, addend));
+        }
+        defs[d.sym as usize] = Some((i as u16, at as u64, d.bytes.len() as u64, if tls { 6 } else { 1 }));
+    }
+
+    // Local symbols must come first in the table.
+    let mut strtab = vec![0u8];
+    let mut symtab = vec![0u8; 24];
+    let mut index = vec![0u64; m.syms.len()];
+    let is_local = |i: usize| m.syms[i].linkage == Linkage::Local;
+    let mut order: Vec<usize> = (0..m.syms.len()).collect();
+    order.sort_by_key(|&i| !is_local(i));
+    let first_global = 1 + order.iter().filter(|&&i| is_local(i)).count() as u32;
+    for (n, &i) in order.iter().enumerate() {
+        index[i] = n as u64 + 1;
+        let (sec, off, size, ty) = defs[i].unwrap_or((0, 0, 0, if m.syms[i].tls { 6 } else { 0 }));
+        symtab.extend_from_slice(&(strtab.len() as u32).to_le_bytes());
+        symtab.push(if is_local(i) { 0 } else { 0x10 } | ty);
+        symtab.push(0);
+        symtab.extend_from_slice(&sec.to_le_bytes());
+        symtab.extend_from_slice(&off.to_le_bytes());
+        symtab.extend_from_slice(&size.to_le_bytes());
+        strtab.extend_from_slice(m.syms[i].name.as_bytes());
+        strtab.push(0);
+    }
+
+    let content = secs.len();
+    let symtab_at = (content + secs.iter().filter(|s| !s.relocs.is_empty()).count()) as u32;
+    for i in 0..content {
+        if secs[i].relocs.is_empty() {
+            continue;
+        }
+        let mut bytes = vec![];
+        for &(off, sym, ty, addend) in &secs[i].relocs {
+            bytes.extend_from_slice(&off.to_le_bytes());
+            bytes.extend_from_slice(&(index[sym as usize] << 32 | ty).to_le_bytes());
+            bytes.extend_from_slice(&addend.to_le_bytes());
+        }
+        let name = format!(".rela{}", secs[i].name);
+        secs.push(Section { name, ty: RELA, flags: INFO_LINK, align: 8, entsize: 24, link: symtab_at, info: i as u32, bytes, ..Default::default() });
+    }
+    secs.push(Section { name: ".symtab".into(), ty: SYMTAB, align: 8, entsize: 24, link: symtab_at + 1, info: first_global, bytes: symtab, ..Default::default() });
+    secs.push(Section { name: ".strtab".into(), ty: STRTAB, align: 1, bytes: strtab, ..Default::default() });
+    let mut names = vec![0u8];
+    let mut name_at: Vec<u32> = vec![];
+    secs.push(Section { name: ".shstrtab".into(), ty: STRTAB, align: 1, ..Default::default() });
+    for s in &secs {
+        name_at.push(if s.name.is_empty() { 0 } else { names.len() as u32 });
+        names.extend_from_slice(s.name.as_bytes());
+        names.push(0);
+    }
+    secs.last_mut().unwrap().bytes = names;
+
+    let mut out = vec![0u8; 64];
+    let mut offsets = vec![];
+    for s in &secs {
+        out.resize(out.len().next_multiple_of(s.align.max(1) as usize), 0);
+        offsets.push(out.len() as u64);
+        out.extend_from_slice(&s.bytes);
+    }
+    out.resize(out.len().next_multiple_of(8), 0);
+    let shoff = out.len() as u64;
+    for ((s, &off), &name) in secs.iter().zip(&offsets).zip(&name_at) {
+        out.extend_from_slice(&name.to_le_bytes());
+        out.extend_from_slice(&s.ty.to_le_bytes());
+        for v in [s.flags, 0, if s.ty == 0 { 0 } else { off }, s.bytes.len() as u64] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&s.link.to_le_bytes());
+        out.extend_from_slice(&s.info.to_le_bytes());
+        out.extend_from_slice(&s.align.to_le_bytes());
+        out.extend_from_slice(&s.entsize.to_le_bytes());
+    }
+    out[..20].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 62, 0]);
+    out[20] = 1;
+    out[40..48].copy_from_slice(&shoff.to_le_bytes());
+    out[52..54].copy_from_slice(&64u16.to_le_bytes());
+    out[58..60].copy_from_slice(&64u16.to_le_bytes());
+    out[60..62].copy_from_slice(&(secs.len() as u16).to_le_bytes());
+    out[62..64].copy_from_slice(&(secs.len() as u16 - 1).to_le_bytes());
+    out
+}

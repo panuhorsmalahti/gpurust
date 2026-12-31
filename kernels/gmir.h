@@ -20,14 +20,15 @@ typedef long long i64;
 // independently of each other. All sizes `w` are in bytes.
 enum OpCode : u8 {
     OP_NOP = 0,
-    OP_FUNC,      // c = function index, a = symbol of __chkstk. Emits the prologue.
+    OP_FUNC,      // c = function index. Emits the prologue. Large frames call symbol a (__chkstk),
+                  // or touch their pages inline if cc == 1
     OP_RET,       // epilogue + ret
     OP_CONST,     // dst:w = imm
     OP_COPY,      // dst = a, c bytes
     OP_LOAD,      // dst = *(ptr in a + imm), c bytes
     OP_STORE,     // *(ptr in a + imm) = b, c bytes
-    OP_LEA,       // dst = &a
-    OP_SYMADDR,   // dst = &symbol c + imm
+    OP_LEA,       // dst = &a ; F_STACK: dst = rbp + c, or rsp + c if cc == 1
+    OP_SYMADDR,   // dst = &symbol c + imm ; cc = SymAccess
     OP_BIN,       // dst:w = a <cc> b ; F_SIGNED, F_BIMM
     OP_OVF,       // same, plus overflow flag byte at dst slot + c
     OP_CMP,       // dst:1 = a <cc> b ; F_SIGNED, F_BIMM
@@ -38,12 +39,12 @@ enum OpCode : u8 {
     OP_BRZ,       // if a:w == 0 goto c
     OP_BRNZ,      // if a:w != 0 goto c
     OP_BREQ,      // if a:w == imm goto c
-    OP_ARG,       // outgoing argument cc = a:w ; F_FLOAT
+    OP_ARG,       // register cc = a:w ; F_FLOAT for xmm ; F_STACK: [rsp + c] = a:w
     OP_CALL,      // call symbol c
     OP_CALLP,     // call *(ptr in a)
     OP_RETGET,    // dst:w = return register cc ; F_FLOAT
     OP_RETSET,    // return register cc = a:w ; F_FLOAT
-    OP_PARAM,     // dst:w = incoming argument cc ; F_FLOAT
+    OP_PARAM,     // dst:w = register cc ; F_FLOAT for xmm ; F_STACK: dst:w = [rbp + c]
     OP_TRAP,      // ud2, or __fastfail(ecx) if cc == 1
     OP_FBIN,      // dst:w = a <cc> b, floats
     OP_FCMP,      // dst:1 = a <cc> b, floats
@@ -57,6 +58,7 @@ enum OpCode : u8 {
     OP_RMW,       // dst:w = old; atomic *(ptr in a) = old <cc> b ; F_SIGNED
     OP_FENCE,
     OP_PAUSE,
+    OP_SETAL,     // eax = c: xmm registers used by a System V variadic call
     OP__COUNT
 };
 
@@ -65,7 +67,9 @@ enum BinKind : u8 { B_ADD, B_SUB, B_MUL, B_DIV, B_REM, B_AND, B_OR, B_XOR, B_SHL
 enum CmpKind : u8 { C_EQ, C_NE, C_LT, C_LE, C_GT, C_GE };
 enum UnKind : u8 { U_NEG, U_NOT, U_BSWAP, U_CLZ, U_CTZ, U_POPCNT, U_BITREV };
 enum FBinKind : u8 { FB_ADD, FB_SUB, FB_MUL, FB_DIV };
-enum OpFlags : u8 { F_SIGNED = 1, F_BIMM = 2, F_FLOAT = 4 };
+enum OpFlags : u8 { F_SIGNED = 1, F_BIMM = 2, F_FLOAT = 4, F_STACK = 8 };
+enum SymAccess : u8 { S_DIRECT, S_GOT, S_TLS };
+enum RelKind : u8 { REL_PC, REL_CALL, REL_GOT, REL_TPOFF };
 
 struct Op {
     u8 op, w, f, cc;
@@ -84,4 +88,4 @@ struct Func {
     u32 pad;
 };
 
-struct Reloc { u32 off, sym; }; // rel32 against sym (addend already applied for end-of-field)
+struct Reloc { u32 off, sym, kind; }; // rel32 against sym (addend already applied for end-of-field)

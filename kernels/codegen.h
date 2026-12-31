@@ -8,11 +8,11 @@ enum Reg { RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11 };
 // With p == nullptr this only measures. Both passes therefore run identical logic.
 struct Enc {
     u8* p; u32 n;
-    u32 rel_off, rel_sym, rel_cnt;
+    u32 rel_off, rel_sym, rel_cnt, rel_kind;
     HD void b(u32 v) { if (p) p[n] = (u8)v; n++; }
     HD void d(u32 v) { b(v); b(v >> 8); b(v >> 16); b(v >> 24); }
     HD void q(u64 v) { d((u32)v); d((u32)(v >> 32)); }
-    HD void rel(u32 sym, i32 addend) { rel_off = n; rel_sym = sym; rel_cnt++; d((u32)addend); }
+    HD void rel(u32 kind, u32 sym, i32 addend) { rel_off = n; rel_sym = sym; rel_kind = kind; rel_cnt++; d((u32)addend); }
 
     HD void opc(u32 o) { if (o > 0xff) b(o >> 8); b(o); }
     HD void rex(u32 w, u32 reg, u32 rm, bool force) {
@@ -184,9 +184,18 @@ HD void encode(Enc& e, const Op& o, u32 idx, const Frame& fr) {
         const Func& f = fr.funcs[o.c];
         e.b(0x55);                       // push rbp
         e.rr(0, 1, 0x89, RSP, RBP);      // mov rbp, rsp
-        if (f.frame_size >= 4096) {      // Windows needs each stack page touched in order
+        // Each stack page must be touched in order, so that overflow always hits the guard page.
+        if (f.frame_size >= 4096 && o.cc == 1) {
+            e.rm(0, 1, 0x8D, R11, RSP, -(i32)(f.frame_size & ~4095u)); // lea r11, [rsp - pages]
+            u32 top = e.n;
+            e.alui(5, 1, RSP, 4096);
+            e.b(0x48); e.b(0x83); e.b(0x0C); e.b(0x24); e.b(0); // or qword [rsp], 0
+            e.rr(0, 1, 0x39, R11, RSP);
+            e.b(0x75); e.b(top - (e.n + 1)); // jne top
+            e.alui(5, 1, RSP, (i32)(f.frame_size & 4095));
+        } else if (f.frame_size >= 4096) {
             e.b(0xB8); e.d(f.frame_size);
-            e.b(0xE8); e.rel(o.a, 0);
+            e.b(0xE8); e.rel(REL_CALL, o.a, 0);
             e.rr(0, 1, 0x29, RAX, RSP);
         } else e.alui(5, 1, RSP, (i32)f.frame_size);
         if (f.max_align > 16) e.alui(4, 1, RSP, -(i32)f.max_align);
@@ -211,11 +220,20 @@ HD void encode(Enc& e, const Op& o, u32 idx, const Frame& fr) {
         copy_bytes(e, RCX, (i32)o.imm, RSP, SLOT(o.b, o.boff), o.c);
         break;
     case OP_LEA:
-        e.rm(0, 1, 0x8D, RAX, RSP, SLOT(o.a, o.aoff));
+        if (o.f & F_STACK) e.rm(0, 1, 0x8D, RAX, o.cc ? RSP : RBP, (i32)o.c);
+        else e.rm(0, 1, 0x8D, RAX, RSP, SLOT(o.a, o.aoff));
         e.st(RAX, 8, RSP, SLOT(o.dst, o.doff));
         break;
     case OP_SYMADDR:
-        e.b(0x48); e.b(0x8D); e.b(0x05); e.rel(o.c, (i32)o.imm); // lea rax, [rip+sym]
+        if (o.cc == S_DIRECT) { e.b(0x48); e.b(0x8D); e.b(0x05); e.rel(REL_PC, o.c, (i32)o.imm); } // lea rax, [rip+sym]
+        else {
+            if (o.cc == S_GOT) { e.b(0x48); e.b(0x8B); e.b(0x05); e.rel(REL_GOT, o.c, 0); } // mov rax, [rip+sym@got]
+            else {
+                e.b(0x64); e.b(0x48); e.b(0x8B); e.b(0x04); e.b(0x25); e.d(0);  // mov rax, fs:[0]
+                e.b(0x48); e.b(0x03); e.b(0x05); e.rel(REL_TPOFF, o.c, 0);      // add rax, [rip+sym@gottpoff]
+            }
+            if (o.imm) e.alui(0, 1, RAX, (i32)o.imm);
+        }
         e.st(RAX, 8, RSP, SLOT(o.dst, o.doff));
         break;
     case OP_BIN:
@@ -362,14 +380,15 @@ HD void encode(Enc& e, const Op& o, u32 idx, const Frame& fr) {
         break;
     }
     case OP_ARG: {
-        const u32 regs[4] = {RCX, RDX, R8, R9};
         i32 A = SLOT(o.a, o.aoff);
-        if (o.cc >= 4) { e.ld(RAX, w, false, RSP, A); e.st(RAX, 8, RSP, 8 * o.cc); }
-        else if (o.f & F_FLOAT) e.sse(w, 0x0F10, o.cc, RSP, A);
-        else e.ld(regs[o.cc], w, sg, RSP, A);
+        if (o.f & F_STACK) {
+            for (u32 i = 0; i < w; i += 8) { e.ld(RAX, w > 8 ? 8 : w, sg, RSP, A + i); e.st(RAX, 8, RSP, (i32)(o.c + i)); }
+        } else if (o.f & F_FLOAT) {
+            if (w == 16) e.rm(0, 0, 0x0F10, o.cc, RSP, A); else e.sse(w, 0x0F10, o.cc, RSP, A);
+        } else e.ld(o.cc, w, sg, RSP, A);
         break;
     }
-    case OP_CALL: e.b(0xE8); e.rel(o.c, 0); break;
+    case OP_CALL: e.b(0xE8); e.rel(REL_CALL, o.c, 0); break;
     case OP_CALLP: e.rm(0, 0, 0xFF, 2, RSP, SLOT(o.a, o.aoff)); break;
     case OP_RETGET:
         if (w == 16) e.rm(0, 0, 0x0F11, o.cc, RSP, SLOT(o.dst, o.doff)); // movups
@@ -382,11 +401,12 @@ HD void encode(Enc& e, const Op& o, u32 idx, const Frame& fr) {
         else e.ld(o.cc ? RDX : RAX, w, sg, RSP, SLOT(o.a, o.aoff));
         break;
     case OP_PARAM: {
-        const u32 regs[4] = {RCX, RDX, R8, R9};
         i32 D = SLOT(o.dst, o.doff);
-        if (o.cc >= 4) { e.ld(RAX, w, false, RBP, 16 + 8 * o.cc); e.st(RAX, w, RSP, D); }
-        else if (o.f & F_FLOAT) e.sse(w, 0x0F11, o.cc, RSP, D);
-        else e.st(regs[o.cc], w, RSP, D);
+        if (o.f & F_STACK) {
+            for (u32 i = 0; i < w; i += 8) { u32 ww = w > 8 ? 8 : w; e.ld(RAX, ww, false, RBP, (i32)(o.c + i)); e.st(RAX, ww, RSP, D + i); }
+        } else if (o.f & F_FLOAT) {
+            if (w == 16) e.rm(0, 0, 0x0F11, o.cc, RSP, D); else e.sse(w, 0x0F11, o.cc, RSP, D);
+        } else e.st(o.cc, w, RSP, D);
         break;
     }
     case OP_TRAP:
@@ -506,7 +526,7 @@ HD void encode(Enc& e, const Op& o, u32 idx, const Frame& fr) {
         e.rr(0, 1, 0x89, R11, RAX);
         e.b(0xF0); e.rm(w == 2 ? 0x66 : 0, w == 8, w == 1 ? 0x0FB0 : 0x0FB1, R10, R8, 0, true);
         e.b(0x74);                       // je done, skipping the reload and back-edge
-        Enc m{nullptr, 0, 0, 0, 0};
+        Enc m{nullptr, 0, 0, 0, 0, 0};
         m.ext(RAX, w, sg); m.rr(0, 1, 0x89, RAX, R11);
         e.b(m.n + 5);
         e.ext(RAX, w, sg); e.rr(0, 1, 0x89, RAX, R11);
@@ -514,6 +534,7 @@ HD void encode(Enc& e, const Op& o, u32 idx, const Frame& fr) {
         e.st(R11, w, RSP, SLOT(o.dst, o.doff));
         break;
     }
+    case OP_SETAL: e.b(0xB8); e.d(o.c); break;
     case OP_PAUSE: e.b(0xF3); e.b(0x90); break;
     case OP_FENCE: e.b(0x0F); e.b(0xAE); e.b(0xF0); break;
     default: break;

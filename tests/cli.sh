@@ -7,7 +7,7 @@ fail=0
 check() { # name, expected text, actual text
     if [[ "$3" == *"$2"* ]]; then echo "ok   $1"; else echo "FAIL $1: expected '$2' in:"; echo "$3"; fail=1; fi
 }
-out=$(gpurust --edition 2024 tests/run/hello.rs -o target/cli/hello.exe 2>&1); check "gpurust uses the GPU" "[gpurust] gpu:" "$out"
+out=$(gpurust --edition 2024 tests/run/hello.rs -o target/cli/hello.exe 2>&1); check "gpurust uses the backend" "[gpurust] ${GPURUST_BACKEND:-gpu}:" "$out"
 check "gpurust output runs" "Hello from the GPU!" "$(target/cli/hello.exe)"
 gpurust --edition 2024 tests/missing.rs >/dev/null 2>&1; check "gpurust forwards the exit code" 1 $?
 P="--manifest-path tests/cargo-project/Cargo.toml"

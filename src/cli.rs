@@ -1,4 +1,5 @@
 //! Shared by the `gpurust` and `cargo-gpurust` wrappers.
+use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
 use std::path::PathBuf;
 use std::process::{Command, exit};
 
@@ -10,9 +11,9 @@ pub fn toolchain() -> &'static str {
         .expect("rust-toolchain.toml has a channel")
 }
 
-/// The backend DLL is built next to the wrappers.
+/// The backend library is built next to the wrappers.
 pub fn backend() -> PathBuf {
-    let dll = std::env::current_exe().expect("own path").with_file_name("rustc_codegen_gpu.dll");
+    let dll = std::env::current_exe().expect("own path").with_file_name(format!("{DLL_PREFIX}rustc_codegen_gpu{DLL_SUFFIX}"));
     if !dll.exists() {
         eprintln!("gpurust: {} not found; run `cargo build` in the gpurust repository", dll.display());
         exit(1);

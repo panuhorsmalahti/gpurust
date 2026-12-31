@@ -30,7 +30,7 @@ fn main() {
     // With an explicit target, cargo applies these flags only to the program itself. Build scripts
     // and proc macros keep using LLVM: they run on the host, and proc macros need unwinding.
     if std::env::var_os("CARGO_BUILD_TARGET").is_none() {
-        cmd.env("CARGO_BUILD_TARGET", "x86_64-pc-windows-msvc");
+        cmd.env("CARGO_BUILD_TARGET", if cfg!(windows) { "x86_64-pc-windows-msvc" } else { "x86_64-unknown-linux-gnu" });
     }
     cli::run(cmd)
 }

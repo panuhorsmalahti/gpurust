@@ -14,26 +14,85 @@ const KERNELS: &str = include_str!("../kernels/kernels.cu");
 type R<T> = Result<T, String>;
 type DevPtr = u64;
 
-unsafe extern "system" {
-    fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
-    fn GetModuleHandleExW(flags: u32, addr: *const c_void, module: *mut *mut c_void) -> i32;
-    fn GetModuleFileNameW(module: *mut c_void, buf: *mut u16, len: u32) -> u32;
-    fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
-}
-
 struct Lib(*mut c_void, String);
 impl Lib {
     fn open(path: &str) -> R<Lib> {
-        let w: Vec<u16> = path.encode_utf16().chain([0]).collect();
-        // LOAD_WITH_ALTERED_SEARCH_PATH lets a DLL find its siblings; it needs an absolute path.
-        let flags = if Path::new(path).is_absolute() { 8 } else { 0 };
-        let h = unsafe { LoadLibraryExW(w.as_ptr(), null_mut(), flags) };
+        let h = sys::open(path);
         if h.is_null() { Err(format!("cannot load {path}")) } else { Ok(Lib(h, path.into())) }
     }
     fn sym(&self, name: &str) -> R<*mut c_void> {
         let n = CString::new(name).unwrap();
-        let p = unsafe { GetProcAddress(self.0, n.as_ptr()) };
+        let p = unsafe { sys::GetProcAddress(self.0, n.as_ptr()) };
         if p.is_null() { Err(format!("{} has no symbol {name}", self.1)) } else { Ok(p) }
+    }
+}
+
+#[cfg(windows)]
+mod sys {
+    use super::*;
+
+    pub const CUDA: &str = "nvcuda.dll";
+    pub const NVRTC: &str = "bin/nvrtc64_120_0.dll";
+    pub const BUILTINS: (&str, &str) = ("nvrtc-builtins", ".dll");
+
+    unsafe extern "system" {
+        fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
+        fn GetModuleHandleExW(flags: u32, addr: *const c_void, module: *mut *mut c_void) -> i32;
+        fn GetModuleFileNameW(module: *mut c_void, buf: *mut u16, len: u32) -> u32;
+        pub fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+
+    pub fn open(path: &str) -> *mut c_void {
+        let w: Vec<u16> = path.encode_utf16().chain([0]).collect();
+        // LOAD_WITH_ALTERED_SEARCH_PATH lets a DLL find its siblings; it needs an absolute path.
+        let flags = if Path::new(path).is_absolute() { 8 } else { 0 };
+        unsafe { LoadLibraryExW(w.as_ptr(), null_mut(), flags) }
+    }
+
+    /// Path of the module containing `addr`.
+    pub fn module_path(addr: *const c_void) -> Option<PathBuf> {
+        let (mut module, mut buf) = (null_mut(), vec![0u16; 32768]);
+        // FROM_ADDRESS | UNCHANGED_REFCOUNT
+        let ok = unsafe { GetModuleHandleExW(4 | 2, addr, &mut module) };
+        let n = if ok == 0 { 0 } else { unsafe { GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32) } };
+        (n > 0).then(|| String::from_utf16_lossy(&buf[..n as usize]).into())
+    }
+}
+
+#[cfg(unix)]
+mod sys {
+    use super::*;
+
+    pub const CUDA: &str = "libcuda.so.1";
+    pub const NVRTC: &str = "lib/libnvrtc.so.12";
+    pub const BUILTINS: (&str, &str) = ("libnvrtc-builtins", ".so");
+
+    #[repr(C)]
+    struct DlInfo {
+        fname: *const c_char,
+        fbase: *mut c_void,
+        sname: *const c_char,
+        saddr: *mut c_void,
+    }
+    unsafe extern "C" {
+        fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
+        fn dladdr(addr: *const c_void, info: *mut DlInfo) -> c_int;
+        #[link_name = "dlsym"]
+        pub fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+
+    pub fn open(path: &str) -> *mut c_void {
+        let p = CString::new(path).unwrap();
+        unsafe { dlopen(p.as_ptr(), 2) } // RTLD_NOW
+    }
+
+    /// Path of the module containing `addr`.
+    pub fn module_path(addr: *const c_void) -> Option<PathBuf> {
+        let mut i = DlInfo { fname: null_mut(), fbase: null_mut(), sname: null_mut(), saddr: null_mut() };
+        if unsafe { dladdr(addr, &mut i) } == 0 || i.fname.is_null() {
+            return None;
+        }
+        std::fs::canonicalize(unsafe { CStr::from_ptr(i.fname) }.to_str().ok()?).ok()
     }
 }
 
@@ -78,22 +137,13 @@ fn chk(what: &str, code: c_int) -> R<()> {
     if code == 0 { Ok(()) } else { Err(format!("{what} failed with code {code}")) }
 }
 
-/// Path of this DLL, found from the address of one of its own functions.
-fn own_path() -> Option<PathBuf> {
-    let (mut module, mut buf) = (null_mut(), vec![0u16; 32768]);
-    // FROM_ADDRESS | UNCHANGED_REFCOUNT
-    let ok = unsafe { GetModuleHandleExW(4 | 2, own_path as fn() -> Option<PathBuf> as *const c_void, &mut module) };
-    let n = if ok == 0 { 0 } else { unsafe { GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32) } };
-    (n > 0).then(|| String::from_utf16_lossy(&buf[..n as usize]).into())
-}
-
-/// Directory holding `.toolchain` and `.cache`. Found relative to the DLL rather than fixed at
+/// Directory holding `.toolchain` and `.cache`. Found relative to this library rather than fixed at
 /// build time, so the project folder can be moved without rebuilding.
 fn root() -> PathBuf {
     if let Some(p) = std::env::var_os("GPURUST_HOME") {
         return p.into();
     }
-    own_path()
+    sys::module_path(root as fn() -> PathBuf as *const c_void)
         .and_then(|p| p.ancestors().find(|d| d.join(".toolchain").is_dir()).map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")))
 }
@@ -104,12 +154,12 @@ fn find_nvrtc() -> R<PathBuf> {
     }
     let dir = root().join(".toolchain").join("nvrtc");
     for e in std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?.flatten() {
-        let p = e.path().join("bin").join("nvrtc64_120_0.dll");
+        let p = e.path().join(sys::NVRTC);
         if p.exists() {
             return Ok(p);
         }
     }
-    Err(format!("nvrtc64_120_0.dll not found under {}", dir.display()))
+    Err(format!("{} not found under {}; run scripts/fetch-nvrtc.sh", sys::NVRTC, dir.display()))
 }
 
 /// Compiles the kernels for `arch`, reusing a cached binary when the sources are unchanged.
@@ -125,7 +175,8 @@ fn kernel_binary(arch: &str) -> R<Vec<u8>> {
     let path = find_nvrtc()?;
     // NVRTC looks its builtins up by bare name; having them loaded already satisfies that.
     for e in path.parent().and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten().flatten() {
-        if e.file_name().to_string_lossy().starts_with("nvrtc-builtins") {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with(sys::BUILTINS.0) && name.contains(sys::BUILTINS.1) {
             Lib::open(&e.path().to_string_lossy())?;
         }
     }
@@ -183,7 +234,7 @@ impl Drop for Buf<'_> {
 
 impl Gpu {
     fn new() -> R<Gpu> {
-        let cu = Cuda::load(&Lib::open("nvcuda.dll")?)?;
+        let cu = Cuda::load(&Lib::open(sys::CUDA)?)?;
         unsafe {
             chk("cuInit", (cu.init)(0))?;
             let (mut dev, mut maj, mut min) = (0, 0, 0);

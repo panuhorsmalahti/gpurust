@@ -8,7 +8,7 @@ macro_rules! consts { ($t:ty; $($n:ident)*) => { consts!(@ $t, 0; $($n)*); };
 pub mod op {
     consts!(u8; NOP FUNC RET CONST COPY LOAD STORE LEA SYMADDR BIN OVF CMP UN EXT SELECT JMP BRZ BRNZ
         BREQ ARG CALL CALLP RETGET RETSET PARAM TRAP FBIN FCMP FSQRT I2F F2I F2F XCHG XADD CAS RMW
-        FENCE PAUSE COUNT);
+        FENCE PAUSE SETAL COUNT);
 }
 pub mod bin {
     consts!(u8; ADD SUB MUL DIV REM AND OR XOR SHL SHR ROL ROR NAND MIN MAX);
@@ -25,6 +25,12 @@ pub mod fbin {
 pub const F_SIGNED: u8 = 1;
 pub const F_BIMM: u8 = 2;
 pub const F_FLOAT: u8 = 4;
+pub const F_STACK: u8 = 8;
+/// How `SYMADDR` reaches its symbol.
+pub mod access {
+    consts!(u8; DIRECT GOT TLS);
+}
+consts!(u32; REL_PC REL_CALL REL_GOT REL_TPOFF);
 
 #[repr(C)]
 #[derive(Copy, Clone, Default, Debug)]
@@ -68,6 +74,7 @@ pub struct Func {
 pub struct Reloc {
     pub off: u32,
     pub sym: u32,
+    pub kind: u32,
 }
 
 const _: () = assert!(size_of::<Op>() == 40 && size_of::<Func>() == 32);
@@ -82,6 +89,7 @@ pub enum Linkage {
 pub struct Symbol {
     pub name: String,
     pub linkage: Linkage,
+    pub tls: bool,
 }
 
 pub struct Data {
@@ -97,6 +105,8 @@ pub struct Data {
 /// One codegen unit, ready to be sent to the GPU.
 #[derive(Default)]
 pub struct Module {
+    /// Linux (ELF, System V) rather than Windows (COFF, Win64).
+    pub linux: bool,
     pub ops: Vec<Op>,
     pub locals: Vec<Local>,
     pub funcs: Vec<Func>,

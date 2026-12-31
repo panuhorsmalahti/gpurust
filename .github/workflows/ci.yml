@@ -1,0 +1,42 @@
+# Hosted runners have no NVIDIA GPU, so these jobs run the same encoder on the CPU.
+name: CI
+on:
+  push:
+    branches: [master]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      GPURUST_BACKEND: cpu
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned toolchain
+        run: rustup toolchain install && rustc -vV
+      - run: cargo build
+      - run: bash tests/run.sh
+      - name: Test programs with -Copt-level=3
+        if: always()
+        run: OUT=$PWD/target/rt-opt FLAGS=-Copt-level=3 bash tests/run.sh
+      - name: Calls between LLVM and gpurust code
+        if: always()
+        run: bash tests/interop.sh
+      - name: gpurust and cargo gpurust commands
+        if: always()
+        run: bash tests/cli.sh
+      - name: Show failure logs
+        if: failure()
+        run: tail -n 40 target/run-tests/*/gpu.log target/rt-opt/*/gpu.log || true
