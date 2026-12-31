@@ -16,6 +16,8 @@ type DevPtr = u64;
 
 unsafe extern "system" {
     fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
+    fn GetModuleHandleExW(flags: u32, addr: *const c_void, module: *mut *mut c_void) -> i32;
+    fn GetModuleFileNameW(module: *mut c_void, buf: *mut u16, len: u32) -> u32;
     fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
 }
 
@@ -76,9 +78,23 @@ fn chk(what: &str, code: c_int) -> R<()> {
     if code == 0 { Ok(()) } else { Err(format!("{what} failed with code {code}")) }
 }
 
+/// Path of this DLL, found from the address of one of its own functions.
+fn own_path() -> Option<PathBuf> {
+    let (mut module, mut buf) = (null_mut(), vec![0u16; 32768]);
+    // FROM_ADDRESS | UNCHANGED_REFCOUNT
+    let ok = unsafe { GetModuleHandleExW(4 | 2, own_path as fn() -> Option<PathBuf> as *const c_void, &mut module) };
+    let n = if ok == 0 { 0 } else { unsafe { GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32) } };
+    (n > 0).then(|| String::from_utf16_lossy(&buf[..n as usize]).into())
+}
+
+/// Directory holding `.toolchain` and `.cache`. Found relative to the DLL rather than fixed at
+/// build time, so the project folder can be moved without rebuilding.
 fn root() -> PathBuf {
-    std::env::var_os("GPURUST_HOME")
-        .map(PathBuf::from)
+    if let Some(p) = std::env::var_os("GPURUST_HOME") {
+        return p.into();
+    }
+    own_path()
+        .and_then(|p| p.ancestors().find(|d| d.join(".toolchain").is_dir()).map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")))
 }
 
