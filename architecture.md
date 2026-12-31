@@ -281,7 +281,7 @@ Each milestone ends in a gate. If a gate fails, stop and reconsider rather than 
 
 Implementation comes before profiling and benchmarks, by decision. The M0 measurements move to before the M2 gate.
 
-0. **Top priority: Linux support** (section 16).
+0. **Top priority: Linux support** (section 16). Next: test on a Linux machine with an NVIDIA GPU.
 1. Run `tests/ui` from rust-lang/rust on Linux and use the failures as the work list.
 2. Unwinding: landing pads with `.eh_frame` on Linux, then `.pdata`/`.xdata` on Windows, then drop the `-Cpanic=abort` requirement.
 3. Fill the gaps in section 15, and build real crates through cargo.
@@ -294,7 +294,8 @@ Implementation comes before profiling and benchmarks, by decision. The M0 measur
 |---|---|
 | `src/lower.rs` | CPU: monomorphized MIR to GMIR |
 | `src/gpu.rs` | Loads CUDA and NVRTC, runs the kernels |
-| `src/coff.rs` | CPU: object file writer |
+| `src/abi.rs` | CPU: assigns arguments to registers and stack slots, for Win64 and System V |
+| `src/coff.rs`, `src/elf.rs` | CPU: object file writers |
 | `kernels/codegen.h` | x86-64 encoder, shared by the GPU and the CPU reference |
 | `kernels/kernels.cu` | Frame layout, sizing, prefix sums, encoding |
 
@@ -302,18 +303,18 @@ Implementation comes before profiling and benchmarks, by decision. The M0 measur
 
 **Difference from section 5.3:** each GMIR record loads its inputs from the stack and stores its result, and branches have a fixed size. Records are therefore independent, and the GPU encodes one record **per lane** instead of one function per warp. The cost is slow generated code. Register allocation will bring back per-function work.
 
-**Not supported yet** (each reports a compile error): unwinding, locally defined thread-locals, general inline assembly, `f16`/`f128`, 128-bit float casts and atomics, C-variadic floats, weak linkage, most SIMD intrinsics, LTO, debug info. Unwind tables are not emitted either, so backtraces through generated code do not work.
+**Not supported yet** (each reports a compile error): unwinding, locally defined thread-locals on Windows, general inline assembly, `f16`/`f128`, 128-bit float casts and atomics, defining C-variadic functions, weak linkage, most SIMD intrinsics, LTO, debug info. Unwind tables are not emitted either, so backtraces through generated code do not work.
 
 **Usage:** see [README.md](README.md). `gpurust` and `cargo gpurust` wrap `rustc` and `cargo` with the backend flags. `GPURUST_BACKEND` selects `gpu` (default), `cpu`, or `verify`, which runs both and requires identical output. `tests/run.sh` compares program behaviour with LLVM builds.
 
 ## 16. Platforms
 
-**Linux on x86-64 with NVIDIA is the top priority.** Development continues on Windows, and both platforms stay supported.
+**Linux on x86-64 with NVIDIA is the top priority.** Windows and Linux both stay supported.
 
 | Platform | Status |
 |---|---|
-| Windows x86-64, NVIDIA | Works. The development platform |
-| Linux x86-64, NVIDIA | In progress. The main target, because build servers and cloud GPUs mostly run it |
+| Windows x86-64, NVIDIA | Works |
+| Linux x86-64, NVIDIA | The main target, because build servers and cloud GPUs mostly run it. Generated programs work in CI. Running the kernels on a Linux machine's GPU is untested |
 | macOS on Apple Silicon | Later. Needs Metal kernels, an AArch64 encoder and Mach-O output |
 
 The output format and calling convention follow the **compilation target**, not the host. A Windows machine can therefore generate Linux object files, and the same kernels serve both.

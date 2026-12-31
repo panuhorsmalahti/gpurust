@@ -45,12 +45,17 @@ There are **no speed benchmarks yet**, and we make no claim to be faster than LL
 
 ## Quickstart
 
-**Requirements:** 64-bit Windows, an NVIDIA GPU with a current driver, [rustup](https://rustup.rs), Visual Studio Build Tools with the C++ workload, and Git Bash for the scripts. You do not need to install the CUDA Toolkit.
+**Requirements:** an NVIDIA GPU with a current driver, [rustup](https://rustup.rs), and either:
+
+- **Windows x86-64:** Visual Studio Build Tools with the C++ workload, and Git Bash for the scripts
+- **Linux x86-64:** a C++ compiler such as `g++`
+
+ You do not need to install the CUDA Toolkit.
 
 ```bash
 git clone https://github.com/panuhorsmalahti/gpurust && cd gpurust
 
-# Download NVIDIA's runtime kernel compiler into .toolchain/ (about 300 MB, one time)
+# Download NVIDIA's runtime kernel compiler into .toolchain/ (100 to 300 MB, one time)
 bash scripts/fetch-nvrtc.sh
 
 # Build the backend. rustup installs the pinned nightly automatically.
@@ -86,6 +91,7 @@ The first compilation takes several seconds longer, because it builds the GPU ke
 
 ```bash
 bash tests/run.sh    # compares program behaviour with LLVM builds
+bash tests/interop.sh    # checks calls between LLVM and gpurust code
 bash tests/cli.sh    # checks the gpurust and cargo gpurust commands
 ```
 
@@ -101,7 +107,7 @@ flowchart LR
     FRAME --> SIZE["GPU<br/>instruction sizes"]
     SIZE --> SCAN["GPU<br/>prefix sums"]
     SCAN --> EMIT["GPU<br/>encode x86-64"]
-    EMIT --> OBJ["CPU<br/>COFF object, link"]
+    EMIT --> OBJ["CPU<br/>COFF or ELF object, link"]
 ```
 
 - **A flat IR.** The exporter turns MIR into GMIR, an array of 40-byte records. Types, layouts and trait calls are already resolved, so the GPU sees only sizes, stack slots and symbols.
@@ -118,8 +124,8 @@ flowchart LR
 - **Slow generated code.** There is no register allocation yet, so every value goes through the stack.
 - **No unwinding.** Programs must use `panic=abort`, and `catch_unwind` cannot catch panics.
 - **No debug info or unwind tables.** Debuggers and backtraces cannot follow the generated code.
-- **Missing language support.** Most inline assembly and SIMD, locally defined thread-locals, `f16`/`f128`, and LTO. Unsupported code gives a compile error.
-- **Windows x86-64 and NVIDIA only.** Only one GPU has been tested.
+- **Missing language support.** Most inline assembly and SIMD, locally defined thread-locals on Windows, `f16`/`f128`, and LTO. Unsupported code gives a compile error.
+- **Windows and Linux on x86-64, NVIDIA only.** Only one GPU has been tested, on Windows. Linux programs are tested with the same encoder running on the CPU, not yet on a Linux machine with a GPU.
 
 ---
 
@@ -127,7 +133,8 @@ flowchart LR
 
 - [x] GPU code generation for ordinary `std` programs
 - [x] `gpurust` and `cargo gpurust` commands
-- [ ] **Linux support** ([plan](architecture.md#16-platforms)), the current top priority
+- [x] Linux code generation, tested in CI
+- [ ] Linux on a real NVIDIA GPU ([plan](architecture.md#16-platforms)), the current top priority
 - [ ] Rust's own `tests/ui` suite as the work list
 - [ ] Unwinding, thread-locals, wider SIMD and inline assembly support
 - [ ] Register allocation
