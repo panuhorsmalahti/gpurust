@@ -1,6 +1,6 @@
 # A Rust compiler on the GPU: architecture plan
 
-Status: proposal. Nothing here is implemented, and performance statements are hypotheses until a milestone gate confirms them.
+Status: M1 is in progress. Ordinary `std` programs compile with GPU-generated machine code (section 15). Performance statements are hypotheses until a milestone gate confirms them.
 
 ## 1. Summary
 
@@ -217,9 +217,9 @@ The current machine constrains the project:
 | Item | Found | Impact |
 |---|---|---|
 | GPU | GTX 1060 3 GB (compute capability 6.1) | Usable for correctness work, not for performance claims |
-| CUDA | No `nvcc` found | Needs CUDA **12.x** locally; CUDA 13 dropped this GPU generation |
+| CUDA | No `nvcc` found | NVRTC 12.9 in `.toolchain/` compiles the kernels at runtime, so no toolkit install is needed. CUDA 13 dropped this GPU generation |
 | Rust | Stable 1.98.1 | Needs a pinned nightly for `rustc_private` |
-| OS | Windows 11 | Develop in WSL2 and target Linux ELF first |
+| OS | Windows 11, no WSL distribution | Develop natively and target Windows COFF first; ELF later |
 
 At gpucc's density of about 20 warps per SM, this card offers roughly 180 workers, against about 1,600 on an RTX 3090. It may well lose to the local CPU. Benchmarks need a rented or newer GPU with at least 12 GB.
 
@@ -250,6 +250,8 @@ Each milestone ends in a gate. If a gate fails, stop and reconsider rather than 
 
 ## 11. Testing
 
+**Final acceptance gate:** pass the tests in [`rust-lang/rust/tests`](https://github.com/rust-lang/rust/tree/main/tests). Suites that inspect another backend's internals, such as `codegen-llvm`, cannot apply to any non-LLVM backend. Every exclusion must be listed with a reason, and nothing may be skipped silently. Track the pass rate from M3 onward.
+
 - **Differential, per stage:** compare every GPU stage with `cpu-ref` or rustc.
 - **End to end:** run rustc's run-pass UI tests, then the test suites of popular crates.
 - **Negative tests:** rustc's compile-fail tests must be rejected from M5 onward.
@@ -275,10 +277,30 @@ Each milestone ends in a gate. If a gate fails, stop and reconsider rather than 
 3. **Performance measurement:** deferred. M0 and M1 can proceed on the current GPU. The M2 gate still needs a newer GPU with at least 12 GB; the card is not chosen yet.
 4. **CUDA versions:** 12.x and 13.x, with `sm_61` as the initial minimum (section 9).
 
-## 14. First steps
+## 14. Next steps
 
-1. Set up WSL2 with CUDA 12.x and a pinned nightly.
-2. Profile the chosen crates with `-Zself-profile` and record the frontend, backend and link split.
-3. Write the GMIR specification and text dumper.
-4. Build the exporter and compile `fn main() {}` through `cpu-ref`.
-5. Port instruction encoding to the GPU as the first kernel, because its output can be checked byte for byte.
+Implementation comes before profiling and benchmarks, by decision. The M0 measurements move to before the M2 gate.
+
+1. Run `tests/ui` from rust-lang/rust and use the failures as the work list.
+2. Unwinding: `.pdata`/`.xdata` tables and landing pads, then drop the `-Cpanic=abort` requirement.
+3. Fill the gaps in section 15, and build real crates through cargo.
+4. Register allocation, so values stop round-tripping through the stack.
+5. Move monomorphization to the GPU (M2).
+
+## 15. Current implementation
+
+| Path | Role |
+|---|---|
+| `src/lower.rs` | CPU: monomorphized MIR to GMIR |
+| `src/gpu.rs` | Loads CUDA and NVRTC, runs the kernels |
+| `src/coff.rs` | CPU: object file writer |
+| `kernels/codegen.h` | x86-64 encoder, shared by the GPU and the CPU reference |
+| `kernels/kernels.cu` | Frame layout, sizing, prefix sums, encoding |
+
+**What runs on the GPU:** stack frame layout, instruction selection, encoding, branch resolution and relocation generation. **What does not yet:** everything up to and including MIR lowering, and object file writing.
+
+**Difference from section 5.3:** each GMIR record loads its inputs from the stack and stores its result, and branches have a fixed size. Records are therefore independent, and the GPU encodes one record **per lane** instead of one function per warp. The cost is slow generated code. Register allocation will bring back per-function work.
+
+**Not supported yet** (each reports a compile error): unwinding, locally defined thread-locals, general inline assembly, `f16`/`f128`, 128-bit float casts and atomics, C-variadic floats, weak linkage, most SIMD intrinsics, LTO, debug info. Unwind tables are not emitted either, so backtraces through generated code do not work.
+
+**Usage:** `cargo build`, then `rustc -Cpanic=abort -Zcodegen-backend=target/debug/rustc_codegen_gpu.dll file.rs`. `GPURUST_BACKEND` selects `gpu` (default), `cpu`, or `verify`, which runs both and requires identical output. `tests/run.sh` compares program behaviour with LLVM builds.

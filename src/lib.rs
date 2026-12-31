@@ -1,0 +1,93 @@
+//! A rustc codegen backend whose machine-code generation runs on the GPU.
+#![feature(rustc_private)]
+#![allow(clippy::too_many_arguments)]
+
+extern crate rustc_abi;
+extern crate rustc_ast;
+extern crate rustc_attr_ir;
+extern crate rustc_codegen_ssa;
+extern crate rustc_const_eval;
+extern crate rustc_data_structures;
+extern crate rustc_errors;
+extern crate rustc_hir;
+extern crate rustc_middle;
+extern crate rustc_session;
+extern crate rustc_span;
+extern crate rustc_symbol_mangling;
+extern crate rustc_target;
+// Prevents duplicating statics that already live in the host rustc process.
+#[allow(unused_extern_crates)]
+extern crate rustc_driver;
+
+mod coff;
+mod driver;
+mod gmir;
+mod gpu;
+mod lower;
+
+use std::any::Any;
+
+use rustc_codegen_ssa::back::write::{OngoingCodegen, PendingLto};
+use rustc_codegen_ssa::traits::CodegenBackend;
+use rustc_codegen_ssa::{CompiledModules, CrateInfo, TargetConfig};
+use rustc_data_structures::unord::UnordSet;
+use rustc_middle::dep_graph::IncrCompSession;
+use rustc_middle::ty::TyCtxt;
+use rustc_session::{CodegenBackendInit, EarlySession, Session};
+use rustc_span::{Symbol, sym};
+use rustc_target::spec::{Arch, Os, PanicStrategy};
+
+use driver::GpuDriver;
+
+struct GpuBackend;
+
+impl CodegenBackend for GpuBackend {
+    fn name(&self) -> &'static str {
+        "gpu"
+    }
+
+    fn init(&mut self, sess: &EarlySession) -> (CodegenBackendInit, TargetConfig) {
+        if sess.target.arch != Arch::X86_64 || sess.target.os != Os::Windows {
+            sess.dcx().fatal("rustc_codegen_gpu only supports x86_64 Windows targets for now");
+        }
+        let init = CodegenBackendInit {
+            backend_target_features: vec![],
+            replaced_rustc_intrinsics: vec![],
+            fallback_rustc_intrinsics: vec![],
+            thin_lto_supported: false,
+        };
+        let config = TargetConfig {
+            rust_target_features: UnordSet::from_iter([sym::fxsr, sym::sse, sym::sse2, Symbol::intern("x87")]),
+            has_reliable_f16: false,
+            has_reliable_f16_math: false,
+            has_reliable_f16b: false,
+            has_reliable_f128: false,
+            has_reliable_f128_math: false,
+        };
+        (init, config)
+    }
+
+    fn target_cpu(&self, sess: &Session) -> String {
+        sess.opts.cg.target_cpu.clone().unwrap_or_else(|| sess.target.cpu.to_string())
+    }
+
+    fn codegen_crate(&self, tcx: TyCtxt<'_>) -> Box<dyn Any> {
+        if tcx.sess.panic_strategy() != PanicStrategy::Abort {
+            tcx.dcx().fatal("rustc_codegen_gpu does not support unwinding yet; pass `-Cpanic=abort`");
+        }
+        Box::new(rustc_codegen_ssa::base::codegen_crate(GpuDriver, tcx))
+    }
+
+    fn join_codegen(&self, ongoing: Box<dyn Any>, sess: &Session, incr: Option<&mut IncrCompSession>) -> Box<dyn Any> {
+        ongoing.downcast::<OngoingCodegen<GpuDriver>>().unwrap().join(sess, incr)
+    }
+
+    fn perform_lto(&self, pending: Box<dyn Any>, sess: &Session, incr: Option<&mut IncrCompSession>, info: &CrateInfo) -> CompiledModules {
+        pending.downcast::<PendingLto<GpuDriver>>().unwrap().perform_lto(sess, incr, info)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn __rustc_codegen_backend() -> Box<dyn CodegenBackend> {
+    Box::new(GpuBackend)
+}

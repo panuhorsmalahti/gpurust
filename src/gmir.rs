@@ -1,0 +1,115 @@
+//! GMIR: the flat IR handed to the GPU. Mirrors `kernels/gmir.h`; keep both in sync.
+#![allow(dead_code)]
+
+macro_rules! consts { ($t:ty; $($n:ident)*) => { consts!(@ $t, 0; $($n)*); };
+    (@ $t:ty, $v:expr; $h:ident $($r:ident)*) => { pub const $h: $t = $v; consts!(@ $t, $v + 1; $($r)*); };
+    (@ $t:ty, $v:expr;) => {}; }
+
+pub mod op {
+    consts!(u8; NOP FUNC RET CONST COPY LOAD STORE LEA SYMADDR BIN OVF CMP UN EXT SELECT JMP BRZ BRNZ
+        BREQ ARG CALL CALLP RETGET RETSET PARAM TRAP FBIN FCMP FSQRT I2F F2I F2F XCHG XADD CAS RMW
+        FENCE PAUSE COUNT);
+}
+pub mod bin {
+    consts!(u8; ADD SUB MUL DIV REM AND OR XOR SHL SHR ROL ROR NAND MIN MAX);
+}
+pub mod cmp {
+    consts!(u8; EQ NE LT LE GT GE);
+}
+pub mod un {
+    consts!(u8; NEG NOT BSWAP CLZ CTZ POPCNT BITREV);
+}
+pub mod fbin {
+    consts!(u8; ADD SUB MUL DIV);
+}
+pub const F_SIGNED: u8 = 1;
+pub const F_BIMM: u8 = 2;
+pub const F_FLOAT: u8 = 4;
+
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug)]
+pub struct Op {
+    pub op: u8,
+    pub w: u8,
+    pub f: u8,
+    pub cc: u8,
+    pub dst: u32,
+    pub doff: u32,
+    pub a: u32,
+    pub aoff: u32,
+    pub b: u32,
+    pub boff: u32,
+    pub c: u32,
+    pub imm: i64,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug)]
+pub struct Local {
+    pub size: u32,
+    pub align: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug)]
+pub struct Func {
+    pub op_start: u32,
+    pub op_count: u32,
+    pub local_start: u32,
+    pub local_count: u32,
+    pub out_area: u32,
+    pub frame_size: u32,
+    pub max_align: u32,
+    pub pad: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
+pub struct Reloc {
+    pub off: u32,
+    pub sym: u32,
+}
+
+const _: () = assert!(size_of::<Op>() == 40 && size_of::<Func>() == 32);
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum Linkage {
+    Import,
+    Export,
+    Local,
+}
+
+pub struct Symbol {
+    pub name: String,
+    pub linkage: Linkage,
+}
+
+pub struct Data {
+    pub sym: u32,
+    pub bytes: Vec<u8>,
+    pub align: u32,
+    pub writable: bool,
+    pub section: Option<String>,
+    /// (offset, target symbol); the addend is already stored in `bytes`.
+    pub relocs: Vec<(u32, u32)>,
+}
+
+/// One codegen unit, ready to be sent to the GPU.
+#[derive(Default)]
+pub struct Module {
+    pub ops: Vec<Op>,
+    pub locals: Vec<Local>,
+    pub funcs: Vec<Func>,
+    /// Symbol of each function, parallel to `funcs`.
+    pub func_syms: Vec<u32>,
+    pub syms: Vec<Symbol>,
+    pub data: Vec<Data>,
+}
+
+/// Machine code produced by either backend.
+#[derive(PartialEq, Eq)]
+pub struct Code {
+    pub bytes: Vec<u8>,
+    pub relocs: Vec<Reloc>,
+    pub func_offsets: Vec<u32>,
+}

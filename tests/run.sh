@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Compiles each program in tests/run with LLVM and with the GPU backend, then compares
+# stdout, stderr and exit code. Usage: tests/run.sh [name...]   (JOBS=n limits parallelism, FLAGS adds rustc flags)
+cd "$(dirname "$0")/.." || exit 1
+export ROOT=$PWD OUT=${OUT:-$PWD/target/run-tests}
+export BACKEND=$(cygpath -m "$ROOT/target/debug/rustc_codegen_gpu.dll")
+mkdir -p "$OUT"
+one() {
+    n=$1; src=tests/run/$n.rs; o=$OUT/$n; mkdir -p "$o"
+    flags="--edition 2024 -Cpanic=abort -Ccodegen-units=1 -Cdebuginfo=0 $FLAGS"
+    rustc $flags "$src" -o "$o/llvm.exe" 2>"$o/llvm.log" || { echo "SKIP $n: LLVM build failed, see $o/llvm.log"; return 1; }
+    rm -f "$o/gpu.exe"
+    rustc $flags -Zcodegen-backend="$BACKEND" "$src" -o "$o/gpu.exe" 2>"$o/gpu.log" || { echo "FAIL $n: compile error, see $o/gpu.log"; return 1; }
+    for b in llvm gpu; do
+        timeout 60 "$o/$b.exe" >"$o/$b.out" 2>"$o/$b.err"; echo "exit $?" >>"$o/$b.out"
+        sed -i -E "s/thread '([^']*)' \([0-9]+\)/thread '\1'/" "$o/$b.err"
+    done
+    if cmp -s "$o/llvm.out" "$o/gpu.out" && cmp -s "$o/llvm.err" "$o/gpu.err"; then echo "ok   $n"
+    else echo "FAIL $n: output differs, compare $o/{llvm,gpu}.{out,err}"; return 1; fi
+}
+export -f one
+names=("$@"); [ $# -eq 0 ] && names=($(basename -s .rs tests/run/*.rs))
+printf '%s\n' "${names[@]}" | xargs -P "${JOBS:-4}" -I{} bash -c 'one {}'

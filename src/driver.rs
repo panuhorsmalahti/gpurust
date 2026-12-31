@@ -1,0 +1,161 @@
+//! Glue between rustc's codegen-unit scheduling and the GPU backend.
+use std::convert::Infallible;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use rustc_ast::expand::allocator::{
+    AllocatorMethod, AllocatorTy, NO_ALLOC_SHIM_IS_UNSTABLE, default_fn_name, global_fn_name,
+};
+use rustc_attr_ir::Linkage as RLinkage;
+use rustc_attr_ir::lang_items::LangItem;
+use rustc_codegen_ssa::back::lto::ThinModule;
+use rustc_codegen_ssa::back::write::{
+    CodegenContext, FatLtoInput, ModuleConfig, SharedEmitter, TargetMachineFactoryFn, ThinLtoInput,
+};
+use rustc_codegen_ssa::traits::{ExtraBackendMethods, WriteBackendMethods};
+use rustc_codegen_ssa::{CachedModuleCodegen, CompiledModule, ModuleCodegen};
+use rustc_data_structures::profiling::SelfProfilerRef;
+use rustc_errors::DiagCtxt;
+use rustc_middle::dep_graph::IncrCompSession;
+use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
+use rustc_middle::mono::MonoItem;
+use rustc_middle::ty::{self, Instance, TyCtxt, Unnormalized};
+use rustc_session::Session;
+use rustc_session::config::EntryFnType;
+use rustc_session::output::OutputType;
+use rustc_span::{DUMMY_SP, Symbol};
+use rustc_symbol_mangling::mangle_internal_symbol;
+
+use crate::gmir::{Linkage, Module};
+use crate::lower::{ModCx, lower_fn};
+use crate::{coff, gpu};
+
+#[derive(Copy, Clone)]
+pub struct GpuDriver;
+
+fn lower_cgu(tcx: TyCtxt<'_>, name: Symbol) -> Module {
+    let cgu = tcx.codegen_unit(name);
+    let mut cx = ModCx::new(tcx);
+    let link = |l: RLinkage| match l {
+        RLinkage::Internal => Linkage::Local,
+        RLinkage::External => Linkage::Export,
+        l => tcx.dcx().fatal(format!("rustc_codegen_gpu does not support {l:?} linkage yet")),
+    };
+    for (item, data) in cgu.items_in_deterministic_order(tcx) {
+        match item {
+            MonoItem::Fn(i) => {
+                if tcx.codegen_instance_attrs(i.def).flags.contains(CodegenFnAttrFlags::NAKED) {
+                    tcx.dcx().span_err(tcx.def_span(i.def_id()), "rustc_codegen_gpu does not support naked functions yet");
+                    continue;
+                }
+                lower_fn(&mut cx, i, link(data.linkage));
+            }
+            MonoItem::Static(d) => cx.define_static(d, link(data.linkage)),
+            MonoItem::GlobalAsm(_) => {
+                tcx.dcx().err("rustc_codegen_gpu does not support global_asm! yet");
+            }
+        }
+    }
+    // The C entry point goes next to the user's main, or in the primary unit if main is imported.
+    if let Some((main, EntryFnType::Main { sigpipe })) = tcx.entry_fn(()) {
+        let inst = Instance::mono(tcx, main);
+        let here = if main.is_local() { cgu.contains_item(&MonoItem::Fn(inst)) } else { cgu.is_primary() };
+        if here {
+            let ret = tcx.fn_sig(main).no_bound_vars().unwrap().output().no_bound_vars().unwrap();
+            let env = ty::TypingEnv::fully_monomorphized();
+            let ret = tcx.normalize_erasing_regions(env, Unnormalized::new_wip(ret));
+            let start = tcx.require_lang_item(LangItem::Start, DUMMY_SP);
+            let start = Instance::expect_resolve(tcx, env, start, tcx.mk_args(&[ret.into()]), DUMMY_SP);
+            cx.entry(&tcx.sess.target.options.entry_name, start, inst, sigpipe);
+        }
+    }
+    cx.finish()
+}
+
+impl ExtraBackendMethods for GpuDriver {
+    type Module = Module;
+
+    fn codegen_allocator<'tcx>(&self, tcx: TyCtxt<'tcx>, _name: &str, methods: &[AllocatorMethod]) -> Module {
+        let mut cx = ModCx::new(tcx);
+        for m in methods {
+            let n = m.inputs.iter().map(|i| if let AllocatorTy::Layout = i.ty { 2 } else { 1 }).sum();
+            let ret = matches!(m.output, AllocatorTy::ResultPtr);
+            cx.forward(
+                &mangle_internal_symbol(tcx, &global_fn_name(m.name)),
+                &mangle_internal_symbol(tcx, &default_fn_name(m.name)),
+                n,
+                ret,
+            );
+        }
+        cx.empty_fn(&mangle_internal_symbol(tcx, NO_ALLOC_SHIM_IS_UNSTABLE));
+        cx.finish()
+    }
+
+    fn compile_codegen_unit(&self, tcx: TyCtxt<'_>, name: Symbol, _bitcode: bool) -> (ModuleCodegen<Module>, u64) {
+        let start = Instant::now();
+        let node = tcx.codegen_unit(name).codegen_dep_node(tcx);
+        let (module, _) = tcx.dep_graph.with_task(
+            node,
+            tcx,
+            || ModuleCodegen::new_regular(name.as_str().to_owned(), lower_cgu(tcx, name)),
+            Some(rustc_middle::dep_graph::hash_result),
+        );
+        (module, start.elapsed().as_nanos() as u64)
+    }
+}
+
+impl WriteBackendMethods for GpuDriver {
+    type Module = Module;
+    type ModuleBuffer = Infallible;
+    type TargetMachine = ();
+    type ThinData = Infallible;
+
+    fn target_machine_factory(&self, _: &Session) -> TargetMachineFactoryFn<Self> {
+        Arc::new(|_, _| ())
+    }
+
+    fn optimize_and_codegen_fat_lto(_: &Session, _: &CodegenContext, _: &SharedEmitter, _: TargetMachineFactoryFn<Self>,
+        _: &[String], _: &[PathBuf], _: Vec<FatLtoInput<Self>>) -> CompiledModule {
+        unreachable!("LTO is not supported")
+    }
+
+    fn run_thin_lto(_: &Session, _: &CodegenContext, _: Option<&IncrCompSession>, _: &[String], _: &[PathBuf],
+        _: Vec<ThinLtoInput<Self>>) -> (Vec<ThinModule<Self>>, Vec<CachedModuleCodegen>) {
+        unreachable!("LTO is not supported")
+    }
+
+    fn optimize(_: &CodegenContext, _: &SelfProfilerRef, _: &SharedEmitter, _: &mut ModuleCodegen<Module>, _: &ModuleConfig) {}
+
+    fn optimize_and_codegen_thin(_: &CodegenContext, _: &SelfProfilerRef, _: &SharedEmitter,
+        _: TargetMachineFactoryFn<Self>, _: ThinModule<Self>) -> CompiledModule {
+        unreachable!("LTO is not supported")
+    }
+
+    fn codegen(cgcx: &CodegenContext, prof: &SelfProfilerRef, emitter: &SharedEmitter,
+        module: ModuleCodegen<Module>, _: &ModuleConfig) -> CompiledModule {
+        let _t = prof.generic_activity_with_arg("gpu codegen", &*module.name);
+        let dcx = DiagCtxt::new(Box::new(emitter.clone()));
+        let m = &module.module_llvm;
+        let path = cgcx.output_filenames.temp_path_for_cgu(OutputType::Object, &module.name);
+        let res = gpu::compile(m)
+            .and_then(|code| std::fs::write(&path, coff::write(m, &code)).map_err(|e| format!("{}: {e}", path.display())));
+        if let Err(e) = res {
+            dcx.handle().fatal(format!("GPU code generation failed: {e}"));
+        }
+        CompiledModule {
+            name: module.name,
+            kind: module.kind,
+            object: Some(path),
+            global_asm_object: None,
+            dwarf_object: None,
+            bytecode: None,
+            assembly: None,
+            llvm_ir: None,
+        }
+    }
+
+    fn serialize_module(_: Module, _: bool) -> Infallible {
+        unreachable!("LTO is not supported")
+    }
+}

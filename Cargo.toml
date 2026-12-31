@@ -1,0 +1,17 @@
+[package]
+name = "rustc_codegen_gpu"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["dylib"]
+
+[build-dependencies]
+cc = "1"
+
+[profile.dev]
+opt-level = 1
+
+[package.metadata.rust-analyzer]
+rustc_private = true

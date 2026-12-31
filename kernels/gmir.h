@@ -1,0 +1,87 @@
+// GMIR: the flat, monomorphic, layout-resolved IR shared by the exporter (Rust), the GPU
+// kernels and the CPU reference build. Keep in sync with src/gmir.rs.
+#pragma once
+
+typedef unsigned char u8;
+typedef unsigned short u16;
+typedef unsigned int u32;
+typedef int i32;
+typedef unsigned long long u64;
+typedef long long i64;
+
+#ifdef __CUDACC__
+#define HD __host__ __device__ inline
+#else
+#define HD inline
+#endif
+
+// Operands are (slot, byte offset) pairs naming stack memory, unless noted otherwise.
+// Every record loads its inputs from memory and stores its result, so records can be encoded
+// independently of each other. All sizes `w` are in bytes.
+enum OpCode : u8 {
+    OP_NOP = 0,
+    OP_FUNC,      // c = function index, a = symbol of __chkstk. Emits the prologue.
+    OP_RET,       // epilogue + ret
+    OP_CONST,     // dst:w = imm
+    OP_COPY,      // dst = a, c bytes
+    OP_LOAD,      // dst = *(ptr in a + imm), c bytes
+    OP_STORE,     // *(ptr in a + imm) = b, c bytes
+    OP_LEA,       // dst = &a
+    OP_SYMADDR,   // dst = &symbol c + imm
+    OP_BIN,       // dst:w = a <cc> b ; F_SIGNED, F_BIMM
+    OP_OVF,       // same, plus overflow flag byte at dst slot + c
+    OP_CMP,       // dst:1 = a <cc> b ; F_SIGNED, F_BIMM
+    OP_UN,        // dst:w = <cc> a
+    OP_EXT,       // dst:cc = extend/truncate a:w ; F_SIGNED
+    OP_SELECT,    // dst:w = (byte slot c, offset 0) ? a : b
+    OP_JMP,       // c = target record index
+    OP_BRZ,       // if a:w == 0 goto c
+    OP_BRNZ,      // if a:w != 0 goto c
+    OP_BREQ,      // if a:w == imm goto c
+    OP_ARG,       // outgoing argument cc = a:w ; F_FLOAT
+    OP_CALL,      // call symbol c
+    OP_CALLP,     // call *(ptr in a)
+    OP_RETGET,    // dst:w = return register cc ; F_FLOAT
+    OP_RETSET,    // return register cc = a:w ; F_FLOAT
+    OP_PARAM,     // dst:w = incoming argument cc ; F_FLOAT
+    OP_TRAP,      // ud2, or __fastfail(ecx) if cc == 1
+    OP_FBIN,      // dst:w = a <cc> b, floats
+    OP_FCMP,      // dst:1 = a <cc> b, floats
+    OP_FSQRT,     // dst:w = sqrt a
+    OP_I2F,       // dst:cc(float) = a:w(int) ; F_SIGNED
+    OP_F2I,       // dst:cc(int) = a:w(float), saturating ; F_SIGNED
+    OP_F2F,       // dst:cc = a:w
+    OP_XCHG,      // dst:w = atomic swap(*(ptr in a), b)
+    OP_XADD,      // dst:w = atomic add(*(ptr in a), b)
+    OP_CAS,       // dst:w = old; *(ptr in a): if == b then slot c (offset imm)
+    OP_RMW,       // dst:w = old; atomic *(ptr in a) = old <cc> b ; F_SIGNED
+    OP_FENCE,
+    OP_PAUSE,
+    OP__COUNT
+};
+
+enum BinKind : u8 { B_ADD, B_SUB, B_MUL, B_DIV, B_REM, B_AND, B_OR, B_XOR, B_SHL, B_SHR,
+                    B_ROL, B_ROR, B_NAND, B_MIN, B_MAX };
+enum CmpKind : u8 { C_EQ, C_NE, C_LT, C_LE, C_GT, C_GE };
+enum UnKind : u8 { U_NEG, U_NOT, U_BSWAP, U_CLZ, U_CTZ, U_POPCNT, U_BITREV };
+enum FBinKind : u8 { FB_ADD, FB_SUB, FB_MUL, FB_DIV };
+enum OpFlags : u8 { F_SIGNED = 1, F_BIMM = 2, F_FLOAT = 4 };
+
+struct Op {
+    u8 op, w, f, cc;
+    u32 dst, doff, a, aoff, b, boff, c;
+    i64 imm;
+};
+
+struct Local { u32 size, align; };
+
+struct Func {
+    u32 op_start, op_count;
+    u32 local_start, local_count;
+    u32 out_area;   // bytes for outgoing arguments, including shadow space
+    u32 frame_size; // filled by the frame pass
+    u32 max_align;  // filled by the frame pass
+    u32 pad;
+};
+
+struct Reloc { u32 off, sym; }; // rel32 against sym (addend already applied for end-of-field)

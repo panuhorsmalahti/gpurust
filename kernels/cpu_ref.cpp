@@ -1,0 +1,26 @@
+// CPU reference build of the GPU pipeline, for differential testing.
+#include "codegen.h"
+
+extern "C" void cpu_layout_and_size(const Op* ops, u32 n, Func* funcs, u32 nf, const Local* locals,
+                                    u32* off, u32* op_off, u32* rel_idx, u32* code_len, u32* rel_len) {
+    for (u32 i = 0; i < nf; i++) layout_frame(funcs[i], locals, off);
+    u32 c = 0, r = 0;
+    for (u32 i = 0; i < n; i++) {
+        Enc e = {nullptr, 0, 0, 0, 0};
+        Frame fr = {off, funcs, nullptr};
+        encode(e, ops[i], i, fr);
+        op_off[i] = c; rel_idx[i] = r;
+        c += e.n; r += e.rel_cnt;
+    }
+    *code_len = c; *rel_len = r;
+}
+
+extern "C" void cpu_emit(const Op* ops, u32 n, const Func* funcs, const u32* off, const u32* op_off,
+                         const u32* rel_idx, u8* code, Reloc* relocs) {
+    for (u32 i = 0; i < n; i++) {
+        Enc e = {code + op_off[i], 0, 0, 0, 0};
+        Frame fr = {off, funcs, op_off};
+        encode(e, ops[i], i, fr);
+        if (e.rel_cnt) { Reloc r = {op_off[i] + e.rel_off, e.rel_sym}; relocs[rel_idx[i]] = r; }
+    }
+}

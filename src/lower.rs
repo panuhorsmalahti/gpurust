@@ -1,0 +1,2309 @@
+//! Lowers monomorphized MIR to GMIR. Everything type-dependent (layouts, ABIs, trait resolution)
+//! is decided here, on the CPU, so the GPU only sees sizes, slots and symbols.
+use rustc_abi::{
+    BackendRepr, ExternAbi, FIRST_VARIANT, FieldIdx, HasDataLayout, Primitive, Scalar, Size,
+    TagEncoding, VariantIdx, Variants,
+};
+use rustc_attr_ir::lang_items::LangItem;
+use rustc_data_structures::fx::FxHashMap;
+use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
+use rustc_middle::mir::interpret::{AllocId, GlobalAlloc, Scalar as CScalar};
+use rustc_middle::mir::{self, *};
+use rustc_middle::ty::adjustment::PointerCoercion;
+use rustc_middle::ty::layout::{
+    self, FnAbiError, FnAbiOf, FnAbiOfHelpers, FnAbiRequest, LayoutError, LayoutOf, LayoutOfHelpers,
+    TyAndLayout, codegen_handle_fn_abi_err,
+};
+use rustc_middle::ty::{
+    self, ExistentialTraitRef, FloatTy, Instance, InstanceKind, ShimKind, Ty, TyCtxt, TypeFoldable,
+};
+use rustc_hir::def_id::DefId;
+use rustc_span::{Span, Spanned};
+use rustc_target::callconv::{ArgAbi, FnAbi, PassMode};
+use rustc_target::spec::{HasTargetSpec, Target};
+
+use crate::gmir::{self, *};
+
+/// A stack slot plus byte offset.
+pub type S = (u32, u32);
+
+#[derive(Copy, Clone, Debug)]
+pub enum Base {
+    Slot(u32),
+    /// Memory behind the pointer stored in this slot.
+    Ptr(S),
+}
+
+#[derive(Copy, Clone, Debug)]
+pub struct Place<'tcx> {
+    base: Base,
+    off: i64,
+    meta: Option<S>,
+    pub layout: TyAndLayout<'tcx>,
+}
+
+#[derive(Copy, Clone, Debug)]
+enum Kind<'tcx> {
+    Imm(u128),
+    Mem(Place<'tcx>),
+}
+
+#[derive(Copy, Clone, Debug)]
+pub struct V<'tcx> {
+    pub layout: TyAndLayout<'tcx>,
+    k: Kind<'tcx>,
+}
+
+/// Right-hand operand of a binary record.
+#[derive(Copy, Clone)]
+pub enum Rhs {
+    S(S),
+    I(i64),
+}
+
+#[derive(Copy, Clone)]
+enum Callee {
+    Sym(u32),
+    Ptr(S),
+}
+
+/// Copies up to this size are done inline; larger ones call `memcpy`.
+const INLINE_COPY: u64 = 128;
+
+// ---------------------------------------------------------------------------------------------
+// Per-codegen-unit state
+
+pub struct ModCx<'tcx> {
+    pub tcx: TyCtxt<'tcx>,
+    pub m: Module,
+    names: FxHashMap<String, u32>,
+    allocs: FxHashMap<AllocId, u32>,
+    todo: Vec<AllocId>,
+}
+
+impl<'tcx> LayoutOfHelpers<'tcx> for ModCx<'tcx> {
+    fn handle_layout_err(&self, err: LayoutError<'tcx>, span: Span, ty: Ty<'tcx>) -> ! {
+        self.tcx.dcx().span_fatal(span, format!("failed to get layout for `{ty}`: {err}"))
+    }
+}
+impl<'tcx> FnAbiOfHelpers<'tcx> for ModCx<'tcx> {
+    fn handle_fn_abi_err(&self, err: FnAbiError<'tcx>, span: Span, req: FnAbiRequest<'tcx>) -> ! {
+        codegen_handle_fn_abi_err(self.tcx, err, span, req).raise_fatal()
+    }
+}
+impl<'tcx> layout::HasTyCtxt<'tcx> for ModCx<'tcx> {
+    fn tcx(&self) -> TyCtxt<'tcx> {
+        self.tcx
+    }
+}
+impl<'tcx> HasDataLayout for ModCx<'tcx> {
+    fn data_layout(&self) -> &rustc_abi::TargetDataLayout {
+        &self.tcx.data_layout
+    }
+}
+impl<'tcx> layout::HasTypingEnv<'tcx> for ModCx<'tcx> {
+    fn typing_env(&self) -> ty::TypingEnv<'tcx> {
+        ty::TypingEnv::fully_monomorphized()
+    }
+}
+impl<'tcx> HasTargetSpec for ModCx<'tcx> {
+    fn target_spec(&self) -> &Target {
+        &self.tcx.sess.target
+    }
+}
+
+fn env<'tcx>() -> ty::TypingEnv<'tcx> {
+    ty::TypingEnv::fully_monomorphized()
+}
+
+impl<'tcx> ModCx<'tcx> {
+    pub fn new(tcx: TyCtxt<'tcx>) -> Self {
+        ModCx { tcx, m: Module::default(), names: Default::default(), allocs: Default::default(), todo: vec![] }
+    }
+
+    pub fn sym(&mut self, name: &str) -> u32 {
+        if let Some(&s) = self.names.get(name) {
+            return s;
+        }
+        let id = self.m.syms.len() as u32;
+        self.m.syms.push(Symbol { name: name.into(), linkage: Linkage::Import });
+        self.names.insert(name.into(), id);
+        id
+    }
+
+    fn instance_sym(&mut self, i: Instance<'tcx>) -> u32 {
+        let n = self.tcx.symbol_name(i).name;
+        self.sym(n)
+    }
+
+    fn alloc_sym(&mut self, id: AllocId) -> u32 {
+        if let Some(&s) = self.allocs.get(&id) {
+            return s;
+        }
+        let name = format!(".Lalloc.{}", self.allocs.len());
+        let s = self.sym(&name);
+        self.m.syms[s as usize].linkage = Linkage::Local;
+        self.allocs.insert(id, s);
+        self.todo.push(id);
+        s
+    }
+
+    fn vtable_sym(&mut self, ty: Ty<'tcx>, tr: Option<ExistentialTraitRef<'tcx>>) -> u32 {
+        let id = self.tcx.vtable_allocation((ty, tr));
+        self.alloc_sym(id)
+    }
+
+    fn static_sym(&mut self, def: DefId, span: Span) -> u32 {
+        let attrs = self.tcx.codegen_fn_attrs(def);
+        if attrs.import_linkage.is_some() {
+            self.unsupported(span, "weak extern statics");
+        }
+        if attrs.flags.contains(CodegenFnAttrFlags::THREAD_LOCAL) {
+            self.unsupported(span, "thread-local statics");
+        }
+        self.instance_sym(Instance::mono(self.tcx, def))
+    }
+
+    /// Symbol an allocation id refers to, or `None` for integer-like type ids.
+    fn global_sym(&mut self, id: AllocId, span: Span) -> Option<u32> {
+        Some(match self.tcx.global_alloc(id) {
+            GlobalAlloc::Memory(_) => self.alloc_sym(id),
+            GlobalAlloc::Function { instance, .. } => self.instance_sym(instance),
+            GlobalAlloc::VTable(ty, d) => {
+                let tr = d.principal().map(|p| self.tcx.instantiate_bound_regions_with_erased(p));
+                self.vtable_sym(ty, tr)
+            }
+            GlobalAlloc::Static(def) => self.static_sym(def, span),
+            GlobalAlloc::TypeId { .. } => return None,
+        })
+    }
+
+    fn unsupported(&self, span: Span, what: &str) {
+        self.tcx.dcx().span_err(span, format!("rustc_codegen_gpu does not support {what} yet"));
+    }
+
+    fn define_data(&mut self, sym: u32, alloc: &mir::interpret::Allocation, section: Option<String>, span: Span) {
+        let bytes = alloc.inspect_with_uninit_and_ptr_outside_interpreter(0..alloc.len()).to_vec();
+        let mut relocs = vec![];
+        for &(off, prov) in alloc.provenance().ptrs().iter() {
+            let o = off.bytes() as usize;
+            if let Some(t) = self.global_sym(prov.alloc_id(), span) {
+                relocs.push((o as u32, t)); // the addend stays in place, as COFF expects
+            }
+        }
+        self.m.data.push(Data {
+            sym,
+            bytes,
+            align: alloc.align.bytes() as u32,
+            writable: alloc.mutability.is_mut(),
+            section,
+            relocs,
+        });
+    }
+
+    pub fn define_static(&mut self, def: DefId, linkage: Linkage) {
+        let span = self.tcx.def_span(def);
+        let sym = self.static_sym(def, span);
+        self.m.syms[sym as usize].linkage = linkage;
+        let section = self.tcx.codegen_fn_attrs(def).link_section.map(|s| s.as_str().to_owned());
+        if let Ok(alloc) = self.tcx.eval_static_initializer(def) {
+            self.define_data(sym, alloc.inner(), section, span);
+        }
+    }
+
+    pub fn finish(mut self) -> Module {
+        while let Some(id) = self.todo.pop() {
+            let sym = self.allocs[&id];
+            let alloc = self.tcx.global_alloc(id).unwrap_memory();
+            self.define_data(sym, alloc.inner(), None, rustc_span::DUMMY_SP);
+        }
+        self.m
+    }
+
+    /// Emits a small hand-written function: `body` receives a builder positioned after the prologue.
+    pub fn synth(&mut self, name: &str, body: impl FnOnce(&mut Raw<'_, 'tcx>)) {
+        let sym = self.sym(name);
+        self.m.syms[sym as usize].linkage = Linkage::Export;
+        let mut r = Raw::begin(self, sym);
+        body(&mut r);
+        r.end();
+    }
+
+    /// Allocator shim entry: forwards `nargs` integer arguments to `to`.
+    pub fn forward(&mut self, from: &str, to: &str, nargs: usize, ret: bool) {
+        self.synth(from, |r| {
+            let slots: Vec<S> = (0..nargs).map(|i| r.param(i, 8, false)).collect();
+            let c = r.cx.sym(to);
+            let out = r.call_c(Callee::Sym(c), &slots, ret);
+            if let Some(o) = out {
+                r.op(Op { op: op::RETSET, w: 8, a: o.0, ..Default::default() });
+            }
+            r.op(Op { op: op::RET, ..Default::default() });
+        });
+    }
+
+    pub fn empty_fn(&mut self, name: &str) {
+        self.synth(name, |r| r.op(Op { op: op::RET, ..Default::default() }));
+    }
+
+    /// The C `main`, which calls `std::rt::lang_start(main, argc, argv, sigpipe)`.
+    pub fn entry(&mut self, name: &str, start: Instance<'tcx>, user_main: Instance<'tcx>, sigpipe: u8) {
+        self.synth(name, |r| {
+            let argc32 = r.param(0, 4, false);
+            let argv = r.param(1, 8, false);
+            let argc = r.ext(argc32, 4, 8, true);
+            let ms = r.cx.instance_sym(user_main);
+            let mainp = r.symaddr(ms, 0);
+            let sp = r.konst(sigpipe as u128, 8);
+            let c = r.cx.instance_sym(start);
+            let out = r.call_c(Callee::Sym(c), &[mainp, argc, argv, sp], true).unwrap();
+            r.op(Op { op: op::RETSET, w: 8, a: out.0, ..Default::default() });
+            r.op(Op { op: op::RET, ..Default::default() });
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Record builder: no knowledge of Rust types
+
+pub struct Raw<'a, 'tcx> {
+    pub cx: &'a mut ModCx<'tcx>,
+    fidx: usize,
+    labels: Vec<u32>,
+}
+
+impl<'a, 'tcx> Raw<'a, 'tcx> {
+    fn begin(cx: &'a mut ModCx<'tcx>, sym: u32) -> Self {
+        let fidx = cx.m.funcs.len();
+        cx.m.funcs.push(Func {
+            op_start: cx.m.ops.len() as u32,
+            local_start: cx.m.locals.len() as u32,
+            ..Default::default()
+        });
+        cx.m.func_syms.push(sym);
+        let mut r = Raw { cx, fidx, labels: vec![] };
+        r.op(Op { op: op::FUNC, c: fidx as u32, a: u32::MAX, ..Default::default() });
+        r
+    }
+
+    fn end(self) {
+        let m = &mut self.cx.m;
+        let f = &mut m.funcs[self.fidx];
+        let start = f.op_start as usize;
+        f.op_count = (m.ops.len() - start) as u32;
+        f.local_count = m.locals.len() as u32 - f.local_start;
+        for o in &mut m.ops[start..] {
+            if matches!(o.op, op::JMP | op::BRZ | op::BRNZ | op::BREQ) {
+                let t = self.labels[o.c as usize];
+                assert!(t != u32::MAX, "unplaced label");
+                o.c = t;
+            }
+        }
+        // The prologue only references the stack probe when the frame is large; interning the
+        // symbol unconditionally would leave an unused undefined symbol for no_std programs.
+        let bytes: u64 = m.locals[m.funcs[self.fidx].local_start as usize..]
+            .iter().map(|l| l.size as u64 + l.align as u64).sum::<u64>() + m.funcs[self.fidx].out_area as u64;
+        let probe = if bytes >= 4000 { self.cx.sym("__chkstk") } else { 0 };
+        self.cx.m.ops[start].a = probe;
+    }
+
+    pub fn op(&mut self, o: Op) {
+        self.cx.m.ops.push(o);
+    }
+    fn slot(&mut self, size: u64, align: u64) -> u32 {
+        let Ok(size) = u32::try_from(size) else {
+            self.cx.tcx.dcx().fatal("rustc_codegen_gpu: stack slot larger than 4 GiB")
+        };
+        self.cx.m.locals.push(gmir::Local { size, align: align as u32 });
+        self.cx.m.locals.len() as u32 - 1
+    }
+    fn tmp(&mut self, size: u64) -> S {
+        (self.slot(size, size.next_power_of_two().clamp(1, 16)), 0)
+    }
+    fn label(&mut self) -> u32 {
+        self.labels.push(u32::MAX);
+        self.labels.len() as u32 - 1
+    }
+    fn place_label(&mut self, l: u32) {
+        self.labels[l as usize] = self.cx.m.ops.len() as u32;
+    }
+    fn jmp(&mut self, l: u32) {
+        self.op(Op { op: op::JMP, c: l, ..Default::default() });
+    }
+    fn br(&mut self, kind: u8, a: S, w: u64, l: u32) {
+        self.op(Op { op: kind, w: w as u8, a: a.0, aoff: a.1, c: l, ..Default::default() });
+    }
+    fn trap(&mut self) {
+        self.op(Op { op: op::TRAP, ..Default::default() });
+    }
+    fn konst_to(&mut self, d: S, v: u128, size: u64) {
+        let mut i = 0;
+        while i < size {
+            let mut w = (size - i).min(8);
+            if !w.is_power_of_two() {
+                w = 1 << w.ilog2();
+            }
+            let part = (v >> (8 * i)) as u64;
+            let imm = if w == 8 { part } else { part & ((1 << (8 * w)) - 1) };
+            self.op(Op { op: op::CONST, w: w as u8, dst: d.0, doff: d.1 + i as u32, imm: imm as i64, ..Default::default() });
+            i += w;
+        }
+    }
+    fn konst(&mut self, v: u128, size: u64) -> S {
+        let d = self.tmp(size);
+        self.konst_to(d, v, size);
+        d
+    }
+    fn symaddr(&mut self, sym: u32, add: i64) -> S {
+        let d = self.tmp(8);
+        if i32::try_from(add).is_ok() {
+            self.op(Op { op: op::SYMADDR, dst: d.0, c: sym, imm: add, ..Default::default() });
+            d
+        } else {
+            self.op(Op { op: op::SYMADDR, dst: d.0, c: sym, ..Default::default() });
+            self.bin(bin::ADD, 8, false, d, Rhs::I(add))
+        }
+    }
+    fn bin_to(&mut self, d: S, o: u8, cc: u8, w: u64, sg: bool, a: S, b: Rhs, c: u32) {
+        let mut r = Op { op: o, w: w as u8, cc, f: sg as u8, dst: d.0, doff: d.1, a: a.0, aoff: a.1, c, ..Default::default() };
+        match b {
+            Rhs::S(s) => (r.b, r.boff) = s,
+            Rhs::I(i) => {
+                r.f |= F_BIMM;
+                r.imm = i;
+            }
+        }
+        self.op(r);
+    }
+    fn bin(&mut self, k: u8, w: u64, sg: bool, a: S, b: Rhs) -> S {
+        let d = self.tmp(w);
+        self.bin_to(d, op::BIN, k, w, sg, a, b, 0);
+        d
+    }
+    fn cmp(&mut self, k: u8, w: u64, sg: bool, a: S, b: Rhs) -> S {
+        let d = self.tmp(1);
+        self.bin_to(d, op::CMP, k, w, sg, a, b, 0);
+        d
+    }
+    fn un(&mut self, k: u8, w: u64, a: S) -> S {
+        let d = self.tmp(w.max(4));
+        self.op(Op { op: op::UN, w: w as u8, cc: k, dst: d.0, a: a.0, aoff: a.1, ..Default::default() });
+        d
+    }
+    fn ext(&mut self, a: S, from: u64, to: u64, sg: bool) -> S {
+        let d = self.tmp(to);
+        self.op(Op { op: op::EXT, w: from as u8, cc: to as u8, f: sg as u8, dst: d.0, a: a.0, aoff: a.1, ..Default::default() });
+        d
+    }
+    fn select(&mut self, cond: S, w: u64, a: S, b: S) -> S {
+        // The condition field has no offset, so it must sit at the start of its slot.
+        let c = if cond.1 == 0 { cond } else { self.ext(cond, 1, 1, false) };
+        let d = self.tmp(w);
+        self.op(Op { op: op::SELECT, w: w as u8, dst: d.0, a: a.0, aoff: a.1, b: b.0, boff: b.1, c: c.0, ..Default::default() });
+        d
+    }
+    fn lea(&mut self, a: S) -> S {
+        let d = self.tmp(8);
+        self.op(Op { op: op::LEA, dst: d.0, a: a.0, aoff: a.1, ..Default::default() });
+        d
+    }
+    fn load(&mut self, p: S, off: i64, size: u64) -> S {
+        let d = self.tmp(size);
+        self.load_to(d, p, off, size);
+        d
+    }
+    fn load_to(&mut self, d: S, p: S, off: i64, size: u64) {
+        self.op(Op { op: op::LOAD, dst: d.0, doff: d.1, a: p.0, aoff: p.1, imm: off, c: size as u32, ..Default::default() });
+    }
+    fn store(&mut self, p: S, off: i64, v: S, size: u64) {
+        self.op(Op { op: op::STORE, a: p.0, aoff: p.1, b: v.0, boff: v.1, imm: off, c: size as u32, ..Default::default() });
+    }
+    fn copy(&mut self, d: S, s: S, size: u64) {
+        if d != s && size > 0 {
+            self.op(Op { op: op::COPY, dst: d.0, doff: d.1, a: s.0, aoff: s.1, c: size as u32, ..Default::default() });
+        }
+    }
+    fn param(&mut self, i: usize, w: u64, float: bool) -> S {
+        let d = self.tmp(w);
+        self.op(Op { op: op::PARAM, w: w as u8, cc: i as u8, f: if float { F_FLOAT } else { 0 }, dst: d.0, ..Default::default() });
+        d
+    }
+
+    /// Loads arguments and calls. Each entry is (slot, width, flags) in ABI position order.
+    fn call_raw(&mut self, callee: Callee, args: &[(S, u64, u8)]) {
+        if args.len() > 255 {
+            self.cx.tcx.dcx().fatal("rustc_codegen_gpu: more than 255 call arguments");
+        }
+        // Stack arguments go first: loading them uses rax, never an argument register.
+        for (i, &(s, w, f)) in args.iter().enumerate().rev() {
+            self.op(Op { op: op::ARG, w: w as u8, cc: i as u8, f, a: s.0, aoff: s.1, ..Default::default() });
+        }
+        let out = (args.len().max(4) * 8) as u32;
+        let f = &mut self.cx.m.funcs[self.fidx];
+        f.out_area = f.out_area.max(out);
+        self.op(match callee {
+            Callee::Sym(c) => Op { op: op::CALL, c, ..Default::default() },
+            Callee::Ptr(p) => Op { op: op::CALLP, a: p.0, aoff: p.1, ..Default::default() },
+        });
+    }
+    fn retget(&mut self, d: S, w: u64, reg: u8, f: u8) {
+        self.op(Op { op: op::RETGET, w: w as u8, cc: reg, f, dst: d.0, doff: d.1, ..Default::default() });
+    }
+    /// Call taking and returning only pointer-sized integers.
+    fn call_c(&mut self, callee: Callee, args: &[S], ret: bool) -> Option<S> {
+        let a: Vec<_> = args.iter().map(|&s| (s, 8, 0)).collect();
+        self.call_raw(callee, &a);
+        ret.then(|| {
+            let d = self.tmp(8);
+            self.retget(d, 8, 0, 0);
+            d
+        })
+    }
+    fn call_lib(&mut self, name: &str, args: &[S], ret: bool) -> Option<S> {
+        let c = self.cx.sym(name);
+        self.call_c(Callee::Sym(c), args, ret)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// MIR function lowering
+
+pub struct Fx<'a, 'tcx> {
+    r: Raw<'a, 'tcx>,
+    tcx: TyCtxt<'tcx>,
+    instance: Instance<'tcx>,
+    mir: &'tcx Body<'tcx>,
+    abi: &'tcx FnAbi<'tcx, Ty<'tcx>>,
+    locals: Vec<Place<'tcx>>,
+    blocks: Vec<u32>,
+    ret_ptr: Option<S>,
+    caller_loc: Option<V<'tcx>>,
+    span: Span,
+}
+
+impl<'a, 'tcx> std::ops::Deref for Fx<'a, 'tcx> {
+    type Target = Raw<'a, 'tcx>;
+    fn deref(&self) -> &Self::Target {
+        &self.r
+    }
+}
+impl std::ops::DerefMut for Fx<'_, '_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.r
+    }
+}
+
+fn is_signed(ty: Ty<'_>) -> bool {
+    matches!(ty.kind(), ty::Int(_))
+}
+fn float_size(ty: Ty<'_>) -> Option<u64> {
+    match ty.kind() {
+        ty::Float(FloatTy::F32) => Some(4),
+        ty::Float(FloatTy::F64) => Some(8),
+        ty::Float(FloatTy::F16) => Some(2),
+        ty::Float(FloatTy::F128) => Some(16),
+        _ => None,
+    }
+}
+fn sext(v: u128, size: u64) -> i64 {
+    let sh = 64 - 8 * size.min(8);
+    ((v as u64) << sh) as i64 >> sh
+}
+
+pub fn lower_fn<'tcx>(cx: &mut ModCx<'tcx>, instance: Instance<'tcx>, linkage: Linkage) {
+    let tcx = cx.tcx;
+    let mir = tcx.instance_mir(instance.def);
+    let sym = cx.instance_sym(instance);
+    cx.m.syms[sym as usize].linkage = linkage;
+    let abi = cx.fn_abi_of_instance(instance, ty::List::empty());
+    let mut r = Raw::begin(cx, sym);
+    let blocks = mir.basic_blocks.iter().map(|_| r.label()).collect();
+    let mut fx = Fx {
+        r, tcx, instance, mir, abi, blocks, locals: vec![], ret_ptr: None, caller_loc: None, span: mir.span,
+    };
+    if fx.prologue() {
+        fx.body();
+    }
+    fx.r.end();
+}
+
+impl<'a, 'tcx> Fx<'a, 'tcx> {
+    fn mono<T: TypeFoldable<TyCtxt<'tcx>> + Copy>(&self, v: T) -> T {
+        self.instance.instantiate_mir_and_normalize_erasing_regions(
+            self.tcx, env(), ty::EarlyBinder::bind(self.tcx, v),
+        )
+    }
+    fn layout(&self, ty: Ty<'tcx>) -> TyAndLayout<'tcx> {
+        self.r.cx.layout_of(ty)
+    }
+    fn field_layout(&self, l: TyAndLayout<'tcx>, i: usize) -> TyAndLayout<'tcx> {
+        l.field(&*self.r.cx, i)
+    }
+    fn has_meta(&self, ty: Ty<'tcx>) -> bool {
+        self.tcx.type_has_metadata(ty, env())
+    }
+    fn unsup(&mut self, what: &str) {
+        self.r.cx.unsupported(self.span, what);
+        self.trap();
+    }
+    fn block(&self, bb: BasicBlock) -> u32 {
+        self.blocks[bb.index()]
+    }
+
+    // --- places and values ---
+
+    fn stack(&mut self, layout: TyAndLayout<'tcx>) -> Place<'tcx> {
+        let s = self.slot(layout.size.bytes(), layout.align.bytes());
+        Place { base: Base::Slot(s), off: 0, meta: None, layout }
+    }
+    fn at(&self, s: S, layout: TyAndLayout<'tcx>) -> Place<'tcx> {
+        Place { base: Base::Slot(s.0), off: s.1 as i64, meta: None, layout }
+    }
+    fn val(&self, s: S, layout: TyAndLayout<'tcx>) -> V<'tcx> {
+        V { layout, k: Kind::Mem(self.at(s, layout)) }
+    }
+    fn imm(&self, v: u128, layout: TyAndLayout<'tcx>) -> V<'tcx> {
+        V { layout, k: Kind::Imm(v) }
+    }
+    fn read(&self, p: Place<'tcx>) -> V<'tcx> {
+        V { layout: p.layout, k: Kind::Mem(p) }
+    }
+
+    /// Address of a place, in a slot.
+    fn addr(&mut self, p: Place<'tcx>) -> S {
+        match p.base {
+            Base::Slot(s) => self.lea((s, p.off as u32)),
+            Base::Ptr(s) if p.off == 0 => s,
+            Base::Ptr(s) => self.bin(bin::ADD, 8, false, s, Rhs::I(p.off)),
+        }
+    }
+
+    /// Makes `size` bytes of `v` starting at `off` available in a slot.
+    fn part(&mut self, v: V<'tcx>, off: u64, size: u64) -> S {
+        match v.k {
+            Kind::Imm(i) => self.konst(i.checked_shr(8 * off as u32).unwrap_or(0), size),
+            Kind::Mem(p) => match p.base {
+                Base::Slot(s) => (s, (p.off + off as i64) as u32),
+                Base::Ptr(s) => self.load(s, p.off + off as i64, size),
+            },
+        }
+    }
+    fn scalar(&mut self, v: V<'tcx>) -> S {
+        self.part(v, 0, v.layout.size.bytes())
+    }
+    fn rhs(&mut self, v: V<'tcx>, signed: bool) -> Rhs {
+        let size = v.layout.size.bytes();
+        match v.k {
+            Kind::Imm(i) if size <= 8 => Rhs::I(if signed { sext(i, size) } else { i as i64 }),
+            _ => Rhs::S(self.scalar(v)),
+        }
+    }
+    fn pair(&mut self, v: V<'tcx>) -> (S, S) {
+        let BackendRepr::ScalarPair { a, b, b_offset } = v.layout.backend_repr else {
+            rustc_span::bug!("expected scalar pair, got {:?}", v.layout)
+        };
+        let (sa, sb) = (a.size(&*self.r.cx).bytes(), b.size(&*self.r.cx).bytes());
+        (self.part(v, 0, sa), self.part(v, b_offset.bytes(), sb))
+    }
+
+    fn write(&mut self, d: Place<'tcx>, v: V<'tcx>) {
+        // Transmutes may disagree on layout but never on size.
+        let n = v.layout.size.bytes().min(d.layout.size.bytes());
+        if n == 0 {
+            return;
+        }
+        match (d.base, v.k) {
+            (Base::Slot(s), Kind::Imm(i)) => self.konst_to((s, d.off as u32), i, n),
+            (Base::Ptr(p), Kind::Imm(i)) => {
+                let t = self.konst(i, n);
+                self.store(p, d.off, t, n);
+            }
+            (_, Kind::Mem(m)) if n > INLINE_COPY => {
+                let (da, sa) = (self.addr(d), self.addr(m));
+                let len = self.konst(n as u128, 8);
+                self.call_lib("memcpy", &[da, sa, len], false);
+            }
+            (Base::Slot(a), Kind::Mem(m)) => match m.base {
+                Base::Slot(b) => self.copy((a, d.off as u32), (b, m.off as u32), n),
+                Base::Ptr(p) => self.load_to((a, d.off as u32), p, m.off, n),
+            },
+            (Base::Ptr(p), Kind::Mem(m)) => {
+                let s = match m.base {
+                    Base::Slot(b) => (b, m.off as u32),
+                    Base::Ptr(q) => self.load(q, m.off, n),
+                };
+                self.store(p, d.off, s, n);
+            }
+        }
+    }
+    fn write_s(&mut self, d: Place<'tcx>, s: S) {
+        let v = self.val(s, d.layout);
+        self.write(d, v);
+    }
+    fn write_pair(&mut self, d: Place<'tcx>, a: S, b: S) {
+        let t = self.stack(d.layout);
+        let Base::Slot(ts) = t.base else { unreachable!() };
+        let BackendRepr::ScalarPair { a: sa, b: sb, b_offset } = d.layout.backend_repr else {
+            rustc_span::bug!("write_pair to {:?}", d.layout)
+        };
+        let (na, nb) = (sa.size(&*self.r.cx).bytes(), sb.size(&*self.r.cx).bytes());
+        self.copy((ts, 0), a, na);
+        self.copy((ts, b_offset.bytes() as u32), b, nb);
+        let v = self.read(t);
+        self.write(d, v);
+    }
+
+    fn deref(&mut self, p: Place<'tcx>) -> Place<'tcx> {
+        let inner = self.layout(p.layout.ty.builtin_deref(true).expect("deref of non-pointer"));
+        let v = self.read(p);
+        let ptr = self.part(v, 0, 8);
+        let meta = self.has_meta(inner.ty).then(|| self.part(v, 8, 8));
+        Place { base: Base::Ptr(ptr), off: 0, meta, layout: inner }
+    }
+
+    fn field(&mut self, p: Place<'tcx>, i: usize) -> Place<'tcx> {
+        let fl = self.field_layout(p.layout, i);
+        let off = p.layout.fields.offset(i).bytes();
+        let meta = if self.has_meta(fl.ty) { p.meta } else { None };
+        let static_off = fl.is_sized() || off == 0
+            || matches!(fl.ty.kind(), ty::Slice(_) | ty::Str | ty::Foreign(_));
+        if static_off {
+            return Place { off: p.off + off as i64, meta, layout: fl, ..p };
+        }
+        // The offset of a dyn tail depends on its runtime alignment.
+        let (_, align) = self.size_align(fl, p.meta);
+        let o = self.konst(off as u128, 8);
+        let o = self.align_up(o, align);
+        let base = self.addr(p);
+        let ptr = self.bin(bin::ADD, 8, false, base, Rhs::S(o));
+        Place { base: Base::Ptr(ptr), off: 0, meta, layout: fl }
+    }
+
+    fn align_up(&mut self, v: S, align: S) -> S {
+        let m = self.bin(bin::SUB, 8, false, align, Rhs::I(1));
+        let t = self.bin(bin::ADD, 8, false, v, Rhs::S(m));
+        let n = self.un(un::NEG, 8, align);
+        self.bin(bin::AND, 8, false, t, Rhs::S(n))
+    }
+
+    fn elem_layout(&mut self, p: Place<'tcx>) -> TyAndLayout<'tcx> {
+        match p.layout.ty.kind() {
+            ty::Array(t, _) | ty::Slice(t) => self.layout(t),
+            _ => rustc_span::bug!("index into {:?}", p.layout.ty),
+        }
+    }
+    fn index_const(&mut self, p: Place<'tcx>, i: u64) -> Place<'tcx> {
+        let el = self.elem_layout(p);
+        Place { off: p.off + (el.size.bytes() * i) as i64, meta: None, layout: el, ..p }
+    }
+    fn index(&mut self, p: Place<'tcx>, i: S) -> Place<'tcx> {
+        let el = self.elem_layout(p);
+        let base = self.addr(p);
+        let o = self.bin(bin::MUL, 8, false, i, Rhs::I(el.size.bytes() as i64));
+        let ptr = self.bin(bin::ADD, 8, false, base, Rhs::S(o));
+        Place { base: Base::Ptr(ptr), off: 0, meta: None, layout: el }
+    }
+
+    fn place(&mut self, pl: mir::Place<'tcx>) -> Place<'tcx> {
+        let mut p = self.locals[pl.local.index()];
+        for e in pl.projection {
+            p = match e {
+                PlaceElem::Deref => self.deref(p),
+                PlaceElem::Field(f, _) => self.field(p, f.index()),
+                PlaceElem::Downcast(_, v) => Place { layout: p.layout.for_variant(&*self.r.cx, v), ..p },
+                PlaceElem::Index(l) => {
+                    let iv = self.read(self.locals[l.index()]);
+                    let i = self.scalar(iv);
+                    self.index(p, i)
+                }
+                PlaceElem::ConstantIndex { offset, from_end, .. } => match (from_end, p.layout.ty.kind()) {
+                    (false, _) => self.index_const(p, offset),
+                    (true, ty::Array(_, n)) => {
+                        let n = self.mono(n).try_to_target_usize(self.tcx).unwrap();
+                        self.index_const(p, n - offset)
+                    }
+                    (true, _) => {
+                        let i = self.bin(bin::SUB, 8, false, p.meta.unwrap(), Rhs::I(offset as i64));
+                        self.index(p, i)
+                    }
+                },
+                PlaceElem::Subslice { from, to, from_end } => {
+                    let el = self.elem_layout(p);
+                    let off = p.off + (el.size.bytes() * from) as i64;
+                    if let ty::Array(t, _) = p.layout.ty.kind() {
+                        let l = self.layout(Ty::new_array(self.tcx, t, to - from));
+                        Place { off, layout: l, ..p }
+                    } else {
+                        assert!(from_end);
+                        let m = self.bin(bin::SUB, 8, false, p.meta.unwrap(), Rhs::I((from + to) as i64));
+                        Place { off, meta: Some(m), ..p }
+                    }
+                }
+                PlaceElem::UnwrapUnsafeBinder(t) => {
+                    let t = self.mono(t);
+                    Place { layout: self.layout(t), ..p }
+                }
+                PlaceElem::Wrap(k) => {
+                    let t = self.mono(k.wrap_type(self.tcx, p.layout.ty));
+                    Place { layout: self.layout(t), ..p }
+                }
+                PlaceElem::View(_) => {
+                    self.unsup("view types");
+                    p
+                }
+                PlaceElem::PhantomDeref | PlaceElem::OpaqueCast(_) => rustc_span::bug!("{e:?} in codegen"),
+            };
+        }
+        p
+    }
+
+    fn operand(&mut self, o: &Operand<'tcx>) -> V<'tcx> {
+        match o {
+            Operand::Copy(p) | Operand::Move(p) => {
+                let p = self.place(*p);
+                self.read(p)
+            }
+            Operand::Constant(c) => {
+                let cv = self.mono(c.const_);
+                let val = cv.eval(self.tcx, env(), c.span).expect("erroneous constant missed by collector");
+                self.constant(val, cv.ty())
+            }
+            Operand::RuntimeChecks(c) => {
+                let l = self.layout(self.tcx.types.bool);
+                self.imm(c.value(self.tcx.sess) as u128, l)
+            }
+        }
+    }
+
+    fn constant(&mut self, c: ConstValue, ty: Ty<'tcx>) -> V<'tcx> {
+        let layout = self.layout(ty);
+        if layout.is_zst() {
+            let p = self.stack(layout);
+            return self.read(p);
+        }
+        let span = self.span;
+        match c {
+            ConstValue::ZeroSized => unreachable!(),
+            ConstValue::Scalar(CScalar::Int(i)) => self.imm(i.to_bits(i.size()), layout),
+            ConstValue::Scalar(CScalar::Ptr(ptr, _)) => {
+                let (prov, off) = ptr.prov_and_relative_offset();
+                let id = prov.alloc_id();
+                if let GlobalAlloc::Memory(a) = self.tcx.global_alloc(id)
+                    && a.inner().len() == 0
+                {
+                    return self.imm((a.inner().align.bytes() + off.bytes()) as u128, layout);
+                }
+                match self.r.cx.global_sym(id, span) {
+                    None => self.imm(off.bytes() as u128, layout),
+                    Some(s) => {
+                        let s = self.symaddr(s, off.bytes() as i64);
+                        self.val(s, layout)
+                    }
+                }
+            }
+            ConstValue::Indirect { alloc_id, offset } => {
+                let s = self.r.cx.alloc_sym(alloc_id);
+                let p = self.symaddr(s, 0);
+                V { layout, k: Kind::Mem(Place { base: Base::Ptr(p), off: offset.bytes() as i64, meta: None, layout }) }
+            }
+            ConstValue::Slice { alloc_id, meta } => {
+                let s = self.r.cx.alloc_sym(alloc_id);
+                let p = self.symaddr(s, 0);
+                let n = self.konst(meta as u128, 8);
+                let t = self.stack(layout);
+                self.write_pair(t, p, n);
+                self.read(t)
+            }
+        }
+    }
+
+    /// (size, align) of a possibly unsized value, as pointer-sized slots.
+    fn size_align(&mut self, l: TyAndLayout<'tcx>, meta: Option<S>) -> (S, S) {
+        if l.is_sized() {
+            return (self.konst(l.size.bytes() as u128, 8), self.konst(l.align.bytes() as u128, 8));
+        }
+        match l.ty.kind() {
+            ty::Dynamic(..) => {
+                let vt = meta.unwrap();
+                (self.load(vt, 8 * ty::COMMON_VTABLE_ENTRIES_SIZE as i64, 8),
+                 self.load(vt, 8 * ty::COMMON_VTABLE_ENTRIES_ALIGN as i64, 8))
+            }
+            ty::Slice(_) | ty::Str => {
+                let u = self.field_layout(l, 0);
+                (self.bin(bin::MUL, 8, false, meta.unwrap(), Rhs::I(u.size.bytes() as i64)),
+                 self.konst(u.align.bytes() as u128, 8))
+            }
+            ty::Adt(..) | ty::Tuple(..) => {
+                let i = l.fields.count() - 1;
+                let fl = self.field_layout(l, i);
+                let (us, mut ua) = self.size_align(fl, meta);
+                if let ty::Adt(d, _) = l.ty.kind()
+                    && let Some(pack) = d.repr().pack
+                {
+                    ua = self.bin(bin::MIN, 8, false, ua, Rhs::I(pack.bytes() as i64));
+                }
+                let al = self.bin(bin::MAX, 8, false, ua, Rhs::I(l.align.bytes() as i64));
+                let sz = self.bin(bin::ADD, 8, false, us, Rhs::I(l.fields.offset(i).bytes() as i64));
+                (self.align_up(sz, al), al)
+            }
+            _ => {
+                self.unsup("size_of_val on extern types");
+                (self.konst(0, 8), self.konst(1, 8))
+            }
+        }
+    }
+
+    // --- prologue / epilogue ---
+
+    fn is_float(&self, s: Scalar) -> bool {
+        matches!(s.primitive(), Primitive::Float(_))
+    }
+    fn scalar_flags(&self, s: Scalar) -> u8 {
+        if self.is_float(s) { F_FLOAT }
+        else if matches!(s.primitive(), Primitive::Int(_, rustc_abi::Signedness::Signed)) { F_SIGNED }
+        else { 0 }
+    }
+    /// Register-sized parts of a directly passed value: (offset, size, flags). 128-bit integers
+    /// take two consecutive integer positions, matching LLVM on this target.
+    fn scalar_parts(&mut self, l: TyAndLayout<'tcx>) -> Vec<(u64, u64, u8)> {
+        let c = &*self.r.cx;
+        let scalars = match l.backend_repr {
+            BackendRepr::Scalar(a) => vec![(0, a)],
+            BackendRepr::ScalarPair { a, b, b_offset } => vec![(0, a), (b_offset.bytes(), b)],
+            BackendRepr::SimdVector { .. } if l.size.bytes() == 16 => return vec![(0, 16, F_FLOAT)],
+            _ => {
+                self.unsup("passing SIMD vectors smaller than 128 bits by value");
+                return vec![];
+            }
+        };
+        let mut out = vec![];
+        for (off, s) in scalars {
+            let (size, f) = (s.size(c).bytes(), self.scalar_flags(s));
+            if size == 16 && f & F_FLOAT == 0 {
+                out.extend([(off, 8, 0), (off + 8, 8, 0)]);
+            } else {
+                out.push((off, size, f));
+            }
+        }
+        out
+    }
+
+    /// Win64 passes 128-bit vectors by reference even when rustc calls them direct.
+    fn by_ref_vector(l: TyAndLayout<'tcx>) -> bool {
+        matches!(l.backend_repr, BackendRepr::SimdVector { .. }) && l.size.bytes() == 16
+    }
+
+    /// Returns false if the function can never be entered.
+    fn prologue(&mut self) -> bool {
+        let abi = self.abi;
+        if abi.c_variadic {
+            self.unsup("defining C-variadic functions");
+            return false;
+        }
+        let mir = self.mir;
+        for a in mir.args_iter() {
+            let t = self.mono(mir.local_decls[a].ty);
+            if self.layout(t).is_uninhabited() {
+                self.trap();
+                return false;
+            }
+        }
+        // All incoming registers are saved first; anything else could clobber them.
+        let mut n = 0;
+        if matches!(abi.ret.mode, PassMode::Indirect { .. }) {
+            self.ret_ptr = Some(self.param(0, 8, false));
+            n = 1;
+        }
+        let mut deferred = vec![];
+        let mut incoming = vec![];
+        for a in &abi.args {
+            incoming.push(self.receive(a, &mut n, &mut deferred));
+        }
+        for (d, s, size) in deferred {
+            self.copy(d, s, size);
+        }
+        let ret_layout = self.layout(self.mono(mir.return_ty()));
+        let ret = match self.ret_ptr {
+            Some(p) => Place { base: Base::Ptr(p), off: 0, meta: None, layout: ret_layout },
+            None => self.stack(ret_layout),
+        };
+        self.locals.push(ret);
+        let mut it = incoming.into_iter();
+        for a in mir.args_iter() {
+            let layout = self.layout(self.mono(mir.local_decls[a].ty));
+            let p = if Some(a) == mir.spread_arg {
+                let t = self.stack(layout);
+                for i in 0..layout.fields.count() {
+                    let src = it.next().unwrap();
+                    let d = self.field(t, i);
+                    let v = self.read(src);
+                    self.write(d, v);
+                }
+                t
+            } else {
+                Place { layout, ..it.next().unwrap() }
+            };
+            self.locals.push(p);
+        }
+        if self.instance.def.requires_caller_location(self.tcx) {
+            let p = it.next().unwrap();
+            self.caller_loc = Some(self.read(p));
+        }
+        for l in mir.vars_and_temps_iter() {
+            let layout = self.layout(self.mono(mir.local_decls[l].ty));
+            if layout.is_unsized() {
+                self.unsup("unsized locals");
+                return false;
+            }
+            let p = self.stack(layout);
+            self.locals.push(p);
+        }
+        true
+    }
+
+    fn receive(&mut self, a: &ArgAbi<'tcx, Ty<'tcx>>, n: &mut usize, later: &mut Vec<(S, S, u64)>) -> Place<'tcx> {
+        let l = a.layout;
+        match &a.mode {
+            PassMode::Ignore => self.stack(l),
+            PassMode::Direct(_) if Self::by_ref_vector(l) => {
+                let ptr = self.param(*n, 8, false);
+                *n += 1;
+                Place { base: Base::Ptr(ptr), off: 0, meta: None, layout: l }
+            }
+            PassMode::Direct(_) | PassMode::Pair(..) => {
+                let p = self.stack(l);
+                let Base::Slot(s) = p.base else { unreachable!() };
+                for (off, w, f) in self.scalar_parts(l) {
+                    self.op(Op { op: op::PARAM, w: w as u8, cc: *n as u8, f: f & F_FLOAT, dst: s, doff: off as u32, ..Default::default() });
+                    *n += 1;
+                }
+                p
+            }
+            PassMode::Cast { .. } => {
+                let size = l.size.bytes();
+                let t = self.slot(size.next_multiple_of(8), 8);
+                for i in 0..size.div_ceil(8) {
+                    self.op(Op { op: op::PARAM, w: 8, cc: *n as u8, dst: t, doff: 8 * i as u32, ..Default::default() });
+                    *n += 1;
+                }
+                let p = self.stack(l);
+                let Base::Slot(s) = p.base else { unreachable!() };
+                later.push(((s, 0), (t, 0), size));
+                p
+            }
+            PassMode::Indirect { .. } => {
+                let ptr = self.param(*n, 8, false);
+                *n += 1;
+                Place { base: Base::Ptr(ptr), off: 0, meta: None, layout: l }
+            }
+            PassMode::IndirectUnsized { .. } => {
+                let ptr = self.param(*n, 8, false);
+                let meta = self.param(*n + 1, 8, false);
+                *n += 2;
+                Place { base: Base::Ptr(ptr), off: 0, meta: Some(meta), layout: l }
+            }
+        }
+    }
+
+    fn ret(&mut self) {
+        let v = self.read(self.locals[0]);
+        match &self.abi.ret.mode {
+            PassMode::Ignore => {}
+            PassMode::Indirect { .. } | PassMode::IndirectUnsized { .. } => {
+                let p = self.ret_ptr.unwrap(); // Win64 returns the pointer in rax
+                self.op(Op { op: op::RETSET, w: 8, a: p.0, aoff: p.1, ..Default::default() });
+            }
+            PassMode::Direct(_) | PassMode::Pair(..) => {
+                let (mut ints, mut floats) = (0, 0);
+                for (off, w, f) in self.scalar_parts(v.layout) {
+                    let s = self.part(v, off, w);
+                    let reg = if f & F_FLOAT != 0 { &mut floats } else { &mut ints };
+                    self.r.op(Op { op: op::RETSET, w: w as u8, cc: *reg, f, a: s.0, aoff: s.1, ..Default::default() });
+                    *reg += 1;
+                }
+            }
+            PassMode::Cast { cast, .. } => {
+                let size = v.layout.size.bytes();
+                let t = self.slot(size.next_multiple_of(8), 16);
+                let s = self.part(v, 0, size);
+                self.copy((t, 0), s, size);
+                if cast.rest.unit.size.bytes() == 16 && cast.rest.unit.kind != rustc_abi::RegKind::Integer {
+                    self.op(Op { op: op::RETSET, w: 16, a: t, ..Default::default() });
+                } else {
+                    for i in 0..size.div_ceil(8) {
+                        self.op(Op { op: op::RETSET, w: 8, cc: i as u8, a: t, aoff: 8 * i as u32, ..Default::default() });
+                    }
+                }
+            }
+        }
+        self.op(Op { op: op::RET, ..Default::default() });
+    }
+
+    // --- calls ---
+
+    fn call_abi(&mut self, callee: Callee, abi: &FnAbi<'tcx, Ty<'tcx>>, args: &[V<'tcx>], self_ptr: Option<S>, dest: Place<'tcx>) {
+        let mut out: Vec<(S, u64, u8)> = vec![];
+        let mut dest = dest;
+        if let Base::Ptr(p) = dest.base {
+            // The callee may change the variable this pointer came from.
+            let c = self.tmp(8);
+            self.copy(c, p, 8);
+            dest.base = Base::Ptr(c);
+        }
+        if matches!(abi.ret.mode, PassMode::Indirect { .. }) {
+            out.push((self.addr(dest), 8, 0));
+        }
+        for (i, (&v, a)) in args.iter().zip(&abi.args).enumerate() {
+            if i == 0 && let Some(p) = self_ptr {
+                out.push((p, 8, 0));
+                continue;
+            }
+            let size = v.layout.size.bytes();
+            match &a.mode {
+                PassMode::Ignore => {}
+                PassMode::Direct(_) if Self::by_ref_vector(a.layout) => {
+                    let t = self.stack(v.layout);
+                    self.write(t, v);
+                    out.push((self.addr(t), 8, 0));
+                }
+                PassMode::Direct(_) | PassMode::Pair(..) => {
+                    for (off, w, f) in self.scalar_parts(a.layout) {
+                        out.push((self.part(v, off, w), w, f));
+                    }
+                }
+                PassMode::Cast { .. } => {
+                    let t = self.slot(size.next_multiple_of(8), 8);
+                    let s = self.part(v, 0, size);
+                    self.copy((t, 0), s, size);
+                    for i in 0..size.div_ceil(8) {
+                        out.push(((t, 8 * i as u32), 8, 0));
+                    }
+                }
+                PassMode::Indirect { .. } => {
+                    let t = self.stack(v.layout);
+                    self.write(t, v);
+                    out.push((self.addr(t), 8, 0));
+                }
+                PassMode::IndirectUnsized { .. } => {
+                    let Kind::Mem(p) = v.k else { unreachable!() };
+                    out.push((self.addr(p), 8, 0));
+                    out.push((p.meta.unwrap(), 8, 0));
+                }
+            }
+        }
+        if abi.c_variadic && out.iter().any(|a| a.2 & F_FLOAT != 0) {
+            self.unsup("passing floats to C-variadic functions");
+        }
+        self.call_raw(callee, &out);
+        match &abi.ret.mode {
+            PassMode::Ignore | PassMode::Indirect { .. } | PassMode::IndirectUnsized { .. } => {}
+            PassMode::Direct(_) | PassMode::Pair(..) => {
+                let t = self.stack(abi.ret.layout);
+                let Base::Slot(ts) = t.base else { unreachable!() };
+                let (mut ints, mut floats) = (0, 0);
+                for (off, w, f) in self.scalar_parts(abi.ret.layout) {
+                    let reg = if f & F_FLOAT != 0 { &mut floats } else { &mut ints };
+                    self.r.retget((ts, off as u32), w, *reg, f & F_FLOAT);
+                    *reg += 1;
+                }
+                let v = self.read(t);
+                self.write(dest, v);
+            }
+            PassMode::Cast { cast, .. } => {
+                let size = abi.ret.layout.size.bytes();
+                let t = self.slot(size.next_multiple_of(8), 16);
+                if cast.rest.unit.size.bytes() == 16 && cast.rest.unit.kind != rustc_abi::RegKind::Integer {
+                    self.retget((t, 0), 16, 0, 0);
+                } else {
+                    for i in 0..size.div_ceil(8) {
+                        self.retget((t, 8 * i as u32), 8, i as u8, 0);
+                    }
+                }
+                let v = self.val((t, 0), abi.ret.layout);
+                self.write(dest, v);
+            }
+        }
+    }
+
+    fn call(&mut self, si: SourceInfo, func: &Operand<'tcx>, args: &[Spanned<Operand<'tcx>>], dest: mir::Place<'tcx>, target: Option<BasicBlock>) {
+        let fty = self.mono(func.ty(self.mir, self.tcx));
+        let sig = fty.fn_sig(self.tcx);
+        let mut instance = None;
+        if let ty::FnDef(def, ga) = fty.kind() {
+            let inst = Instance::expect_resolve(self.tcx, env(), def, ga.no_bound_vars().unwrap(), si.span);
+            instance = Some(inst);
+            match inst.def {
+                InstanceKind::Intrinsic(_) => match self.intrinsic(si, inst, args, dest, target) {
+                    Some(fallback) => instance = Some(fallback),
+                    None => {
+                        match target {
+                            Some(t) => { let l = self.block(t); self.jmp(l) }
+                            None => self.trap(),
+                        }
+                        return;
+                    }
+                },
+                InstanceKind::LlvmIntrinsic(_) => {
+                    let name = self.tcx.symbol_name(inst).name;
+                    if name != "llvm.x86.sse2.pause" {
+                        return self.unsup(&format!("the LLVM intrinsic `{name}`"));
+                    }
+                    self.op(Op { op: op::PAUSE, ..Default::default() });
+                    let l = self.block(target.unwrap());
+                    return self.jmp(l);
+                }
+                InstanceKind::Shim(ShimKind::DropGlue(_, None)) => {
+                    let l = self.block(target.unwrap());
+                    return self.jmp(l);
+                }
+                _ => {}
+            }
+        }
+        let extra = &args[sig.inputs().skip_binder().len()..];
+        let extra = self.tcx.mk_type_list_from_iter(
+            extra.iter().map(|a| self.mono(a.node.ty(self.mir, self.tcx))));
+        let abi = match instance {
+            Some(i) => self.r.cx.fn_abi_of_instance(i, extra),
+            None => self.r.cx.fn_abi_of_fn_ptr(sig, extra),
+        };
+        let dest = self.place(dest);
+        let mut vals: Vec<V<'tcx>> = vec![];
+        if sig.abi() == ExternAbi::RustCall {
+            // The last argument is a tuple whose fields are passed separately.
+            let (tup, first) = args.split_last().unwrap();
+            for a in first {
+                vals.push(self.operand(&a.node));
+            }
+            let t = self.operand(&tup.node);
+            let tp = match t.k {
+                Kind::Mem(p) => p,
+                Kind::Imm(_) => {
+                    let p = self.stack(t.layout);
+                    self.write(p, t);
+                    p
+                }
+            };
+            for i in 0..t.layout.fields.count() {
+                let f = self.field(tp, i);
+                vals.push(self.read(f));
+            }
+        } else {
+            for a in args {
+                vals.push(self.operand(&a.node));
+            }
+        }
+        if instance.is_some_and(|i| i.def.requires_caller_location(self.tcx)) {
+            vals.push(self.caller_location(si));
+        }
+        assert_eq!(vals.len(), abi.args.len(), "argument count mismatch calling {fty:?}");
+
+        let (callee, self_ptr) = match instance {
+            Some(Instance { def: InstanceKind::Virtual(_, idx), .. }) => {
+                let (p, vt) = self.dyn_self(vals[0]);
+                (Callee::Ptr(self.load(vt, 8 * idx as i64, 8)), Some(p))
+            }
+            Some(i) => (Callee::Sym(self.r.cx.instance_sym(i)), None),
+            None => {
+                let f = self.operand(func);
+                (Callee::Ptr(self.scalar(f)), None)
+            }
+        };
+        self.call_abi(callee, abi, &vals, self_ptr, dest);
+        match target {
+            Some(t) => {
+                let l = self.block(t);
+                self.jmp(l);
+            }
+            None => self.trap(),
+        }
+    }
+
+    /// Splits a trait-object receiver into its data pointer and vtable.
+    fn dyn_self(&mut self, v: V<'tcx>) -> (S, S) {
+        if let BackendRepr::ScalarPair { .. } = v.layout.backend_repr {
+            return self.pair(v);
+        }
+        let Kind::Mem(p) = v.k else { unreachable!() };
+        let meta = p.meta.expect("virtual call on a thin receiver");
+        (self.addr(p), meta)
+    }
+
+    fn caller_location(&mut self, si: SourceInfo) -> V<'tcx> {
+        let (mir, loc, tcx) = (self.mir, self.caller_loc, self.tcx);
+        mir.caller_location_span(si, loc, tcx, |span| {
+            let c = tcx.span_as_caller_location(span);
+            self.constant(c, tcx.caller_location_ty())
+        })
+    }
+
+    /// Calls a panic lang item whose arguments are all scalars.
+    fn panic(&mut self, item: LangItem, args: &[S], loc: Option<SourceInfo>) {
+        let def = self.tcx.require_lang_item(item, self.span);
+        let sym = self.r.cx.instance_sym(Instance::mono(self.tcx, def));
+        let mut a = args.to_vec();
+        if let Some(si) = loc {
+            let l = self.caller_location(si);
+            a.push(self.scalar(l));
+        }
+        self.call_c(Callee::Sym(sym), &a, false);
+        self.trap();
+    }
+
+    fn panic_str(&mut self, msg: &str) {
+        let id = self.tcx.allocate_bytes_dedup(msg.as_bytes(), rustc_const_eval::interpret::CTFE_ALLOC_SALT);
+        let s = self.r.cx.alloc_sym(id);
+        let p = self.symaddr(s, 0);
+        let n = self.konst(msg.len() as u128, 8);
+        self.panic(LangItem::PanicNounwind, &[p, n], None);
+    }
+
+    fn drop_place(&mut self, p: Place<'tcx>, target: BasicBlock) {
+        let l = self.block(target);
+        let inst = Instance::resolve_drop_glue(self.tcx, p.layout.ty);
+        if !matches!(inst.def, InstanceKind::Shim(ShimKind::DropGlue(_, None))) {
+            let a = self.addr(p);
+            if let ty::Dynamic(..) = p.layout.ty.kind() {
+                let f = self.load(p.meta.unwrap(), 8 * ty::COMMON_VTABLE_ENTRIES_DROPINPLACE as i64, 8);
+                self.br(op::BRZ, f, 8, l);
+                self.call_c(Callee::Ptr(f), &[a], false);
+            } else {
+                let c = self.r.cx.instance_sym(inst);
+                let mut args = vec![a];
+                args.extend(p.meta);
+                self.call_c(Callee::Sym(c), &args, false);
+            }
+        }
+        self.jmp(l);
+    }
+
+    // --- body ---
+
+    fn body(&mut self) {
+        let mir = self.mir;
+        // MIR's entry block comes first, so control falls into it.
+        let live = traversal::mono_reachable_as_bitset(mir, self.tcx, self.instance);
+        for (bb, data) in mir.basic_blocks.iter_enumerated() {
+            let l = self.block(bb);
+            self.place_label(l);
+            // With panic=abort nothing ever runs a cleanup block.
+            if !live.contains(bb) || data.is_cleanup {
+                self.trap();
+                continue;
+            }
+            for s in &data.statements {
+                self.span = s.source_info.span;
+                self.statement(s);
+            }
+            let t = &data.terminator;
+            self.span = t.source_info.span;
+            self.terminator(t);
+        }
+    }
+
+    fn terminator(&mut self, t: &Terminator<'tcx>) {
+        match &t.kind {
+            TerminatorKind::Goto { target, .. } => {
+                let l = self.block(*target);
+                self.jmp(l);
+            }
+            TerminatorKind::Return => self.ret(),
+            TerminatorKind::Unreachable | TerminatorKind::UnwindResume => self.trap(),
+            TerminatorKind::UnwindTerminate(r) => self.panic(r.lang_item(), &[], None),
+            TerminatorKind::Drop { place, target, .. } => {
+                let p = self.place(*place);
+                self.drop_place(p, *target);
+            }
+            TerminatorKind::SwitchInt { discr, targets } => {
+                let d = self.operand(discr);
+                let w = d.layout.size.bytes();
+                let s = self.scalar(d);
+                for (v, bb) in targets.iter() {
+                    let l = self.block(bb);
+                    if w == 16 {
+                        let k = self.konst(v, 16);
+                        let c = self.cmp(cmp::EQ, 16, false, s, Rhs::S(k));
+                        self.br(op::BRNZ, c, 1, l);
+                    } else {
+                        self.op(Op { op: op::BREQ, w: w as u8, a: s.0, aoff: s.1, c: l, imm: v as i64, ..Default::default() });
+                    }
+                }
+                let l = self.block(targets.otherwise());
+                self.jmp(l);
+            }
+            TerminatorKind::Assert { cond, expected, msg, target, .. } => {
+                let l = self.block(*target);
+                if !self.tcx.sess.overflow_checks() && msg.is_optional_overflow_check() {
+                    return self.jmp(l);
+                }
+                let c = self.operand(cond);
+                let c = self.scalar(c);
+                self.br(if *expected { op::BRNZ } else { op::BRZ }, c, 1, l);
+                let mut args = vec![];
+                let mut get = |fx: &mut Self, o: &Operand<'tcx>| {
+                    let v = fx.operand(o);
+                    let s = fx.scalar(v);
+                    let n = v.layout.size.bytes();
+                    if n == 16 {
+                        args.extend([s, (s.0, s.1 + 8)]);
+                    } else {
+                        let s = if n == 8 { s } else { fx.ext(s, n, 8, false) };
+                        args.push(s);
+                    }
+                };
+                let item = match &**msg {
+                    AssertKind::BoundsCheck { len, index } => {
+                        get(self, index);
+                        get(self, len);
+                        LangItem::PanicBoundsCheck
+                    }
+                    AssertKind::MisalignedPointerDereference { required, found } => {
+                        get(self, required);
+                        get(self, found);
+                        LangItem::PanicMisalignedPointerDereference
+                    }
+                    AssertKind::NullPointerDereference => LangItem::PanicNullPointerDereference,
+                    AssertKind::NullReferenceConstructed => LangItem::PanicNullReferenceConstructed,
+                    AssertKind::InvalidEnumConstruction(s) => {
+                        get(self, s);
+                        LangItem::PanicInvalidEnumConstruction
+                    }
+                    m => m.panic_function(),
+                };
+                self.panic(item, &args, Some(t.source_info));
+            }
+            TerminatorKind::Call { func, args, destination, target, fn_span, .. } => {
+                let si = SourceInfo { span: *fn_span, ..t.source_info };
+                self.call(si, func, args, *destination, *target);
+            }
+            TerminatorKind::InlineAsm { template, operands, targets, .. } => {
+                // The one form std needs so far: `__fastfail`, used by `abort`.
+                if let [rustc_ast::InlineAsmTemplatePiece::String(t)] = &template[..]
+                    && matches!(&**t, "int $0x29" | "int $$0x29")
+                    && let [InlineAsmOperand::In { value, .. }] = &operands[..]
+                    && targets.is_empty()
+                {
+                    let v = self.operand(value);
+                    let s = self.scalar(v);
+                    self.op(Op { op: op::ARG, w: 4, a: s.0, aoff: s.1, ..Default::default() });
+                    self.op(Op { op: op::TRAP, cc: 1, ..Default::default() });
+                } else {
+                    self.unsup("inline assembly");
+                }
+            }
+            TerminatorKind::TailCall { .. } => self.unsup("explicit tail calls"),
+            k => rustc_span::bug!("unexpected terminator in codegen: {k:?}"),
+        }
+    }
+
+    fn statement(&mut self, s: &Statement<'tcx>) {
+        match &s.kind {
+            StatementKind::Assign(a) => {
+                let d = self.place(a.0);
+                self.rvalue(d, &a.1);
+            }
+            StatementKind::SetDiscriminant { place, variant_index } => {
+                let p = self.place(**place);
+                self.set_discr(p, *variant_index);
+            }
+            StatementKind::Intrinsic(i) => match &**i {
+                NonDivergingIntrinsic::Assume(_) => {}
+                NonDivergingIntrinsic::CopyNonOverlapping(c) => {
+                    let (d, s, n) = (self.operand(&c.dst), self.operand(&c.src), self.operand(&c.count));
+                    self.mem_op("memcpy", d, s, n);
+                }
+            },
+            _ => {}
+        }
+    }
+
+    /// memcpy/memmove of `count` elements of the type `dst` points to.
+    fn mem_op(&mut self, f: &str, dst: V<'tcx>, src: V<'tcx>, count: V<'tcx>) {
+        let el = self.layout(dst.layout.ty.builtin_deref(true).unwrap()).size.bytes();
+        let (d, s, n) = (self.scalar(dst), self.scalar(src), self.scalar(count));
+        let n = self.bin(bin::MUL, 8, false, n, Rhs::I(el as i64));
+        self.call_lib(f, &[d, s, n], false);
+    }
+
+    fn rvalue(&mut self, d: Place<'tcx>, rv: &Rvalue<'tcx>) {
+        match rv {
+            Rvalue::Use(o, _) | Rvalue::WrapUnsafeBinder(o, _) => {
+                let v = self.operand(o);
+                self.write(d, v);
+            }
+            Rvalue::Ref(_, _, p) | Rvalue::RawPtr(_, p) => {
+                let p = self.place(*p);
+                let a = self.addr(p);
+                match p.meta {
+                    Some(m) if self.has_meta(p.layout.ty) => self.write_pair(d, a, m),
+                    _ => self.write_s(d, a),
+                }
+            }
+            Rvalue::Reborrow(_, _, p) => {
+                let p = self.place(*p);
+                let v = self.read(p);
+                self.write(d, v);
+            }
+            Rvalue::ThreadLocalRef(def) => {
+                if !def.is_local() && self.tcx.needs_thread_local_shim(*def) {
+                    let i = Instance { def: InstanceKind::Shim(ShimKind::ThreadLocal(*def)), args: ty::GenericArgs::empty() };
+                    let c = self.r.cx.instance_sym(i);
+                    let p = self.call_c(Callee::Sym(c), &[], true).unwrap();
+                    self.write_s(d, p);
+                } else {
+                    self.unsup("thread-local statics");
+                }
+            }
+            Rvalue::BinaryOp(o, ab) => {
+                let (a, b) = (self.operand(&ab.0), self.operand(&ab.1));
+                self.binop(d, *o, a, b);
+            }
+            Rvalue::UnaryOp(o, a) => {
+                let v = self.operand(a);
+                let w = v.layout.size.bytes();
+                match o {
+                    UnOp::PtrMetadata => {
+                        if let BackendRepr::ScalarPair { .. } = v.layout.backend_repr {
+                            let m = self.pair(v).1;
+                            self.write_s(d, m);
+                        }
+                    }
+                    UnOp::Not if v.layout.ty.is_bool() => {
+                        let s = self.scalar(v);
+                        let r = self.bin(bin::XOR, 1, false, s, Rhs::I(1));
+                        self.write_s(d, r);
+                    }
+                    UnOp::Neg if let Some(n) = float_size(v.layout.ty) => {
+                        // Flip the sign bit, which sits in the last (at most 8-byte) chunk.
+                        self.write(d, v);
+                        let hi = n.saturating_sub(8);
+                        let cw = n.min(8);
+                        let s = self.part(v, hi, cw);
+                        let r = self.bin(bin::XOR, cw, false, s, Rhs::I((1u64 << (8 * cw - 1)) as i64));
+                        match d.base {
+                            Base::Slot(x) => self.copy((x, (d.off + hi as i64) as u32), r, cw),
+                            Base::Ptr(p) => self.store(p, d.off + hi as i64, r, cw),
+                        }
+                    }
+                    UnOp::Not | UnOp::Neg => {
+                        let s = self.scalar(v);
+                        let r = self.un(if *o == UnOp::Not { un::NOT } else { un::NEG }, w, s);
+                        self.write_s(d, r);
+                    }
+                }
+            }
+            Rvalue::Discriminant(p) => {
+                let p = self.place(*p);
+                self.get_discr(d, p);
+            }
+            Rvalue::Repeat(o, n) => {
+                let v = self.operand(o);
+                let n = self.mono(*n).try_to_target_usize(self.tcx).unwrap();
+                self.repeat(d, v, n);
+            }
+            Rvalue::Aggregate(k, ops) => match &**k {
+                AggregateKind::RawPtr(..) => {
+                    let (p, m) = (self.operand(&ops[FieldIdx::from_u32(0)]), self.operand(&ops[FieldIdx::from_u32(1)]));
+                    let ps = self.scalar(p);
+                    if m.layout.is_zst() {
+                        self.write_s(d, ps);
+                    } else {
+                        let ms = self.scalar(m);
+                        self.write_pair(d, ps, ms);
+                    }
+                }
+                k => {
+                    let (variant, active) = match k {
+                        AggregateKind::Adt(_, v, _, _, a) => (*v, *a),
+                        _ => (FIRST_VARIANT, None),
+                    };
+                    let vd = if let AggregateKind::Adt(..) = k {
+                        Place { layout: d.layout.for_variant(&*self.r.cx, variant), ..d }
+                    } else {
+                        d
+                    };
+                    for (i, o) in ops.iter_enumerated() {
+                        let v = self.operand(o);
+                        let i = active.unwrap_or(i).index();
+                        let f = if let AggregateKind::Array(_) = k { self.index_const(d, i as u64) } else { self.field(vd, i) };
+                        self.write(f, v);
+                    }
+                    self.set_discr(d, variant);
+                }
+            },
+            Rvalue::Cast(k, o, ty) => {
+                let ty = self.mono(*ty);
+                self.cast(d, *k, o, ty);
+            }
+            Rvalue::CopyForDeref(_) => rustc_span::bug!("CopyForDeref in codegen"),
+        }
+    }
+
+    fn repeat(&mut self, d: Place<'tcx>, v: V<'tcx>, n: u64) {
+        let size = v.layout.size.bytes();
+        if size == 0 || n == 0 {
+            return;
+        }
+        let fill = match v.k {
+            Kind::Imm(0) => Some(self.konst(0, 8)),
+            _ if size == 1 => {
+                let s = self.scalar(v);
+                Some(self.ext(s, 1, 8, false))
+            }
+            _ => None,
+        };
+        if n <= 8 && size <= 8 {
+            for i in 0..n {
+                let e = self.index_const(d, i);
+                self.write(e, v);
+            }
+        } else if let Some(b) = fill {
+            let a = self.addr(d);
+            let len = self.konst((size * n) as u128, 8);
+            self.call_lib("memset", &[a, b, len], false);
+        } else {
+            let i = self.konst(0, 8);
+            let (top, done) = (self.label(), self.label());
+            self.place_label(top);
+            let c = self.cmp(cmp::EQ, 8, false, i, Rhs::I(n as i64));
+            self.br(op::BRNZ, c, 1, done);
+            let e = self.index(d, i);
+            self.write(e, v);
+            self.bin_to(i, op::BIN, bin::ADD, 8, false, i, Rhs::I(1), 0);
+            self.jmp(top);
+            self.place_label(done);
+        }
+    }
+
+    fn binop(&mut self, d: Place<'tcx>, o: BinOp, a: V<'tcx>, b: V<'tcx>) {
+        let ty = a.layout.ty;
+        let w = a.layout.size.bytes();
+        let sg = is_signed(ty);
+        let cc = match o {
+            BinOp::Eq => Some(cmp::EQ),
+            BinOp::Ne => Some(cmp::NE),
+            BinOp::Lt => Some(cmp::LT),
+            BinOp::Le => Some(cmp::LE),
+            BinOp::Gt => Some(cmp::GT),
+            BinOp::Ge => Some(cmp::GE),
+            _ => None,
+        };
+        if w == 0 {
+            // Comparing unit-like values.
+            let r = matches!(o, BinOp::Eq | BinOp::Le | BinOp::Ge) as u128;
+            let v = self.imm(r, d.layout);
+            return self.write(d, v);
+        }
+        if let Some(fw) = float_size(ty) {
+            if fw != 4 && fw != 8 {
+                return self.unsup("f16/f128 arithmetic");
+            }
+            let (x, y) = (self.scalar(a), self.scalar(b));
+            if o == BinOp::Rem {
+                let c = self.r.cx.sym(if fw == 4 { "fmodf" } else { "fmod" });
+                self.call_raw(Callee::Sym(c), &[(x, fw, F_FLOAT), (y, fw, F_FLOAT)]);
+                let t = self.tmp(fw);
+                self.retget(t, fw, 0, F_FLOAT);
+                return self.write_s(d, t);
+            }
+            let (code, k, rw) = match (cc, o) {
+                (Some(c), _) => (op::FCMP, c, 1),
+                (_, BinOp::Add) => (op::FBIN, fbin::ADD, fw),
+                (_, BinOp::Sub) => (op::FBIN, fbin::SUB, fw),
+                (_, BinOp::Mul) => (op::FBIN, fbin::MUL, fw),
+                (_, BinOp::Div) => (op::FBIN, fbin::DIV, fw),
+                _ => rustc_span::bug!("float op {o:?}"),
+            };
+            let t = self.tmp(rw);
+            self.op(Op { op: code, w: fw as u8, cc: k, dst: t.0, a: x.0, aoff: x.1, b: y.0, boff: y.1, ..Default::default() });
+            return self.write_s(d, t);
+        }
+        if let (Some(c), BackendRepr::ScalarPair { .. }) = (cc, a.layout.backend_repr) {
+            // Wide pointers: compare addresses, then metadata.
+            let ((p, m), (q, n)) = (self.pair(a), self.pair(b));
+            let r = if c == cmp::EQ || c == cmp::NE {
+                let (x, y) = (self.cmp(c, 8, false, p, Rhs::S(q)), self.cmp(c, 8, false, m, Rhs::S(n)));
+                self.bin(if c == cmp::EQ { bin::AND } else { bin::OR }, 1, false, x, Rhs::S(y))
+            } else {
+                let strict = if c == cmp::LT || c == cmp::LE { cmp::LT } else { cmp::GT };
+                let eq = self.cmp(cmp::EQ, 8, false, p, Rhs::S(q));
+                let hi = self.cmp(strict, 8, false, p, Rhs::S(q));
+                let lo = self.cmp(c, 8, false, m, Rhs::S(n));
+                self.select(eq, 1, lo, hi)
+            };
+            return self.write_s(d, r);
+        }
+        let x = self.scalar(a);
+        if let Some(c) = cc {
+            let y = self.rhs(b, sg);
+            let r = self.cmp(c, w, sg, x, y);
+            return self.write_s(d, r);
+        }
+        match o {
+            BinOp::Cmp => {
+                let y = self.rhs(b, sg);
+                let gt = self.cmp(cmp::GT, w, sg, x, y);
+                let lt = self.cmp(cmp::LT, w, sg, x, y);
+                let r = self.bin(bin::SUB, 1, false, gt, Rhs::S(lt));
+                self.write_s(d, r);
+            }
+            BinOp::Offset => {
+                let el = self.layout(ty.builtin_deref(true).unwrap()).size.bytes();
+                let y = self.scalar(b);
+                let o = self.bin(bin::MUL, 8, false, y, Rhs::I(el as i64));
+                let r = self.bin(bin::ADD, 8, false, x, Rhs::S(o));
+                self.write_s(d, r);
+            }
+            BinOp::Shl | BinOp::ShlUnchecked | BinOp::Shr | BinOp::ShrUnchecked => {
+                let k = if matches!(o, BinOp::Shl | BinOp::ShlUnchecked) { bin::SHL } else { bin::SHR };
+                let y = self.shift_amount(b, w);
+                let r = self.bin(k, w, sg, x, y);
+                self.write_s(d, r);
+            }
+            BinOp::AddWithOverflow | BinOp::SubWithOverflow | BinOp::MulWithOverflow => {
+                let k = match o {
+                    BinOp::AddWithOverflow => bin::ADD,
+                    BinOp::SubWithOverflow => bin::SUB,
+                    _ => bin::MUL,
+                };
+                let (r, f) = self.overflowing(k, w, sg, x, b);
+                self.write_pair(d, r, f);
+            }
+            BinOp::Div | BinOp::Rem if w == 16 => {
+                let y = self.scalar(b);
+                let name = match (o == BinOp::Div, sg) {
+                    (true, true) => "__divti3",
+                    (true, false) => "__udivti3",
+                    (false, true) => "__modti3",
+                    (false, false) => "__umodti3",
+                };
+                let r = self.call128(name, x, y, None);
+                self.write_s(d, r);
+            }
+            _ => {
+                let k = match o {
+                    BinOp::Add | BinOp::AddUnchecked => bin::ADD,
+                    BinOp::Sub | BinOp::SubUnchecked => bin::SUB,
+                    BinOp::Mul | BinOp::MulUnchecked => bin::MUL,
+                    BinOp::Div => bin::DIV,
+                    BinOp::Rem => bin::REM,
+                    BinOp::BitXor => bin::XOR,
+                    BinOp::BitAnd => bin::AND,
+                    BinOp::BitOr => bin::OR,
+                    _ => unreachable!(),
+                };
+                let y = self.rhs(b, sg);
+                let r = self.bin(k, w, sg, x, y);
+                self.write_s(d, r);
+            }
+        }
+    }
+
+    /// Shift counts may have any integer type; only the low bits matter.
+    fn shift_amount(&mut self, b: V<'tcx>, w: u64) -> Rhs {
+        if let Kind::Imm(i) = b.k {
+            return Rhs::I((i as u64 & (8 * w - 1)) as i64);
+        }
+        let s = self.part(b, 0, 1);
+        let e = self.ext(s, 1, w.min(8), false);
+        Rhs::S(if w == 16 { self.bin(bin::AND, 8, false, e, Rhs::I(127)) } else { e })
+    }
+
+    fn overflowing(&mut self, k: u8, w: u64, sg: bool, x: S, b: V<'tcx>) -> (S, S) {
+        if w == 16 && k == bin::MUL {
+            let y = self.scalar(b);
+            let o = self.konst(0, 4);
+            let r = self.call128(if sg { "__rust_i128_mulo" } else { "__rust_u128_mulo" }, x, y, Some(o));
+            return (r, self.cmp(cmp::NE, 4, false, o, Rhs::I(0)));
+        }
+        let y = self.rhs(b, sg);
+        // Result and flag share a slot because the record addresses both from one base.
+        let d = (self.slot(w + 8, w), 0);
+        self.bin_to(d, op::OVF, k, w, sg, x, y, w as u32);
+        (d, (d.0, w as u32))
+    }
+
+    /// 128-bit runtime call: operands by pointer, result in xmm0.
+    fn call128(&mut self, name: &str, x: S, y: S, ovf: Option<S>) -> S {
+        // The callee may assume 16-byte alignment and may overwrite its arguments.
+        let (a, b) = (self.tmp(16), self.tmp(16));
+        self.copy(a, x, 16);
+        self.copy(b, y, 16);
+        let mut args = vec![self.lea(a), self.lea(b)];
+        if let Some(o) = ovf {
+            args.push(self.lea(o));
+        }
+        self.call_lib(name, &args, false);
+        let t = self.tmp(16);
+        self.retget(t, 16, 0, 0);
+        t
+    }
+
+    fn cast(&mut self, d: Place<'tcx>, k: CastKind, o: &Operand<'tcx>, ty: Ty<'tcx>) {
+        if let CastKind::PointerCoercion(PointerCoercion::ReifyFnPointer(_), _) = k {
+            let from = self.mono(o.ty(self.mir, self.tcx));
+            let ty::FnDef(def, args) = from.kind() else { rustc_span::bug!("reify {from:?}") };
+            let i = Instance::resolve_for_fn_ptr(self.tcx, env(), def, args.no_bound_vars().unwrap()).unwrap();
+            let s = self.r.cx.instance_sym(i);
+            let p = self.symaddr(s, 0);
+            return self.write_s(d, p);
+        }
+        let v = self.operand(o);
+        let from = v.layout.ty;
+        match k {
+            CastKind::PointerCoercion(PointerCoercion::ClosureFnPointer(_), _) => {
+                let ty::Closure(def, args) = from.kind() else { rustc_span::bug!("closure cast {from:?}") };
+                let i = Instance::resolve_closure(self.tcx, def, args, ty::ClosureKind::FnOnce);
+                let s = self.r.cx.instance_sym(i);
+                let p = self.symaddr(s, 0);
+                self.write_s(d, p);
+            }
+            CastKind::PointerCoercion(PointerCoercion::Unsize, _) => self.unsize(d, v),
+            CastKind::Transmute | CastKind::BoxDerefTransmute | CastKind::Subtype
+            | CastKind::PointerCoercion(PointerCoercion::UnsafeFnPointer, _) => {
+                if v.layout.size != d.layout.size {
+                    return self.trap(); // unreachable by construction: transmute of unequal sizes
+                }
+                self.write(d, v)
+            }
+            CastKind::PointerCoercion(..) => rustc_span::bug!("{k:?} in codegen"),
+            _ => {
+                let (fw, tw) = (v.layout.size.bytes(), d.layout.size.bytes());
+                if let BackendRepr::ScalarPair { .. } = v.layout.backend_repr {
+                    if let BackendRepr::ScalarPair { .. } = d.layout.backend_repr {
+                        return self.write(d, v);
+                    }
+                    let p = self.pair(v).0;
+                    return self.write_s(d, p);
+                }
+                let (ff, tf) = (float_size(from), float_size(ty));
+                if [ff, tf].iter().any(|f| matches!(f, Some(2 | 16))) || (ff.is_some() || tf.is_some()) && fw.max(tw) == 16 {
+                    return self.unsup("f16/f128 and 128-bit float casts");
+                }
+                let s = self.scalar(v);
+                let code = match (ff, tf) {
+                    (None, None) => op::EXT,
+                    (None, Some(_)) => op::I2F,
+                    (Some(_), None) => op::F2I,
+                    (Some(_), Some(_)) if fw == tw => return self.write(d, v),
+                    (Some(_), Some(_)) => op::F2F,
+                };
+                let sg = if code == op::F2I { is_signed(ty) } else { is_signed(from) };
+                let t = self.tmp(tw);
+                self.op(Op { op: code, w: fw as u8, cc: tw as u8, f: sg as u8, dst: t.0, a: s.0, aoff: s.1, ..Default::default() });
+                self.write_s(d, t);
+            }
+        }
+    }
+
+    fn unsize_meta(&mut self, a: Ty<'tcx>, b: Ty<'tcx>, old: Option<S>) -> S {
+        let (a, b) = self.tcx.struct_lockstep_tails_for_codegen(a, b, env());
+        match (a.kind(), b.kind()) {
+            (ty::Array(_, n), ty::Slice(_)) => {
+                let n = n.try_to_target_usize(self.tcx).unwrap();
+                self.konst(n as u128, 8)
+            }
+            (ty::Dynamic(da, _), ty::Dynamic(db, _)) => {
+                let old = old.unwrap();
+                if da.principal_def_id() == db.principal_def_id() || db.principal_def_id().is_none() {
+                    return old;
+                }
+                match self.tcx.supertrait_vtable_slot((a, b)) {
+                    Some(i) => self.load(old, 8 * i as i64, 8),
+                    None => old,
+                }
+            }
+            (_, ty::Dynamic(db, _)) => {
+                let tr = db.principal().map(|p| self.tcx.instantiate_bound_regions_with_erased(p));
+                let s = self.r.cx.vtable_sym(a, tr);
+                self.symaddr(s, 0)
+            }
+            _ => rustc_span::bug!("invalid unsizing {a:?} -> {b:?}"),
+        }
+    }
+
+    fn unsize(&mut self, d: Place<'tcx>, v: V<'tcx>) {
+        let (a, b) = (v.layout.ty, d.layout.ty);
+        if let (Some(pa), Some(pb)) = (a.builtin_deref(true), b.builtin_deref(true)) {
+            let (p, old) = if self.has_meta(pa) {
+                let (p, m) = self.pair(v);
+                (p, Some(m))
+            } else {
+                (self.scalar(v), None)
+            };
+            let m = self.unsize_meta(pa, pb, old);
+            return self.write_pair(d, p, m);
+        }
+        // Smart pointer: exactly one field actually changes type.
+        let Kind::Mem(src) = v.k else {
+            let t = self.stack(v.layout);
+            self.write(t, v);
+            let v = self.read(t);
+            return self.unsize(d, v);
+        };
+        if let (ty::Pat(x, _), ty::Pat(y, _)) = (a.kind(), b.kind()) {
+            let sv = Place { layout: self.layout(x), ..src };
+            let dv = Place { layout: self.layout(y), ..d };
+            let sv = self.read(sv);
+            return self.unsize(dv, sv);
+        }
+        for i in 0..v.layout.fields.count() {
+            let (sf, df) = (self.field(src, i), self.field(d, i));
+            if df.layout.is_zst() {
+                continue;
+            }
+            let fv = self.read(sf);
+            if sf.layout.ty == df.layout.ty {
+                self.write(df, fv);
+            } else {
+                self.unsize(df, fv);
+            }
+        }
+    }
+
+    // --- enums ---
+
+    fn set_discr(&mut self, p: Place<'tcx>, v: VariantIdx) {
+        if p.layout.is_variant_uninhabited(v) {
+            return;
+        }
+        let Variants::Multiple { tag_field, ref tag_encoding, .. } = p.layout.variants else { return };
+        let value = match *tag_encoding {
+            TagEncoding::Direct => p.layout.ty.discriminant_for_variant(self.tcx, v).unwrap().val,
+            TagEncoding::Niche { untagged_variant, ref niche_variants, niche_start } => {
+                if v == untagged_variant {
+                    return;
+                }
+                ((v.as_u32() - niche_variants.start.as_u32()) as u128).wrapping_add(niche_start)
+            }
+        };
+        let f = self.field(p, tag_field.index());
+        let iv = self.imm(f.layout.size.truncate(value), f.layout);
+        self.write(f, iv);
+    }
+
+    fn get_discr(&mut self, d: Place<'tcx>, p: Place<'tcx>) {
+        let dw = d.layout.size.bytes();
+        if p.layout.is_uninhabited() {
+            return;
+        }
+        let (tag, tag_field, enc) = match &p.layout.variants {
+            Variants::Empty => return,
+            Variants::Single { index } => {
+                let v = p.layout.ty.discriminant_for_variant(self.tcx, *index)
+                    .map_or(index.as_u32() as u128, |x| x.val);
+                let iv = self.imm(d.layout.size.truncate(v), d.layout);
+                return self.write(d, iv);
+            }
+            Variants::Multiple { tag, tag_field, tag_encoding, .. } => (*tag, *tag_field, tag_encoding.clone()),
+        };
+        let f = self.field(p, tag_field.index());
+        let w = f.layout.size.bytes();
+        let fv = self.read(f);
+        let t = self.scalar(fv);
+        match enc {
+            TagEncoding::Direct => {
+                let sg = matches!(tag.primitive(), Primitive::Int(_, rustc_abi::Signedness::Signed));
+                let r = self.ext(t, w, dw, sg);
+                self.write_s(d, r);
+            }
+            TagEncoding::Niche { untagged_variant, niche_variants, niche_start } => {
+                let start = niche_variants.start.as_u32() as u128;
+                let max = (niche_variants.last.as_u32() - niche_variants.start.as_u32()) as u128;
+                let ns = Size::from_bytes(w).truncate(niche_start);
+                let k = |fx: &mut Self, v: u128| if w == 16 { Rhs::S(fx.konst(v, 16)) } else { Rhs::I(v as i64) };
+                let nk = k(self, ns);
+                let rel = self.bin(bin::SUB, w, false, t, nk);
+                let mk = k(self, max);
+                let is_niche = self.cmp(cmp::LE, w, false, rel, mk);
+                let wide = self.ext(rel, w, dw, false);
+                let sk = if dw == 16 { Rhs::S(self.konst(start, 16)) } else { Rhs::I(start as i64) };
+                let tagged = self.bin(bin::ADD, dw, false, wide, sk);
+                let other = self.konst(untagged_variant.as_u32() as u128, dw);
+                let r = self.select(is_niche, dw, tagged, other);
+                self.write_s(d, r);
+            }
+        }
+    }
+
+    // --- intrinsics ---
+
+    /// Lowers an intrinsic call, or returns the instance to call instead.
+    fn intrinsic(&mut self, si: SourceInfo, inst: Instance<'tcx>, args: &[Spanned<Operand<'tcx>>], dest: mir::Place<'tcx>, target: Option<BasicBlock>) -> Option<Instance<'tcx>> {
+        let info = self.tcx.intrinsic(inst.def_id()).unwrap();
+        let name = self.tcx.item_name(inst.def_id());
+        let name = name.as_str();
+        let ga = inst.args;
+        const HANDLED: &[&str] = &[
+            "abort_immediate", "breakpoint", "copy", "volatile_copy_memory", "volatile_copy_nonoverlapping_memory",
+            "write_bytes", "volatile_set_memory", "size_of_val", "align_of_val", "vtable_size", "vtable_align",
+            "exact_div", "integer_max", "integer_min", "saturating_add", "saturating_sub", "rotate_left", "rotate_right",
+            "arith_offset", "ptr_mask", "ctlz", "ctlz_nonzero", "cttz", "cttz_nonzero", "ctpop", "bitreverse", "bswap",
+            "assert_inhabited", "assert_zero_valid", "assert_mem_uninitialized_valid", "volatile_load", "volatile_store",
+            "unaligned_volatile_load", "unaligned_volatile_store",
+            "nontemporal_store", "ptr_offset_from", "ptr_offset_from_unsigned", "caller_location", "catch_unwind",
+            "compare_bytes", "sqrtf32", "sqrtf64", "black_box", "raw_eq",
+        ];
+        const SIMD: &[&str] = &[
+            "simd_eq", "simd_ne", "simd_lt", "simd_le", "simd_gt", "simd_ge", "simd_add", "simd_sub", "simd_mul",
+            "simd_div", "simd_rem", "simd_and", "simd_or", "simd_xor", "simd_shl", "simd_shr", "simd_splat",
+            "simd_bitmask", "simd_extract", "simd_insert",
+        ];
+        if !HANDLED.contains(&name) && !SIMD.contains(&name) && !name.starts_with("atomic_") {
+            if info.must_be_overridden {
+                self.unsup(&format!("the `{name}` intrinsic"));
+                return None;
+            }
+            return Some(Instance::new_raw(inst.def_id(), ga));
+        }
+        let v: Vec<V<'tcx>> = args.iter().map(|a| self.operand(&a.node)).collect();
+        if target.is_none() {
+            if name != "abort_immediate" {
+                self.unsup(&format!("the diverging `{name}` intrinsic"));
+            }
+            return None;
+        }
+        let d = self.place(dest);
+        let w = v.first().map_or(0, |v| v.layout.size.bytes());
+        let sg = v.first().is_some_and(|v| is_signed(v.layout.ty));
+        match name {
+            "breakpoint" => self.trap(),
+            "copy" => self.mem_op("memmove", v[1], v[0], v[2]),
+            "volatile_copy_memory" => self.mem_op("memmove", v[0], v[1], v[2]),
+            "volatile_copy_nonoverlapping_memory" => self.mem_op("memcpy", v[0], v[1], v[2]),
+            "write_bytes" | "volatile_set_memory" => {
+                let el = self.layout(v[0].layout.ty.builtin_deref(true).unwrap()).size.bytes();
+                let (p, b, n) = (self.scalar(v[0]), self.scalar(v[1]), self.scalar(v[2]));
+                let b = self.ext(b, 1, 8, false);
+                let n = self.bin(bin::MUL, 8, false, n, Rhs::I(el as i64));
+                self.call_lib("memset", &[p, b, n], false);
+            }
+            "compare_bytes" => {
+                let a: Vec<S> = v.iter().map(|x| self.scalar(*x)).collect();
+                let r = self.call_lib("memcmp", &a, true).unwrap();
+                self.write_s(d, r);
+            }
+            "raw_eq" => {
+                let n = self.layout(ga.type_at(0)).size.bytes();
+                if n == 0 {
+                    let one = self.imm(1, d.layout);
+                    self.write(d, one);
+                } else {
+                    let (p, q) = (self.scalar(v[0]), self.scalar(v[1]));
+                    let n = self.konst(n as u128, 8);
+                    let r = self.call_lib("memcmp", &[p, q, n], true).unwrap();
+                    let e = self.cmp(cmp::EQ, 4, false, r, Rhs::I(0));
+                    self.write_s(d, e);
+                }
+            }
+            "size_of_val" | "align_of_val" => {
+                let l = self.layout(ga.type_at(0));
+                let meta = if let BackendRepr::ScalarPair { .. } = v[0].layout.backend_repr { Some(self.pair(v[0]).1) } else { None };
+                let (s, a) = self.size_align(l, meta);
+                self.write_s(d, if name == "size_of_val" { s } else { a });
+            }
+            "vtable_size" | "vtable_align" => {
+                let p = self.scalar(v[0]);
+                let i = if name == "vtable_size" { ty::COMMON_VTABLE_ENTRIES_SIZE } else { ty::COMMON_VTABLE_ENTRIES_ALIGN };
+                let r = self.load(p, 8 * i as i64, 8);
+                self.write_s(d, r);
+            }
+            "exact_div" => self.binop(d, BinOp::Div, v[0], v[1]),
+            "integer_max" | "integer_min" => {
+                let x = self.scalar(v[0]);
+                if w == 16 {
+                    let y = self.scalar(v[1]);
+                    let c = self.cmp(if name == "integer_max" { cmp::GE } else { cmp::LE }, 16, sg, x, Rhs::S(y));
+                    let r = self.select(c, 16, x, y);
+                    self.write_s(d, r);
+                } else {
+                    let y = self.rhs(v[1], sg);
+                    let r = self.bin(if name == "integer_max" { bin::MAX } else { bin::MIN }, w, sg, x, y);
+                    self.write_s(d, r);
+                }
+            }
+            "saturating_add" | "saturating_sub" => {
+                let add = name == "saturating_add";
+                let x = self.scalar(v[0]);
+                let (r, f) = self.overflowing(if add { bin::ADD } else { bin::SUB }, w, sg, x, v[1]);
+                let bits = 8 * w as u32;
+                let all = u128::MAX >> (128 - bits);
+                let sat = if !sg {
+                    self.konst(if add { all } else { 0 }, w)
+                } else {
+                    // Signed overflow always goes in the direction of the left operand's sign.
+                    let (lo, hi) = (self.konst(1 << (bits - 1), w), self.konst(all >> 1, w));
+                    let z = self.konst(0, w);
+                    let neg = self.cmp(cmp::LT, w, true, x, Rhs::S(z));
+                    self.select(neg, w, lo, hi)
+                };
+                let r = self.select(f, w, sat, r);
+                self.write_s(d, r);
+            }
+            "rotate_left" | "rotate_right" => {
+                let x = self.scalar(v[0]);
+                let left = name == "rotate_left";
+                if w == 16 {
+                    let n = self.part(v[1], 0, 1);
+                    let n = self.ext(n, 1, 8, false);
+                    let n = self.bin(bin::AND, 8, false, n, Rhs::I(127));
+                    let m = self.un(un::NEG, 8, n);
+                    let m = self.bin(bin::AND, 8, false, m, Rhs::I(127));
+                    let a = self.bin(if left { bin::SHL } else { bin::SHR }, 16, false, x, Rhs::S(n));
+                    let b = self.bin(if left { bin::SHR } else { bin::SHL }, 16, false, x, Rhs::S(m));
+                    let r = self.bin(bin::OR, 16, false, a, Rhs::S(b));
+                    self.write_s(d, r);
+                } else {
+                    let n = self.shift_amount(v[1], w);
+                    let r = self.bin(if left { bin::ROL } else { bin::ROR }, w, false, x, n);
+                    self.write_s(d, r);
+                }
+            }
+            "arith_offset" => self.binop(d, BinOp::Offset, v[0], v[1]),
+            "ptr_mask" => {
+                let (p, m) = (self.scalar(v[0]), self.scalar(v[1]));
+                let r = self.bin(bin::AND, 8, false, p, Rhs::S(m));
+                self.write_s(d, r);
+            }
+            "ctlz" | "ctlz_nonzero" | "cttz" | "cttz_nonzero" | "ctpop" => {
+                let k = match &name[..4] { "ctlz" => un::CLZ, "cttz" => un::CTZ, _ => un::POPCNT };
+                let r = if w == 16 {
+                    let (lo, hi) = (self.part(v[0], 0, 8), self.part(v[0], 8, 8));
+                    let (cl, ch) = (self.un(k, 8, lo), self.un(k, 8, hi));
+                    if k == un::POPCNT {
+                        self.bin(bin::ADD, 4, false, cl, Rhs::S(ch))
+                    } else {
+                        // Use the far half only when the near half is all zeros.
+                        let (near, cn, cf) = if k == un::CLZ { (hi, ch, cl) } else { (lo, cl, ch) };
+                        let far = self.bin(bin::ADD, 4, false, cf, Rhs::I(64));
+                        let c = self.cmp(cmp::NE, 8, false, near, Rhs::I(0));
+                        self.select(c, 4, cn, far)
+                    }
+                } else {
+                    let x = self.scalar(v[0]);
+                    self.un(k, w, x)
+                };
+                self.write_s(d, r);
+            }
+            "bitreverse" | "bswap" => {
+                let k = if name == "bswap" { un::BSWAP } else { un::BITREV };
+                if w == 16 {
+                    let (lo, hi) = (self.part(v[0], 0, 8), self.part(v[0], 8, 8));
+                    let (a, b) = (self.un(k, 8, hi), self.un(k, 8, lo));
+                    let t = self.tmp(16);
+                    self.copy(t, a, 8);
+                    self.copy((t.0, 8), b, 8);
+                    self.write_s(d, t);
+                } else {
+                    let x = self.scalar(v[0]);
+                    let r = self.un(k, w, x);
+                    self.write_s(d, r);
+                }
+            }
+            "assert_inhabited" | "assert_zero_valid" | "assert_mem_uninitialized_valid" => {
+                let ty = ga.type_at(0);
+                let req = layout::ValidityRequirement::from_rustc_intrinsic(self.tcx.item_name(inst.def_id()));
+                if let Some(req) = req
+                    && !self.tcx.check_validity_requirement((req, env().as_query_input(ty))).unwrap()
+                {
+                    let msg = if self.layout(ty).is_uninhabited() {
+                        format!("attempted to instantiate uninhabited type `{ty}`")
+                    } else if name == "assert_zero_valid" {
+                        format!("attempted to zero-initialize type `{ty}`, which is invalid")
+                    } else {
+                        format!("attempted to leave type `{ty}` uninitialized, which is invalid")
+                    };
+                    self.panic_str(&msg);
+                }
+            }
+            "volatile_load" | "unaligned_volatile_load" => {
+                let p = self.scalar(v[0]);
+                let src = Place { base: Base::Ptr(p), off: 0, meta: None, layout: d.layout };
+                let x = self.read(src);
+                self.write(d, x);
+            }
+            "volatile_store" | "unaligned_volatile_store" | "nontemporal_store" => {
+                let p = self.scalar(v[0]);
+                self.write(Place { base: Base::Ptr(p), off: 0, meta: None, layout: v[1].layout }, v[1]);
+            }
+            "ptr_offset_from" | "ptr_offset_from_unsigned" => {
+                let el = self.layout(ga.type_at(0)).size.bytes();
+                let (p, q) = (self.scalar(v[0]), self.scalar(v[1]));
+                let r = self.bin(bin::SUB, 8, false, p, Rhs::S(q));
+                let r = self.bin(bin::DIV, 8, name == "ptr_offset_from", r, Rhs::I(el as i64));
+                self.write_s(d, r);
+            }
+            "caller_location" => {
+                let l = self.caller_location(si);
+                self.write(d, l);
+            }
+            "black_box" => self.write(d, v[0]),
+            "catch_unwind" => {
+                // panic=abort: the closure either returns or the process ends.
+                let (f, data) = (self.scalar(v[0]), self.scalar(v[1]));
+                self.call_c(Callee::Ptr(f), &[data], false);
+                let z = self.imm(0, d.layout);
+                self.write(d, z);
+            }
+            "sqrtf32" | "sqrtf64" => {
+                let x = self.scalar(v[0]);
+                let t = self.tmp(w);
+                self.op(Op { op: op::FSQRT, w: w as u8, dst: t.0, a: x.0, aoff: x.1, ..Default::default() });
+                self.write_s(d, t);
+            }
+            _ if name.starts_with("simd_") => self.simd(&name[5..], d, &v),
+            _ => self.atomic(name, d, &v),
+        }
+        None
+    }
+
+    /// Vector operations, expanded lane by lane.
+    fn simd(&mut self, name: &str, d: Place<'tcx>, v: &[V<'tcx>]) {
+        let lanes = |fx: &mut Self, ty: Ty<'tcx>| {
+            let (n, t) = ty.simd_size_and_type(fx.tcx);
+            (n, fx.layout(t))
+        };
+        let lane = |p: Place<'tcx>, l: TyAndLayout<'tcx>, i: u64| Place { off: p.off + (l.size.bytes() * i) as i64, layout: l, ..p };
+        let mem = |fx: &mut Self, v: V<'tcx>| match v.k {
+            Kind::Mem(p) => p,
+            Kind::Imm(_) => {
+                let t = fx.stack(v.layout);
+                fx.write(t, v);
+                t
+            }
+        };
+        match name {
+            "splat" => {
+                let (n, l) = lanes(self, d.layout.ty);
+                for i in 0..n {
+                    self.write(lane(d, l, i), v[0]);
+                }
+            }
+            "bitmask" => {
+                let (n, l) = lanes(self, v[0].layout.ty);
+                if n > 64 {
+                    return self.unsup("`simd_bitmask` with more than 64 lanes");
+                }
+                let (src, w) = (mem(self, v[0]), l.size.bytes());
+                let acc = self.konst(0, 8);
+                for i in 0..n {
+                    let x = self.read(lane(src, l, i));
+                    let x = self.scalar(x);
+                    let bit = self.bin(bin::SHR, w, false, x, Rhs::I(8 * w as i64 - 1));
+                    let bit = self.ext(bit, w, 8, false);
+                    let bit = self.bin(bin::SHL, 8, false, bit, Rhs::I(i as i64));
+                    self.bin_to(acc, op::BIN, bin::OR, 8, false, acc, Rhs::S(bit), 0);
+                }
+                self.write_s(d, acc);
+            }
+            "extract" | "insert" => {
+                let (_, l) = lanes(self, v[0].layout.ty);
+                let i = self.scalar(v[1]);
+                let i = self.ext(i, 4, 8, false);
+                let o = self.bin(bin::MUL, 8, false, i, Rhs::I(l.size.bytes() as i64));
+                // Build inserts in a temporary: the destination may alias the source.
+                let t = self.stack(v[0].layout);
+                self.write(t, v[0]);
+                let base = self.addr(t);
+                let p = self.bin(bin::ADD, 8, false, base, Rhs::S(o));
+                let e = Place { base: Base::Ptr(p), off: 0, meta: None, layout: l };
+                if name == "insert" {
+                    self.write(e, v[2]);
+                    let r = self.read(t);
+                    self.write(d, r);
+                } else {
+                    let x = self.read(e);
+                    self.write(d, x);
+                }
+            }
+            _ => {
+                let o = match name {
+                    "eq" => BinOp::Eq,
+                    "ne" => BinOp::Ne,
+                    "lt" => BinOp::Lt,
+                    "le" => BinOp::Le,
+                    "gt" => BinOp::Gt,
+                    "ge" => BinOp::Ge,
+                    "add" => BinOp::Add,
+                    "sub" => BinOp::Sub,
+                    "mul" => BinOp::Mul,
+                    "div" => BinOp::Div,
+                    "rem" => BinOp::Rem,
+                    "and" => BinOp::BitAnd,
+                    "or" => BinOp::BitOr,
+                    "xor" => BinOp::BitXor,
+                    "shl" => BinOp::Shl,
+                    _ => BinOp::Shr,
+                };
+                let ((n, l), (_, dl)) = (lanes(self, v[0].layout.ty), lanes(self, d.layout.ty));
+                let (a, b) = (mem(self, v[0]), mem(self, v[1]));
+                let bool_l = self.layout(self.tcx.types.bool);
+                for i in 0..n {
+                    let (x, y) = (self.read(lane(a, l, i)), self.read(lane(b, l, i)));
+                    if matches!(o, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
+                        // Vector comparisons produce all-ones or all-zeros lanes.
+                        let t = self.stack(bool_l);
+                        self.binop(t, o, x, y);
+                        let c = self.read(t);
+                        let c = self.scalar(c);
+                        let c = self.ext(c, 1, dl.size.bytes(), false);
+                        let m = self.un(un::NEG, dl.size.bytes(), c);
+                        self.write_s(lane(d, dl, i), m);
+                    } else {
+                        self.binop(lane(d, dl, i), o, x, y);
+                    }
+                }
+            }
+        }
+    }
+
+    fn atomic(&mut self, name: &str, d: Place<'tcx>, v: &[V<'tcx>]) {
+        let kind = &name["atomic_".len()..];
+        if kind.contains("fence") {
+            return self.op(Op { op: op::FENCE, ..Default::default() });
+        }
+        let p = self.scalar(v[0]);
+        if kind == "load" {
+            let src = Place { base: Base::Ptr(p), off: 0, meta: None, layout: d.layout };
+            let x = self.read(src);
+            return self.write(d, x);
+        }
+        let l = v[1].layout;
+        let w = l.size.bytes();
+        if w > 8 {
+            return self.unsup("128-bit atomics");
+        }
+        let x = self.scalar(v[1]);
+        let t = self.tmp(w);
+        let mut o = Op { op: op::RMW, w: w as u8, dst: t.0, a: p.0, aoff: p.1, b: x.0, boff: x.1, ..Default::default() };
+        match kind {
+            // xchg is a full barrier, so it is valid for every ordering.
+            "store" => {
+                o.op = op::XCHG;
+                return self.op(o);
+            }
+            "xchg" => o.op = op::XCHG,
+            "xadd" => o.op = op::XADD,
+            "cxchg" | "cxchgweak" => {
+                let new = self.scalar(v[2]);
+                o.op = op::CAS;
+                (o.c, o.imm) = (new.0, new.1 as i64);
+                self.op(o);
+                let ok = self.cmp(cmp::EQ, w, false, t, Rhs::S(x));
+                return self.write_pair(d, t, ok);
+            }
+            "xsub" => o.cc = bin::SUB,
+            "and" => o.cc = bin::AND,
+            "or" => o.cc = bin::OR,
+            "xor" => o.cc = bin::XOR,
+            "nand" => o.cc = bin::NAND,
+            "max" | "min" => {
+                o.cc = if kind == "max" { bin::MAX } else { bin::MIN };
+                o.f = F_SIGNED;
+            }
+            "umax" | "umin" => o.cc = if kind == "umax" { bin::MAX } else { bin::MIN },
+            _ => return self.unsup(&format!("the `{name}` intrinsic")),
+        }
+        self.op(o);
+        self.write_s(d, t);
+    }
+}

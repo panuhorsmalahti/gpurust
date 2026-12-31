@@ -1,0 +1,538 @@
+// x86-64 encoder for GMIR. Pure function of one record plus the frame layout, so the same code
+// runs per-lane on the GPU and in a plain loop in the CPU reference build.
+#pragma once
+#include "gmir.h"
+
+enum Reg { RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11 };
+
+// With p == nullptr this only measures. Both passes therefore run identical logic.
+struct Enc {
+    u8* p; u32 n;
+    u32 rel_off, rel_sym, rel_cnt;
+    HD void b(u32 v) { if (p) p[n] = (u8)v; n++; }
+    HD void d(u32 v) { b(v); b(v >> 8); b(v >> 16); b(v >> 24); }
+    HD void q(u64 v) { d((u32)v); d((u32)(v >> 32)); }
+    HD void rel(u32 sym, i32 addend) { rel_off = n; rel_sym = sym; rel_cnt++; d((u32)addend); }
+
+    HD void opc(u32 o) { if (o > 0xff) b(o >> 8); b(o); }
+    HD void rex(u32 w, u32 reg, u32 rm, bool force) {
+        u32 r = (w << 3) | ((reg >> 3) << 2) | (rm >> 3);
+        if (r || force) b(0x40 | r);
+    }
+    // op reg, [base+disp]
+    HD void rm(u32 pfx, u32 w, u32 o, u32 reg, u32 base, i32 disp, bool bytereg = false) {
+        if (pfx) b(pfx);
+        rex(w, reg, base, bytereg && reg >= 4);
+        opc(o);
+        bool s = disp >= -128 && disp <= 127;
+        b((s ? 0x40 : 0x80) | ((reg & 7) << 3) | (base & 7));
+        if ((base & 7) == 4) b(0x24);
+        if (s) b((u32)disp); else d((u32)disp);
+    }
+    // op reg, rm (both registers)
+    HD void rr(u32 pfx, u32 w, u32 o, u32 reg, u32 rmr, bool bytereg = false) {
+        if (pfx) b(pfx);
+        rex(w, reg, rmr, bytereg && (reg >= 4 || rmr >= 4));
+        opc(o);
+        b(0xC0 | ((reg & 7) << 3) | (rmr & 7));
+    }
+    HD void movi(u32 r, i64 v) {
+        if (v == 0) rr(0, 0, 0x31, r, r);
+        else if ((u64)v <= 0xffffffffull) { rex(0, 0, r, false); b(0xB8 | (r & 7)); d((u32)v); }
+        else if (v == (i64)(i32)v) { rex(1, 0, r, false); b(0xC7); b(0xC0 | (r & 7)); d((u32)v); }
+        else { rex(1, 0, r, false); b(0xB8 | (r & 7)); q((u64)v); }
+    }
+    // Loads always define the full 64-bit register.
+    HD void ld(u32 r, u32 w, bool sx, u32 base, i32 disp) {
+        if (w == 1) rm(0, sx, sx ? 0x0FBE : 0x0FB6, r, base, disp);
+        else if (w == 2) rm(0, sx, sx ? 0x0FBF : 0x0FB7, r, base, disp);
+        else if (w == 4) rm(0, sx, sx ? 0x63 : 0x8B, r, base, disp);
+        else rm(0, 1, 0x8B, r, base, disp);
+    }
+    HD void st(u32 r, u32 w, u32 base, i32 disp) {
+        if (w == 1) rm(0, 0, 0x88, r, base, disp, true);
+        else rm(w == 2 ? 0x66 : 0, w == 8, 0x89, r, base, disp);
+    }
+    HD void ext(u32 r, u32 w, bool sx) {
+        if (w == 1) rr(0, sx, sx ? 0x0FBE : 0x0FB6, r, r, true);
+        else if (w == 2) rr(0, sx, sx ? 0x0FBF : 0x0FB7, r, r);
+        else if (w == 4) rr(0, sx, sx ? 0x63 : 0x8B, r, r);
+    }
+    HD void alui(u32 ext_, u32 w, u32 r, i32 v) { // group-1 op r, imm32
+        rex(w, 0, r, false); b(0x81); b(0xC0 | (ext_ << 3) | (r & 7)); d((u32)v);
+    }
+    HD void shi(u32 ext_, u32 w, u32 r, u32 n_) {
+        rex(w, 0, r, false); b(0xC1); b(0xC0 | (ext_ << 3) | (r & 7)); b(n_);
+    }
+    HD void setcc(u32 c, u32 r) { rex(0, 0, r, r >= 4); b(0x0F); b(0x90 | c); b(0xC0 | (r & 7)); }
+    HD void jcc(u32 c, i32 rel_) { b(0x0F); b(0x80 | c); d((u32)rel_); }
+    // SSE scalar op: pfx selects ss/sd
+    HD void sse(u32 w, u32 o, u32 x, u32 base, i32 disp) { rm(w == 8 ? 0xF2 : 0xF3, 0, o, x, base, disp); }
+};
+
+HD void copy_bytes(Enc& e, u32 db, i32 dd, u32 sb, i32 sd, u32 n) {
+    u32 i = 0;
+    while (n - i >= 8) { e.ld(RAX, 8, false, sb, sd + i); e.st(RAX, 8, db, dd + i); i += 8; }
+    for (u32 w = 4; w; w >>= 1)
+        if ((n - i) & w) { e.ld(RAX, w, false, sb, sd + i); e.st(RAX, w, db, dd + i); i += w; }
+}
+
+HD u32 cond_code(u32 cc, bool sg) {
+    switch (cc) {
+    case C_EQ: return 0x4;
+    case C_NE: return 0x5;
+    case C_LT: return sg ? 0xC : 0x2;
+    case C_LE: return sg ? 0xE : 0x6;
+    case C_GT: return sg ? 0xF : 0x7;
+    default:   return sg ? 0xD : 0x3;
+    }
+}
+
+// rax = rax <k> rcx, both already extended to 64 bits. May clobber rdx.
+HD void bin_regs(Enc& e, u32 k, u32 w, bool sg) {
+    switch (k) {
+    case B_ADD: e.rr(0, 1, 0x01, RCX, RAX); break;
+    case B_SUB: e.rr(0, 1, 0x29, RCX, RAX); break;
+    case B_MUL: e.rr(0, 1, 0x0FAF, RAX, RCX); break;
+    case B_AND: e.rr(0, 1, 0x21, RCX, RAX); break;
+    case B_NAND: e.rr(0, 1, 0x21, RCX, RAX); e.rr(0, 1, 0xF7, 2, RAX); break;
+    case B_OR:  e.rr(0, 1, 0x09, RCX, RAX); break;
+    case B_XOR: e.rr(0, 1, 0x31, RCX, RAX); break;
+    case B_DIV:
+    case B_REM:
+        if (sg) { e.b(0x48); e.b(0x99); } else e.rr(0, 0, 0x31, RDX, RDX);
+        e.rr(0, 1, 0xF7, sg ? 7 : 6, RCX);
+        if (k == B_REM) e.rr(0, 1, 0x89, RDX, RAX);
+        break;
+    case B_SHL:
+    case B_SHR:
+        e.alui(4, 0, RCX, (i32)(w * 8 - 1));
+        e.rr(0, 1, 0xD3, k == B_SHL ? 4 : (sg ? 7 : 5), RAX);
+        break;
+    case B_ROL:
+    case B_ROR: {
+        u32 x = k == B_ROL ? 0 : 1;
+        if (w == 1) e.rr(0, 0, 0xD2, x, RAX);
+        else e.rr(w == 2 ? 0x66 : 0, w == 8, 0xD3, x, RAX);
+        break;
+    }
+    case B_MIN:
+    case B_MAX:
+        e.rr(0, 1, 0x39, RCX, RAX); // cmp rax, rcx
+        e.rr(0, 1, 0x0F40 | cond_code(k == B_MIN ? C_GT : C_LT, sg), RAX, RCX);
+        break;
+    }
+}
+
+struct Frame { const u32* off; const Func* funcs; const u32* op_off; };
+
+HD void bin128(Enc& e, const Op& o, i32 D, i32 A, i32 B) {
+    u32 lo = 0, hi = 0;
+    switch (o.cc) {
+    case B_ADD: lo = 0x03; hi = 0x13; break;
+    case B_SUB: lo = 0x2B; hi = 0x1B; break;
+    case B_AND: lo = hi = 0x23; break;
+    case B_OR:  lo = hi = 0x0B; break;
+    case B_XOR: lo = hi = 0x33; break;
+    case B_MUL: // truncated product; correct for both signednesses
+        e.ld(RAX, 8, false, RSP, A);
+        e.ld(R8, 8, false, RSP, A + 8);
+        e.ld(RCX, 8, false, RSP, B);
+        e.ld(R9, 8, false, RSP, B + 8);
+        e.rr(0, 1, 0x0FAF, R8, RCX);
+        e.rr(0, 1, 0x0FAF, R9, RAX);
+        e.rr(0, 1, 0xF7, 4, RCX);       // rdx:rax = rax * rcx
+        e.rr(0, 1, 0x01, R8, RDX);
+        e.rr(0, 1, 0x01, R9, RDX);
+        e.st(RAX, 8, RSP, D); e.st(RDX, 8, RSP, D + 8);
+        return;
+    case B_SHL:
+    case B_SHR: {
+        bool l = o.cc == B_SHL, sg = o.f & F_SIGNED;
+        e.ld(RAX, 8, false, RSP, A);
+        e.ld(RDX, 8, false, RSP, A + 8);
+        if (o.f & F_BIMM) e.movi(RCX, o.imm); else e.ld(RCX, 1, false, RSP, B);
+        if (l) { e.rr(0, 1, 0x0FA5, RAX, RDX); e.rr(0, 1, 0xD3, 4, RAX); }  // shld rdx,rax,cl; shl rax
+        else { e.rr(0, 1, 0x0FAD, RDX, RAX); e.rr(0, 1, 0xD3, sg ? 7 : 5, RDX); } // shrd rax,rdx,cl
+        // if (cl & 64): move halves
+        if (l) e.rr(0, 0, 0x31, R8, R8);
+        else if (sg) { e.rr(0, 1, 0x89, RDX, R8); e.shi(7, 1, R8, 63); }
+        else e.rr(0, 0, 0x31, R8, R8);
+        e.b(0xF6); e.b(0xC1); e.b(64); // test cl, 64
+        if (l) { e.rr(0, 1, 0x0F45, RDX, RAX); e.rr(0, 1, 0x0F45, RAX, R8); }
+        else { e.rr(0, 1, 0x0F45, RAX, RDX); e.rr(0, 1, 0x0F45, RDX, R8); }
+        e.st(RAX, 8, RSP, D); e.st(RDX, 8, RSP, D + 8);
+        return;
+    }
+    default: e.b(0x0F); e.b(0x0B); return;
+    }
+    e.ld(RAX, 8, false, RSP, A);
+    e.ld(RDX, 8, false, RSP, A + 8);
+    e.rm(0, 1, lo, RAX, RSP, B);
+    e.rm(0, 1, hi, RDX, RSP, B + 8);
+    if (o.op == OP_OVF) e.setcc((o.f & F_SIGNED) ? 0x0 : 0x2, RCX);
+    e.st(RAX, 8, RSP, D); e.st(RDX, 8, RSP, D + 8);
+}
+
+HD void encode(Enc& e, const Op& o, u32 idx, const Frame& fr) {
+    const bool sg = o.f & F_SIGNED;
+    const u32 w = o.w;
+#define SLOT(s, off_) ((i32)(fr.off[s] + (off_)))
+#define LOAD_B(r) do { if (o.f & F_BIMM) e.movi(r, o.imm); else e.ld(r, w, sg, RSP, SLOT(o.b, o.boff)); } while (0)
+    switch (o.op) {
+    case OP_FUNC: {
+        const Func& f = fr.funcs[o.c];
+        e.b(0x55);                       // push rbp
+        e.rr(0, 1, 0x89, RSP, RBP);      // mov rbp, rsp
+        if (f.frame_size >= 4096) {      // Windows needs each stack page touched in order
+            e.b(0xB8); e.d(f.frame_size);
+            e.b(0xE8); e.rel(o.a, 0);
+            e.rr(0, 1, 0x29, RAX, RSP);
+        } else e.alui(5, 1, RSP, (i32)f.frame_size);
+        if (f.max_align > 16) e.alui(4, 1, RSP, -(i32)f.max_align);
+        break;
+    }
+    case OP_RET:
+        e.rm(0, 1, 0x8D, RSP, RBP, 0);   // lea rsp, [rbp]
+        e.b(0x5D); e.b(0xC3);
+        break;
+    case OP_CONST:
+        e.movi(RAX, o.imm); e.st(RAX, w, RSP, SLOT(o.dst, o.doff));
+        break;
+    case OP_COPY:
+        copy_bytes(e, RSP, SLOT(o.dst, o.doff), RSP, SLOT(o.a, o.aoff), o.c);
+        break;
+    case OP_LOAD:
+        e.ld(RCX, 8, false, RSP, SLOT(o.a, o.aoff));
+        copy_bytes(e, RSP, SLOT(o.dst, o.doff), RCX, (i32)o.imm, o.c);
+        break;
+    case OP_STORE:
+        e.ld(RCX, 8, false, RSP, SLOT(o.a, o.aoff));
+        copy_bytes(e, RCX, (i32)o.imm, RSP, SLOT(o.b, o.boff), o.c);
+        break;
+    case OP_LEA:
+        e.rm(0, 1, 0x8D, RAX, RSP, SLOT(o.a, o.aoff));
+        e.st(RAX, 8, RSP, SLOT(o.dst, o.doff));
+        break;
+    case OP_SYMADDR:
+        e.b(0x48); e.b(0x8D); e.b(0x05); e.rel(o.c, (i32)o.imm); // lea rax, [rip+sym]
+        e.st(RAX, 8, RSP, SLOT(o.dst, o.doff));
+        break;
+    case OP_BIN:
+        if (w == 16) { bin128(e, o, SLOT(o.dst, o.doff), SLOT(o.a, o.aoff), (o.f & F_BIMM) ? 0 : SLOT(o.b, o.boff)); break; }
+        e.ld(RAX, w, sg, RSP, SLOT(o.a, o.aoff));
+        LOAD_B(RCX);
+        bin_regs(e, o.cc, w, sg);
+        e.st(RAX, w, RSP, SLOT(o.dst, o.doff));
+        break;
+    case OP_OVF:
+        if (w == 16) {
+            bin128(e, o, SLOT(o.dst, o.doff), SLOT(o.a, o.aoff), SLOT(o.b, o.boff));
+            e.st(RCX, 1, RSP, SLOT(o.dst, o.c));
+            break;
+        }
+        e.ld(RAX, w, sg, RSP, SLOT(o.a, o.aoff));
+        LOAD_B(RCX);
+        if (w == 8) {
+            if (o.cc == B_MUL && !sg) { e.rr(0, 1, 0xF7, 4, RCX); e.setcc(0x0, RCX); }
+            else { bin_regs(e, o.cc, w, sg); e.setcc((sg || o.cc == B_MUL) ? 0x0 : 0x2, RCX); }
+        } else {
+            // The exact result fits in 64 bits: overflow iff it differs from its own truncation.
+            bin_regs(e, o.cc, w, sg);
+            e.rr(0, 1, 0x89, RAX, RDX);
+            e.ext(RDX, w, sg);
+            e.rr(0, 1, 0x39, RDX, RAX);
+            e.setcc(0x5, RCX);
+        }
+        e.st(RAX, w, RSP, SLOT(o.dst, o.doff));
+        e.st(RCX, 1, RSP, SLOT(o.dst, o.c));
+        break;
+    case OP_CMP: {
+        u32 k = o.cc;
+        if (w == 16) {
+            u32 a = o.a, ao = o.aoff, b = o.b, bo = o.boff;
+            if (k == C_GT || k == C_LE) { u32 t = a; a = b; b = t; t = ao; ao = bo; bo = t; k = k == C_GT ? C_LT : C_GE; }
+            e.ld(RAX, 8, false, RSP, SLOT(a, ao));
+            e.ld(RDX, 8, false, RSP, SLOT(a, ao + 8));
+            if (k == C_EQ || k == C_NE) {
+                e.rm(0, 1, 0x33, RAX, RSP, SLOT(b, bo));
+                e.rm(0, 1, 0x33, RDX, RSP, SLOT(b, bo + 8));
+                e.rr(0, 1, 0x09, RDX, RAX);
+            } else {
+                e.rm(0, 1, 0x3B, RAX, RSP, SLOT(b, bo));
+                e.rm(0, 1, 0x1B, RDX, RSP, SLOT(b, bo + 8));
+            }
+        } else {
+            e.ld(RAX, w, sg, RSP, SLOT(o.a, o.aoff));
+            LOAD_B(RCX);
+            e.rr(0, 1, 0x39, RCX, RAX);
+        }
+        e.setcc(cond_code(k, sg), RAX);
+        e.st(RAX, 1, RSP, SLOT(o.dst, o.doff));
+        break;
+    }
+    case OP_UN: {
+        i32 D = SLOT(o.dst, o.doff), A = SLOT(o.a, o.aoff);
+        if (w == 16) {
+            e.ld(RAX, 8, false, RSP, A); e.ld(RDX, 8, false, RSP, A + 8);
+            if (o.cc == U_NOT) { e.rr(0, 1, 0xF7, 2, RAX); e.rr(0, 1, 0xF7, 2, RDX); }
+            else if (o.cc == U_NEG) {
+                e.rr(0, 1, 0xF7, 3, RAX);        // neg rax: CF = (rax != 0)
+                e.alui(2, 1, RDX, 0);            // adc rdx, 0
+                e.rr(0, 1, 0xF7, 3, RDX);        // neg rdx
+            } else { e.b(0x0F); e.b(0x0B); }
+            e.st(RAX, 8, RSP, D); e.st(RDX, 8, RSP, D + 8);
+            break;
+        }
+        e.ld(RAX, w, false, RSP, A);
+        switch (o.cc) {
+        case U_NEG: e.rr(0, 1, 0xF7, 3, RAX); break;
+        case U_NOT: e.rr(0, 1, 0xF7, 2, RAX); break;
+        case U_BSWAP:
+            if (w > 1) { e.b(0x48); e.b(0x0F); e.b(0xC8); if (w < 8) e.shi(5, 1, RAX, 64 - 8 * w); }
+            break;
+        case U_CLZ: // baseline x86-64 has no lzcnt: bsr, with 2*bits-1 substituted for zero
+            e.movi(RCX, 2 * w * 8 - 1);
+            e.rr(0, 1, 0x0FBD, RAX, RAX);
+            e.rr(0, 1, 0x0F44, RAX, RCX);
+            e.alui(6, 0, RAX, (i32)(w * 8 - 1));
+            break;
+        case U_CTZ:
+            e.movi(RCX, w * 8);
+            e.rr(0, 1, 0x0FBC, RAX, RAX);
+            e.rr(0, 1, 0x0F44, RAX, RCX);
+            break;
+        case U_POPCNT: // SWAR; popcnt is not in the baseline ISA
+            e.rr(0, 1, 0x89, RAX, RCX); e.shi(5, 1, RCX, 1);
+            e.movi(RDX, 0x5555555555555555ll); e.rr(0, 1, 0x21, RDX, RCX); e.rr(0, 1, 0x29, RCX, RAX);
+            e.movi(RDX, 0x3333333333333333ll);
+            e.rr(0, 1, 0x89, RAX, RCX); e.shi(5, 1, RCX, 2); e.rr(0, 1, 0x21, RDX, RCX);
+            e.rr(0, 1, 0x21, RDX, RAX); e.rr(0, 1, 0x01, RCX, RAX);
+            e.rr(0, 1, 0x89, RAX, RCX); e.shi(5, 1, RCX, 4); e.rr(0, 1, 0x01, RCX, RAX);
+            e.movi(RDX, 0x0F0F0F0F0F0F0F0Fll); e.rr(0, 1, 0x21, RDX, RAX);
+            e.movi(RDX, 0x0101010101010101ll); e.rr(0, 1, 0x0FAF, RAX, RDX);
+            e.shi(5, 1, RAX, 56);
+            break;
+        case U_BITREV:
+            for (u32 s = 1; s <= 4; s <<= 1) {
+                e.movi(RDX, s == 1 ? 0x5555555555555555ll : s == 2 ? 0x3333333333333333ll : 0x0F0F0F0F0F0F0F0Fll);
+                e.rr(0, 1, 0x89, RAX, RCX); e.shi(5, 1, RCX, s); e.rr(0, 1, 0x21, RDX, RCX);
+                e.rr(0, 1, 0x21, RDX, RAX); e.shi(4, 1, RAX, s); e.rr(0, 1, 0x09, RCX, RAX);
+            }
+            e.b(0x48); e.b(0x0F); e.b(0xC8);
+            if (w < 8) e.shi(5, 1, RAX, 64 - 8 * w);
+            break;
+        }
+        // Counting ops produce a u32 regardless of the operand width.
+        e.st(RAX, (o.cc == U_CLZ || o.cc == U_CTZ || o.cc == U_POPCNT) ? 4 : w, RSP, D);
+        break;
+    }
+    case OP_EXT:
+        e.ld(RAX, w >= 8 ? 8 : w, sg, RSP, SLOT(o.a, o.aoff));
+        e.st(RAX, o.cc >= 8 ? 8 : o.cc, RSP, SLOT(o.dst, o.doff));
+        if (o.cc == 16) {
+            if (w == 16) e.ld(RAX, 8, false, RSP, SLOT(o.a, o.aoff + 8));
+            else if (sg) e.shi(7, 1, RAX, 63);
+            else e.movi(RAX, 0);
+            e.st(RAX, 8, RSP, SLOT(o.dst, o.doff + 8));
+        }
+        break;
+    case OP_SELECT:
+        for (u32 i = 0; i < w; i += 8) {
+            u32 ww = w > 8 ? 8 : w;
+            e.ld(RAX, ww, false, RSP, SLOT(o.a, o.aoff + i));
+            e.ld(RCX, ww, false, RSP, SLOT(o.b, o.boff + i));
+            e.ld(RDX, 1, false, RSP, SLOT(o.c, 0));
+            e.rr(0, 0, 0x85, RDX, RDX);
+            e.rr(0, 1, 0x0F44, RAX, RCX);
+            e.st(RAX, ww, RSP, SLOT(o.dst, o.doff + i));
+        }
+        break;
+    case OP_JMP:
+        e.b(0xE9); e.d(fr.op_off ? fr.op_off[o.c] - fr.op_off[idx] - (e.n + 4) : 0);
+        break;
+    case OP_BRZ:
+    case OP_BRNZ:
+    case OP_BREQ: {
+        e.ld(RAX, w >= 8 ? 8 : w, false, RSP, SLOT(o.a, o.aoff));
+        if (o.op == OP_BREQ) { e.movi(RCX, o.imm); e.rr(0, 1, 0x39, RCX, RAX); }
+        else e.rr(0, 1, 0x85, RAX, RAX);
+        i32 t = fr.op_off ? (i32)(fr.op_off[o.c] - fr.op_off[idx] - (e.n + 6)) : 0;
+        e.jcc(o.op == OP_BRNZ ? 5 : 4, t);
+        break;
+    }
+    case OP_ARG: {
+        const u32 regs[4] = {RCX, RDX, R8, R9};
+        i32 A = SLOT(o.a, o.aoff);
+        if (o.cc >= 4) { e.ld(RAX, w, false, RSP, A); e.st(RAX, 8, RSP, 8 * o.cc); }
+        else if (o.f & F_FLOAT) e.sse(w, 0x0F10, o.cc, RSP, A);
+        else e.ld(regs[o.cc], w, sg, RSP, A);
+        break;
+    }
+    case OP_CALL: e.b(0xE8); e.rel(o.c, 0); break;
+    case OP_CALLP: e.rm(0, 0, 0xFF, 2, RSP, SLOT(o.a, o.aoff)); break;
+    case OP_RETGET:
+        if (w == 16) e.rm(0, 0, 0x0F11, o.cc, RSP, SLOT(o.dst, o.doff)); // movups
+        else if (o.f & F_FLOAT) e.sse(w, 0x0F11, o.cc, RSP, SLOT(o.dst, o.doff));
+        else e.st(o.cc ? RDX : RAX, w, RSP, SLOT(o.dst, o.doff));
+        break;
+    case OP_RETSET:
+        if (w == 16) e.rm(0, 0, 0x0F10, o.cc, RSP, SLOT(o.a, o.aoff));
+        else if (o.f & F_FLOAT) e.sse(w, 0x0F10, o.cc, RSP, SLOT(o.a, o.aoff));
+        else e.ld(o.cc ? RDX : RAX, w, sg, RSP, SLOT(o.a, o.aoff));
+        break;
+    case OP_PARAM: {
+        const u32 regs[4] = {RCX, RDX, R8, R9};
+        i32 D = SLOT(o.dst, o.doff);
+        if (o.cc >= 4) { e.ld(RAX, w, false, RBP, 16 + 8 * o.cc); e.st(RAX, w, RSP, D); }
+        else if (o.f & F_FLOAT) e.sse(w, 0x0F11, o.cc, RSP, D);
+        else e.st(regs[o.cc], w, RSP, D);
+        break;
+    }
+    case OP_TRAP:
+        if (o.cc == 1) { e.b(0xCD); e.b(0x29); } // __fastfail, code in ecx
+        else { e.b(0x0F); e.b(0x0B); }
+        break;
+    case OP_FBIN: {
+        const u32 k[4] = {0x0F58, 0x0F5C, 0x0F59, 0x0F5E};
+        e.sse(w, 0x0F10, 0, RSP, SLOT(o.a, o.aoff));
+        e.sse(w, k[o.cc & 3], 0, RSP, SLOT(o.b, o.boff));
+        e.sse(w, 0x0F11, 0, RSP, SLOT(o.dst, o.doff));
+        break;
+    }
+    case OP_FSQRT:
+        e.sse(w, 0x0F51, 0, RSP, SLOT(o.a, o.aoff));
+        e.sse(w, 0x0F11, 0, RSP, SLOT(o.dst, o.doff));
+        break;
+    case OP_FCMP: {
+        // ucomis sets CF for "unordered", so < and <= are tested as swapped > and >=.
+        bool swap = o.cc == C_LT || o.cc == C_LE;
+        i32 A = SLOT(o.a, o.aoff), B = SLOT(o.b, o.boff);
+        e.sse(w, 0x0F10, 0, RSP, swap ? B : A);
+        e.rm(w == 8 ? 0x66 : 0, 0, 0x0F2E, 0, RSP, swap ? A : B);
+        if (o.cc == C_EQ) { e.setcc(0xB, RCX); e.setcc(0x4, RAX); e.rr(0, 0, 0x21, RCX, RAX); }
+        else if (o.cc == C_NE) { e.setcc(0xA, RCX); e.setcc(0x5, RAX); e.rr(0, 0, 0x09, RCX, RAX); }
+        else e.setcc((o.cc == C_LT || o.cc == C_GT) ? 0x7 : 0x3, RAX);
+        e.st(RAX, 1, RSP, SLOT(o.dst, o.doff));
+        break;
+    }
+    case OP_I2F: {
+        u32 p = o.cc == 8 ? 0xF2 : 0xF3;
+        e.ld(RAX, w, sg, RSP, SLOT(o.a, o.aoff));
+        if (w == 8 && !sg) {
+            // Values with the top bit set: halve with a sticky low bit, convert, then double.
+            e.rr(0, 1, 0x89, RAX, RCX); e.shi(5, 1, RCX, 1);
+            e.rr(0, 1, 0x89, RAX, RDX); e.alui(4, 0, RDX, 1); e.rr(0, 1, 0x09, RDX, RCX);
+            e.rr(0, 1, 0x85, RAX, RAX);
+            e.rr(0, 1, 0x0F48, RAX, RCX);           // cmovs rax, rcx
+            e.setcc(0x8, RDX);                      // dl = was negative
+            e.b(p); e.b(0x48); e.b(0x0F); e.b(0x2A); e.b(0xC0); // cvtsi2ss/sd xmm0, rax
+            e.b(0x84); e.b(0xD2);                   // test dl, dl
+            e.b(0x74); e.b(0x04);                   // jz +4
+            e.b(p); e.b(0x0F); e.b(0x58); e.b(0xC0); // adds xmm0, xmm0
+        } else { e.b(p); e.b(0x48); e.b(0x0F); e.b(0x2A); e.b(0xC0); }
+        e.sse(o.cc, 0x0F11, 0, RSP, SLOT(o.dst, o.doff));
+        break;
+    }
+    case OP_F2F:
+        e.sse(w, 0x0F5A, 0, RSP, SLOT(o.a, o.aoff)); // cvtss2sd / cvtsd2ss
+        e.sse(o.cc, 0x0F11, 0, RSP, SLOT(o.dst, o.doff));
+        break;
+    case OP_F2I: {
+        // Rust `as` semantics: saturate at the bounds, NaN becomes 0.
+        u32 bits = o.cc * 8;
+        i32 A = SLOT(o.a, o.aoff);
+        u32 p = 0xF2;
+        // Work in f64: exact for f32 inputs and for every power-of-two bound.
+        if (w == 4) e.rm(0xF3, 0, 0x0F5A, 0, RSP, A); else e.rm(0xF2, 0, 0x0F10, 0, RSP, A);
+        u32 hi_exp = sg ? bits - 1 : bits;               // upper bound 2^hi_exp, exclusive
+        u64 himask = bits == 64 ? ~0ull : (1ull << bits) - 1;
+        u64 maxv = sg ? himask >> 1 : himask, minv = sg ? (maxv + 1) : 0;
+        // Convert first (possibly garbage), then override with cmov.
+        if (bits == 64 && !sg) {
+            e.movi(RCX, (i64)0x43E0000000000000ull);     // 2^63
+            e.b(0x66); e.b(0x48); e.b(0x0F); e.b(0x6E); e.b(0xC9); // movq xmm1, rcx
+            e.b(p); e.b(0x48); e.b(0x0F); e.b(0x2C); e.b(0xC0);    // cvttsd2si rax, xmm0
+            e.b(0x0F); e.b(0x28); e.b(0xD0);                       // movaps xmm2, xmm0
+            e.b(p); e.b(0x0F); e.b(0x5C); e.b(0xD1);               // subsd xmm2, xmm1
+            e.b(p); e.b(0x48); e.b(0x0F); e.b(0x2C); e.b(0xD2);    // cvttsd2si rdx, xmm2
+            e.b(0x48); e.b(0x0F); e.b(0xBA); e.b(0xFA); e.b(63);   // btc rdx, 63
+            e.b(0x66); e.b(0x0F); e.b(0x2E); e.b(0xC1);            // ucomisd xmm0, xmm1
+            e.rr(0, 1, 0x0F43, RAX, RDX);                          // cmovae rax, rdx
+        } else { e.b(p); e.b(0x48); e.b(0x0F); e.b(0x2C); e.b(0xC0); }
+        e.movi(RCX, (i64)((u64)(1023 + hi_exp) << 52));
+        e.b(0x66); e.b(0x48); e.b(0x0F); e.b(0x6E); e.b(0xC9);     // movq xmm1, rcx (upper bound)
+        e.movi(RCX, (i64)maxv);
+        e.b(0x66); e.b(0x0F); e.b(0x2E); e.b(0xC1);                // ucomisd xmm0, xmm1
+        e.rr(0, 1, 0x0F43, RAX, RCX);                              // cmovae: too large
+        e.movi(RCX, sg ? (i64)((u64)(1023 + bits - 1) << 52 | 1ull << 63) : 0);
+        e.b(0x66); e.b(0x48); e.b(0x0F); e.b(0x6E); e.b(0xC9);     // movq xmm1, rcx (lower bound)
+        e.movi(RCX, (i64)minv);
+        e.b(0x66); e.b(0x0F); e.b(0x2E); e.b(0xC8);                // ucomisd xmm1, xmm0
+        e.rr(0, 1, 0x0F43, RAX, RCX);                              // cmovae: too small
+        e.movi(RCX, 0);
+        e.b(0x66); e.b(0x0F); e.b(0x2E); e.b(0xC0);                // ucomisd xmm0, xmm0
+        e.rr(0, 1, 0x0F4A, RAX, RCX);                              // cmovp: NaN
+        e.st(RAX, o.cc, RSP, SLOT(o.dst, o.doff));
+        break;
+    }
+    case OP_XCHG:
+    case OP_XADD:
+        e.ld(RAX, w, false, RSP, SLOT(o.b, o.boff));
+        e.ld(RCX, 8, false, RSP, SLOT(o.a, o.aoff));
+        if (o.op == OP_XADD) {
+            e.b(0xF0);
+            e.rm(w == 2 ? 0x66 : 0, w == 8, w == 1 ? 0x0FC0 : 0x0FC1, RAX, RCX, 0);
+        } else e.rm(w == 2 ? 0x66 : 0, w == 8, w == 1 ? 0x86 : 0x87, RAX, RCX, 0);
+        e.st(RAX, w, RSP, SLOT(o.dst, o.doff));
+        break;
+    case OP_CAS:
+        e.ld(RAX, w, false, RSP, SLOT(o.b, o.boff));
+        e.ld(RDX, w, false, RSP, SLOT(o.c, (u32)o.imm));
+        e.ld(RCX, 8, false, RSP, SLOT(o.a, o.aoff));
+        e.b(0xF0); e.rm(w == 2 ? 0x66 : 0, w == 8, w == 1 ? 0x0FB0 : 0x0FB1, RDX, RCX, 0);
+        e.st(RAX, w, RSP, SLOT(o.dst, o.doff));
+        break;
+    case OP_RMW: {
+        // r8 = ptr, r9 = operand; loop: rax = old, r10 = new; cmpxchg
+        e.ld(R8, 8, false, RSP, SLOT(o.a, o.aoff));
+        e.ld(R9, w, sg, RSP, SLOT(o.b, o.boff));
+        e.ld(R11, w, sg, R8, 0);
+        u32 top = e.n;
+        e.rr(0, 1, 0x89, R11, RAX);
+        e.rr(0, 1, 0x89, R9, RCX);
+        bin_regs(e, o.cc, w, sg);
+        e.rr(0, 1, 0x89, RAX, R10);
+        e.rr(0, 1, 0x89, R11, RAX);
+        e.b(0xF0); e.rm(w == 2 ? 0x66 : 0, w == 8, w == 1 ? 0x0FB0 : 0x0FB1, R10, R8, 0, true);
+        e.b(0x74);                       // je done, skipping the reload and back-edge
+        Enc m{nullptr, 0, 0, 0, 0};
+        m.ext(RAX, w, sg); m.rr(0, 1, 0x89, RAX, R11);
+        e.b(m.n + 5);
+        e.ext(RAX, w, sg); e.rr(0, 1, 0x89, RAX, R11);
+        e.b(0xE9); e.d(top - (e.n + 4));
+        e.st(R11, w, RSP, SLOT(o.dst, o.doff));
+        break;
+    }
+    case OP_PAUSE: e.b(0xF3); e.b(0x90); break;
+    case OP_FENCE: e.b(0x0F); e.b(0xAE); e.b(0xF0); break;
+    default: break;
+    }
+#undef SLOT
+#undef LOAD_B
+}
+
+// Assigns stack offsets to one function's slots. Layout: [outgoing args][slots...], rsp-relative.
+HD void layout_frame(Func& f, const Local* locals, u32* off) {
+    u32 o = f.out_area, ma = 16;
+    for (u32 i = 0; i < f.local_count; i++) {
+        const Local& l = locals[f.local_start + i];
+        u32 al = l.align ? l.align : 1;
+        if (al > ma) ma = al;
+        o = (o + al - 1) & ~(al - 1);
+        off[f.local_start + i] = o;
+        o += l.size;
+    }
+    f.max_align = ma;
+    f.frame_size = (o + ma - 1) & ~(ma - 1);
+}
