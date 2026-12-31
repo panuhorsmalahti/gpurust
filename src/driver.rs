@@ -49,7 +49,16 @@ fn lower_cgu(tcx: TyCtxt<'_>, name: Symbol) -> Module {
                     tcx.dcx().span_err(tcx.def_span(i.def_id()), "rustc_codegen_gpu does not support naked functions yet");
                     continue;
                 }
+                let min = tcx.sess.opts.unstable_opts.min_function_alignment;
+                let align = tcx.codegen_instance_attrs(i.def).alignment.max(min).map_or(1, |a| a.bytes() as u32);
+                if align > 1 && !cx.m.linux {
+                    tcx.dcx().span_err(tcx.def_span(i.def_id()), "rustc_codegen_gpu does not support function alignment on Windows yet");
+                }
+                let at = cx.m.func_align.len();
                 lower_fn(&mut cx, i, link(data.linkage));
+                if let Some(a) = cx.m.func_align.get_mut(at) {
+                    *a = align;
+                }
             }
             MonoItem::Static(d) => cx.define_static(d, link(data.linkage)),
             MonoItem::GlobalAsm(_) => {

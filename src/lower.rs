@@ -214,6 +214,7 @@ impl<'tcx> ModCx<'tcx> {
         }
         self.m.data.push(Data {
             sym,
+            aliases: vec![],
             bytes,
             align: alloc.align.bytes() as u32,
             writable: alloc.mutability.is_mut(),
@@ -233,10 +234,22 @@ impl<'tcx> ModCx<'tcx> {
     }
 
     pub fn finish(mut self) -> Module {
+        let mut shared: FxHashMap<(Vec<u8>, u32, Vec<(u32, u32)>), usize> = Default::default();
         while let Some(id) = self.todo.pop() {
             let sym = self.allocs[&id];
             let alloc = self.tcx.global_alloc(id).unwrap_memory();
             self.define_data(sym, alloc.inner(), None, rustc_span::DUMMY_SP);
+            // Identical constants share memory, as in other backends.
+            let d = self.m.data.last().unwrap();
+            if !d.writable {
+                let key = (d.bytes.clone(), d.align, d.relocs.clone());
+                let at = self.m.data.len() - 1;
+                let first = *shared.entry(key).or_insert(at);
+                if first != at {
+                    self.m.data.pop();
+                    self.m.data[first].aliases.push(sym);
+                }
+            }
         }
         if self.m.linux {
             // Symbols visible outside this unit may end up in a shared library.
@@ -312,6 +325,7 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
             ..Default::default()
         });
         cx.m.func_syms.push(sym);
+        cx.m.func_align.push(1);
         let mut r = Raw { cx, fidx, labels: vec![] };
         r.op(Op { op: op::FUNC, c: fidx as u32, a: u32::MAX, ..Default::default() });
         r
@@ -334,6 +348,9 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
         // symbol unconditionally would leave an unused undefined symbol for no_std programs.
         let bytes: u64 = m.locals[m.funcs[self.fidx].local_start as usize..]
             .iter().map(|l| l.size as u64 + l.align as u64).sum::<u64>() + m.funcs[self.fidx].out_area as u64;
+        if bytes > i32::MAX as u64 {
+            self.cx.tcx.dcx().fatal("rustc_codegen_gpu does not support stack frames larger than 2 GiB yet");
+        }
         if self.cx.m.linux {
             self.cx.m.ops[start].cc = 1;
         } else {
@@ -762,7 +779,12 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             return Place { off: p.off + off as i64, meta, layout: fl, ..p };
         }
         // The offset of a dyn tail depends on its runtime alignment.
-        let (_, align) = self.size_align(fl, p.meta);
+        let (_, mut align) = self.size_align(fl, p.meta);
+        if let ty::Adt(d, _) = p.layout.ty.kind()
+            && let Some(pack) = d.repr().pack
+        {
+            align = self.bin(bin::MIN, 8, false, align, Rhs::I(pack.bytes() as i64));
+        }
         let o = self.konst(off as u128, 8);
         let o = self.align_up(o, align);
         let base = self.addr(p);
@@ -882,7 +904,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 if let GlobalAlloc::Memory(a) = self.tcx.global_alloc(id)
                     && a.inner().len() == 0
                 {
-                    return self.imm((a.inner().align.bytes() + off.bytes()) as u128, layout);
+                    return self.imm(a.inner().align.bytes().wrapping_add(off.bytes()) as u128, layout);
                 }
                 match self.r.cx.global_sym(id, span) {
                     None => self.imm(off.bytes() as u128, layout),

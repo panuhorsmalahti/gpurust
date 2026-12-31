@@ -94,6 +94,8 @@ pub struct Symbol {
 
 pub struct Data {
     pub sym: u32,
+    /// Other symbols with the same contents.
+    pub aliases: Vec<u32>,
     pub bytes: Vec<u8>,
     pub align: u32,
     pub writable: bool,
@@ -112,6 +114,8 @@ pub struct Module {
     pub funcs: Vec<Func>,
     /// Symbol of each function, parallel to `funcs`.
     pub func_syms: Vec<u32>,
+    /// Requested alignment of each function, parallel to `funcs`.
+    pub func_align: Vec<u32>,
     pub syms: Vec<Symbol>,
     pub data: Vec<Data>,
 }

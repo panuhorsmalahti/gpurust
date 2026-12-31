@@ -36,6 +36,7 @@ use rustc_data_structures::unord::UnordSet;
 use rustc_middle::dep_graph::IncrCompSession;
 use rustc_middle::ty::TyCtxt;
 use rustc_session::{CodegenBackendInit, EarlySession, Session};
+use rustc_session::config::Lto;
 use rustc_span::{Symbol, sym};
 use rustc_target::spec::{Arch, Os, PanicStrategy};
 
@@ -76,6 +77,9 @@ impl CodegenBackend for GpuBackend {
     fn codegen_crate(&self, tcx: TyCtxt<'_>) -> Box<dyn Any> {
         if tcx.sess.panic_strategy() != PanicStrategy::Abort {
             tcx.dcx().fatal("rustc_codegen_gpu does not support unwinding yet; pass `-Cpanic=abort`");
+        }
+        if matches!(tcx.sess.lto(), Lto::Fat | Lto::Thin) {
+            tcx.dcx().fatal("rustc_codegen_gpu does not support LTO yet");
         }
         Box::new(rustc_codegen_ssa::base::codegen_crate(GpuDriver, tcx))
     }

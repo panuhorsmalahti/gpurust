@@ -24,6 +24,10 @@ else:
     DLL = ROOT / "target/debug/librustc_codegen_gpu.so"
     DYLIB = ("lib", ".so")
     PLATFORM |= {"linux", "unix", "gnu", "elf", "x86_64-unknown-linux-gnu"}
+# Tests of behaviour that Rust does not promise and that depends on LLVM. Keep the reasons specific.
+EXCLUDED = {
+    "statics/const_generics.rs#opt": "expects LLVM's -O to lose track of an address; the test says this is not guaranteed",
+}
 DIRECTIVE = re.compile(r"^\s*//@\s*(?:\[([^\]]*)\]\s*)?([A-Za-z0-9_-]+)(?:\s*:\s*|\s+|$)(.*)$")
 
 
@@ -36,7 +40,13 @@ def directives(path, rev=None):
     return out
 
 
-def skip_reason(d):
+def skip_reason(name, d):
+    if name in EXCLUDED:
+        return EXCLUDED[name]
+    if "known-bug" in d:
+        return "known-bug: asserts the wrong behaviour of an existing compiler bug"
+    if any(n.startswith("needs-sanitizer") for n in d):
+        return "needs-sanitizer: instrumentation done by LLVM"
     for name in d:
         if name.startswith("only-") and name[5:] not in PLATFORM:
             return name
@@ -87,8 +97,11 @@ def build(src, rev, d, dest, gpu, env, test_dir, aux_name=None):
             externs += ["--extern", f"{name or crate}={dest / ((DYLIB[0] if pm else 'lib') + (m[1] if m else crate) + (DYLIB[1] if pm else '.rlib'))}"]
     cmd = ["rustc", src, "-L", dest, "-L", OUT / "native", "-Cdebuginfo=0", "-Zunstable-options", "-Ainternal_features", "-Aunused", "-Aincomplete_features"]
     if rev:
-        cmd += ["--cfg", rev, f"--check-cfg=cfg(test,FALSE,{rev})"]
+        cfg = rev.replace("-", "_")
+        cmd += ["--cfg", cfg, f"--check-cfg=cfg(test,FALSE,{cfg})"]
     cmd += common_flags(d) + externs
+    if LIBC and "extern crate libc" in src.read_text(encoding="utf-8", errors="replace"):
+        cmd += ["--extern", f"libc={LIBC}"]  # the rustc-dev component brings a second copy
     if aux_name:
         cmd += ["--out-dir", dest, "--crate-type", aux_name]
         if aux_name == "proc-macro":
@@ -114,6 +127,10 @@ def attempt(src, rev, d, dest, gpu, env):
     return {"stage": "run", "code": code, "out": out, "err": err}
 
 
+def normal(out):
+    return re.sub(r"finished in [\d.]+s", "finished in $TIME", out)
+
+
 def reasons(r):
     err = r["err"]
     if r["stage"] == "run":
@@ -137,7 +154,7 @@ def one(job):
     src, rev = job
     name = src.relative_to(UI).as_posix() + (f"#{rev}" if rev else "")
     d = directives(src, rev)
-    if s := skip_reason(d):
+    if s := skip_reason(name, d):
         return name, "skipped", [s]
     if "needs-unwind" in d:
         return name, "fail", ["unwinding (needs-unwind, not attempted)"]
@@ -154,7 +171,7 @@ def one(job):
     if llvm["stage"] == "compile" or "run-pass" in d and llvm["code"] != 0:
         shutil.rmtree(work, ignore_errors=True)
         return name, "no baseline", reasons(llvm)
-    same = ran and gpu["code"] == llvm["code"] and ("check-run-results" not in d or gpu["out"] == llvm["out"])
+    same = ran and gpu["code"] == llvm["code"] and ("check-run-results" not in d or normal(gpu["out"]) == normal(llvm["out"]))
     if same:
         shutil.rmtree(work, ignore_errors=True)
         return name, "pass", []
@@ -167,18 +184,18 @@ def report(results):
     judged = count["pass"] + count["fail"]
     print(f"\n{count['pass']} of {judged} pass ({100 * count['pass'] / max(judged, 1):.1f}%); "
           f"{count['skipped']} skipped for this platform, {count['no baseline']} without a working LLVM baseline")
-    for status in ("fail", "no baseline"):
+    for status in ("fail", "no baseline", "skipped"):
         rs = [r for r in results if r[1] == status]
         every = collections.Counter(x for r in rs for x in r[2])
         sole = collections.Counter(r[2][0] for r in rs if len(r[2]) == 1)
         print(f"\n{status}: tests affected / affected by this alone / reason")
-        for reason, c in every.most_common(45 if status == "fail" else 12):
+        for reason, c in every.most_common(60 if status == "fail" else 20):
             print(f"{c:6}{sole[reason]:6}  {reason}")
     return 1 if count["fail"] else 0
 
 
 def main():
-    global CHANNEL
+    global CHANNEL, LIBC
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--jobs", type=int, default=6)
     ap.add_argument("--shard", default="1/1", help="I/N: run every Nth test, starting at the Ith")
@@ -188,6 +205,8 @@ def main():
     if a.report:
         return report([r for f in a.filter for r in json.loads(Path(f).read_text())])
     CHANNEL = re.search(r'channel = "([^"]+)"', (ROOT / "rust-toolchain.toml").read_text())[1]
+    sysroot = subprocess.run(["rustc", "--print", "sysroot"], capture_output=True, text=True, check=True, cwd=ROOT).stdout.strip()
+    LIBC = next(iter(sorted(Path(sysroot).glob("lib/rustlib/x86_64-*/lib/liblibc-*.rlib"))), None)
     if os.name == "nt":
         ctypes.windll.kernel32.SetErrorMode(0x8003)  # crashing tests must not open dialogs
     jobs = []

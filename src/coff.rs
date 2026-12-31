@@ -45,7 +45,9 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
         s.bytes.resize(at, 0);
         s.bytes.extend_from_slice(&d.bytes);
         s.relocs.extend(d.relocs.iter().map(|&(o, t)| (at as u32 + o, t, ADDR64)));
-        defs[d.sym as usize] = Some((i as i16 + 1, at as u32, false));
+        for &s in d.aliases.iter().chain([&d.sym]) {
+            defs[s as usize] = Some((i as i16 + 1, at as u32, false));
+        }
     }
 
     let mut strtab: Vec<u8> = vec![0; 4];

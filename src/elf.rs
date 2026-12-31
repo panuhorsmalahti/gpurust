@@ -46,29 +46,44 @@ fn section_type(name: &str) -> u32 {
 pub fn write(m: &Module, code: &Code) -> Vec<u8> {
     let mut secs = vec![
         Section::default(),
-        Section { name: ".text".into(), ty: PROGBITS, flags: A | X, align: 16, bytes: code.bytes.clone(), ..Default::default() },
         // Without this section the linker would make the stack executable.
         Section { name: ".note.GNU-stack".into(), ty: PROGBITS, align: 1, ..Default::default() },
     ];
-    for r in &code.relocs {
-        let at = r.off as usize;
-        let (ty, addend) = match r.kind {
-            REL_PC => (R_PC32, i32::from_le_bytes(code.bytes[at..at + 4].try_into().unwrap()) as i64),
-            REL_CALL => (R_PLT32, 0),
-            REL_GOT => (R_REX_GOTPCRELX, 0),
-            REL_TPOFF => (R_GOTTPOFF, 0),
-            k => unreachable!("relocation kind {k}"),
-        };
-        // ELF measures from the start of the 4-byte field, the CPU from its end.
-        secs[1].relocs.push((at as u64, r.sym, ty, addend - 4));
-    }
-
-    // Where each defined symbol lives: (section, offset, size).
+    // Where each defined symbol lives: (section, offset, size, type).
     let mut defs: Vec<Option<(u16, u64, u64, u8)>> = vec![None; m.syms.len()];
+    // One section per function lets the linker drop unused ones and align the rest. Section
+    // numbers are 16 bits, so very large units share a single section instead.
+    let split = m.funcs.len() < 20_000;
     let ends = code.func_offsets.iter().skip(1).copied().chain([code.bytes.len() as u32]);
-    for ((&s, &o), end) in m.func_syms.iter().zip(&code.func_offsets).zip(ends) {
-        defs[s as usize] = Some((1, o as u64, (end - o) as u64, 2));
+    let mut relocs = code.relocs.iter().peekable();
+    for (i, (&start, end)) in code.func_offsets.iter().zip(ends).enumerate() {
+        let (sym, align) = (m.func_syms[i], m.func_align[i].max(16) as u64);
+        if split || i == 0 {
+            let name = if split { format!(".text.{}", m.syms[sym as usize].name) } else { ".text".into() };
+            secs.push(Section { name, ty: PROGBITS, flags: A | X, ..Default::default() });
+        }
+        let index = secs.len() - 1;
+        let s = &mut secs[index];
+        s.align = s.align.max(align);
+        let at = s.bytes.len().next_multiple_of(align as usize);
+        s.bytes.resize(at, 0xCC);
+        s.bytes.extend_from_slice(&code.bytes[start as usize..end as usize]);
+        defs[sym as usize] = Some((index as u16, at as u64, (end - start) as u64, 2));
+        // Relocations are ordered by offset, like the functions.
+        while let Some(r) = relocs.next_if(|r| r.off < end) {
+            let off = r.off as usize;
+            let (ty, addend) = match r.kind {
+                REL_PC => (R_PC32, i32::from_le_bytes(code.bytes[off..off + 4].try_into().unwrap()) as i64),
+                REL_CALL => (R_PLT32, 0),
+                REL_GOT => (R_REX_GOTPCRELX, 0),
+                REL_TPOFF => (R_GOTTPOFF, 0),
+                k => unreachable!("relocation kind {k}"),
+            };
+            // ELF measures from the start of the 4-byte field, the CPU from its end.
+            s.relocs.push((at as u64 + (r.off - start) as u64, r.sym, ty, addend - 4));
+        }
     }
+    debug_assert!(relocs.next().is_none());
     let mut by_name: BTreeMap<(String, u64), usize> = BTreeMap::new();
     for d in &m.data {
         let tls = m.syms[d.sym as usize].tls;
@@ -91,7 +106,9 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
             let addend = i64::from_le_bytes(d.bytes[o as usize..o as usize + 8].try_into().unwrap());
             s.relocs.push(((at + o as usize) as u64, t, R_64, addend));
         }
-        defs[d.sym as usize] = Some((i as u16, at as u64, d.bytes.len() as u64, if tls { 6 } else { 1 }));
+        for &s in d.aliases.iter().chain([&d.sym]) {
+            defs[s as usize] = Some((i as u16, at as u64, d.bytes.len() as u64, if tls { 6 } else { 1 }));
+        }
     }
 
     // Local symbols must come first in the table.
