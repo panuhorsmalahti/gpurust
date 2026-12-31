@@ -48,6 +48,8 @@ There are **no speed benchmarks yet**, and we make no claim to be faster than LL
 **Requirements:** 64-bit Windows, an NVIDIA GPU with a current driver, [rustup](https://rustup.rs), Visual Studio Build Tools with the C++ workload, and Git Bash for the scripts. You do not need to install the CUDA Toolkit.
 
 ```bash
+git clone https://github.com/panuhorsmalahti/gpurust && cd gpurust
+
 # Download NVIDIA's runtime kernel compiler into .toolchain/ (about 300 MB, one time)
 bash scripts/fetch-nvrtc.sh
 
