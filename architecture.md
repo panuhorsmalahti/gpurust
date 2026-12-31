@@ -1,0 +1,276 @@
+# A Rust compiler on the GPU: architecture plan
+
+Status: proposal. Nothing here is implemented, and performance statements are hypotheses until a milestone gate confirms them.
+
+## 1. Summary
+
+**Goal:** compile real Rust crates to x86-64 object files with as much of the pipeline as possible on the GPU, optimizing for debug-build latency rather than `-O2` output quality.
+
+**Approach:** build it back to front.
+
+1. Start as a **codegen backend for rustc**. rustc does parsing, type checking and borrow checking on the CPU. The GPU turns MIR into machine code.
+2. Move earlier stages to the GPU one at a time: monomorphization, then lexing and parsing, then name resolution, then type checking.
+3. Use rustc throughout as both the **test oracle** and the **fallback**.
+
+This order gives us real crates to test on early, and leaves the riskiest stage (trait solving) until the infrastructure is proven. The cost is that early speedups are capped by the CPU frontend (section 8).
+
+**Non-goals:** replacing rustc's diagnostics, matching LLVM's optimizer, incremental compilation, and running proc macros on the GPU.
+
+## 2. What carries over from gpucc
+
+[gpucc](https://github.com/kklemon/gpucc) compiles C on the GPU, including a bootable Linux kernel. Its main lessons:
+
+- **Use two execution modes.** Use all lanes for regular work such as scans, sorts and lexing. For branchy work, run **one active lane per warp**, so each warp acts as a small independent CPU and cannot diverge.
+- **Functions are the unit of parallelism.** Workers pull them from a shared queue, largest first.
+- **Use flat data.** Arenas, integer IDs and fixed-size IR records, with no pointer graphs.
+- **Batch and stay resident.** A daemon hides GPU startup, which gpucc puts at about 150-300 ms.
+
+### Where Rust differs from C
+
+| Area | Compared with C | Consequence |
+|---|---|---|
+| Preprocessor | Easier: no textual includes | gpucc's largest component has no direct equivalent |
+| Parsing | Easier: does not depend on type names | Files parse independently |
+| Delimiters | Easier: token trees must balance | Bodies can be skipped using a match table |
+| Function signatures | Easier: explicit on items | Most bodies can be checked independently |
+| Lexing | Harder: nested comments, raw strings, `'a` vs `'a'` | A plain finite-state lexer is not enough |
+| Macros | Harder: expansion and name resolution are interdependent | Needs a fixpoint loop |
+| Proc macros, `build.rs` | New: arbitrary native code | Must run on the CPU |
+| Types and traits | Much harder: inference plus trait search | Main research risk |
+| Generics | Harder: monomorphization multiplies code | More parallel work, but more memory |
+| Unoptimized output | Worse: iterators and closures become many tiny calls | Some inlining is needed even in debug builds |
+
+## 3. System overview
+
+```text
+ cargo
+   |
+   v
+ rustc driver (CPU, pinned nightly)          <- shrinks at each milestone
+   |  parse, expand, resolve, typeck, borrowck, build MIR
+   v
+ Exporter: rustc MIR -> GMIR (flat buffers)
+   |
+   |  one bulk copy
+   v
+ GPU daemon
+   1. Load and validate GMIR
+   2. Monomorphize      frontier BFS + hash table
+   3. Simplify          copy propagation, small-function inlining
+   4. Lower to LIR      one function per warp
+   5. Register allocation and x86-64 encoding
+   6. Emit ELF .o       parallel layout + scatter
+   |
+   v
+ CPU: merge fallback objects, link (mold/lld), write to disk
+
+ Unsupported functions -> CPU fallback -> merged at link time
+```
+
+### Components
+
+| Component | Language | Role |
+|---|---|---|
+| `rustc_codegen_gpu` | Rust, `rustc_private` | rustc backend plugin; exports GMIR |
+| `gmir` | Rust + generated C header | Format definition, validator, text dumper |
+| `gpu-daemon` | Rust + CUDA runtime | Memory pools, scheduling, kernel launches |
+| `kernels` | CUDA C++ | All GPU stages |
+| `cpu-ref` | Rust | Simple CPU version of each GPU stage, for differential testing |
+
+**Why CUDA C++ for kernels:** it has the most mature profiler and primitives (CUB), and gpucc is a working MIT-licensed reference. The host stays in Rust because it links against rustc.
+
+## 4. GMIR: the central interface
+
+GMIR is a flat, versioned form of MIR. It is the contract between the CPU and GPU, and it lets each stage move across independently.
+
+- Structure of arrays, 32-bit IDs, no pointers. A buffer can be copied to the GPU or written to disk unchanged.
+- Tables: types, layouts, constants, function ABIs, symbols, bodies, blocks, statements, and impls.
+- Types are **hash-consed**: equal types have equal IDs, so type equality is an integer comparison.
+- Layouts and function ABIs are **computed by rustc** at first. Rust's ABI is unspecified, and we must match it exactly to link against the prebuilt standard library.
+- Anything unsupported is marked explicitly, never silently dropped.
+
+**Determinism:** parallel insertion makes ID assignment racy. IDs must therefore never affect output. Symbols and section order are sorted by a stable content hash before emission.
+
+## 5. Backend stages (built first)
+
+### 5.1 Monomorphization
+
+This is a graph search from the crate's roots:
+
+1. Workers take instances (`function + concrete type arguments`) from the current frontier.
+2. Each scans its body for calls, drops, vtables and constants, and substitutes type arguments.
+3. Trait method calls resolve to a specific impl. Types are concrete here, so this is far simpler than full trait solving.
+4. New instances go into a lock-free hash table. Only the first inserter adds one to the next frontier.
+5. Repeat until the frontier is empty.
+
+Risk: memory explosion. Use a counting pass to size each frontier, and split it when it exceeds the budget.
+
+**Staging:** M1 uses rustc's own collected instance list. M2 moves collection to the GPU and checks that both sets match.
+
+### 5.2 Simplification
+
+Unoptimized Rust is unusually slow, so a few cheap passes are worthwhile:
+
+- copy propagation and dead-store removal
+- splitting small structs into scalars
+- inlining small leaf functions, processed bottom-up by call-graph level
+- branch folding on constants
+
+Each pass is local to a function, except inlining, which only reads already finished callees.
+
+### 5.3 Code generation
+
+- LIR uses fixed 16-byte records.
+- Linear-scan register allocation, one function per warp.
+- Encode in two passes: compute sizes, prefix-sum the offsets, then write bytes and relocations.
+- Identical functions are merged after encoding. This should suit generic code well.
+
+**Rust-specific requirements:** overflow and bounds checks, drop glue and drop flags, vtables, fat pointers, enum niches, 128-bit integers, atomics, and `#[track_caller]`.
+
+**Panics:** start with `panic=abort`. Unwinding needs landing pads plus `.eh_frame` and LSDA tables, and comes later. The abort-only stage needs a standard library built the same way (`-Zbuild-std`).
+
+**CPU fallback at first:** inline assembly, most SIMD intrinsics, and coroutine edge cases.
+
+## 6. Frontend stages (built second)
+
+### 6.1 Lexing
+
+Rust tokens are not a regular language: block comments nest, and raw strings must match their number of `#`.
+
+- **Fast path:** a finite-state scan like gpucc's, covering non-nested comments and ordinary strings.
+- **Slow path:** files containing nested comments or hashed raw strings go to a sequential lexer, one file per warp. Detection must be conservative.
+- `'a` versus `'a'` is resolved with bounded lookahead.
+
+Rust files are usually small, so file-level parallelism may be enough alone. **Build the slow path first** and add the fast path only if profiling justifies it.
+
+### 6.2 Parsing
+
+Build the delimiter match table with a prefix sum and sort. Parse item outlines per file, then parse function bodies independently, one per warp, into a flat AST.
+
+### 6.3 Macro expansion and name resolution
+
+Imports can expose macros, and macros can create imports, so these run as rounds:
+
+1. Resolve all currently resolvable imports and macro paths in parallel.
+2. Expand all resolved `macro_rules!` calls in parallel.
+3. Send proc-macro calls to the CPU as one batch.
+4. Parse the results and repeat until nothing changes.
+
+Hygiene information is a small integer per token. Crates that rely heavily on proc macros pay one CPU-GPU round trip per round, so batching matters.
+
+### 6.4 Type checking
+
+First collect all item signatures, then check bodies in parallel, one per warp:
+
+- Each worker has its own union-find table for inference variables.
+- Impl tables are shared, read-only, and indexed by `(trait, simplified self type)`.
+- Trait goals use an explicit stack, not recursion, with strict depth and step limits.
+- Solved goals **without inference variables** go into a shared cache.
+- A body exceeding any limit is sent to rustc.
+
+Known dependencies between bodies: `impl Trait` return types, auto-trait leakage through them, and constants used in types. These need ordering or deferral.
+
+I found no published GPU implementation of comparable type checking, so **this is research**. Even rustc's own next-generation trait solver took [nearly four years](https://blog.rust-lang.org/2026/08/21/enabling-next-solver-on-nightly) and has had exponential slowdowns in some cases.
+
+### 6.5 Borrow checking and const evaluation
+
+- **Borrow checking:** per-function dataflow over bitsets, which suits all-lanes execution. Closures are processed before their parents.
+- **Const evaluation:** a MIR interpreter with step and memory limits, falling back to the CPU.
+
+### 6.6 Errors
+
+The GPU only needs to detect that a crate **might** be invalid. It then reruns rustc on the CPU for proper diagnostics. Rejecting valid code is therefore only slow, but **accepting invalid code is a correctness bug**. Until the GPU checker is trusted, `cargo check` in CI remains authoritative.
+
+## 7. Memory and scheduling
+
+- One arena per stage, freed in bulk. No general-purpose allocator in kernels.
+- Prefer count, prefix sum, write. Where sizes are unpredictable, use a bump allocator with overflow detection and retry.
+- Work is split into waves that fit in VRAM.
+- Sort jobs by estimated size, and split giant functions only if they are shown to dominate.
+- Dependency crates stay cached in VRAM as GMIR, keyed by content hash.
+- Kernels have step limits, so a compiler bug cannot hang the GPU.
+
+## 8. Performance model
+
+Moving only the backend has a hard ceiling. If the backend is a fraction `p` of build time and becomes `s` times faster:
+
+```text
+speedup = 1 / ((1 - p) + p / s)
+```
+
+| Backend share | Best case, with an infinitely fast GPU |
+|---:|---:|
+| 40% | 1.7x |
+| 60% | 2.5x |
+| 80% | 5x |
+
+The shares above are illustrative. The real split [varies by crate](https://kobzol.github.io/rust/rustc/2024/03/15/rustc-what-takes-so-long.html), and M0 measures it. Linking also stays on the CPU.
+
+**Fair baselines:** `rustc` debug with LLVM, `rustc` with Cranelift, and both with the parallel frontend. Report cold and warm times, and end-to-end `cargo build` time. Beating Cranelift is the real test.
+
+**Best fit:** large clean builds with many monomorphized functions. **Poor fit:** small incremental edits, where little parallel work exists.
+
+## 9. Development environment
+
+The current machine constrains the project:
+
+| Item | Found | Impact |
+|---|---|---|
+| GPU | GTX 1060 3 GB (compute capability 6.1) | Usable for correctness work, not for performance claims |
+| CUDA | No `nvcc` found | Needs CUDA **12.x**; CUDA 13 dropped this GPU generation |
+| Rust | Stable 1.98.1 | Needs a pinned nightly for `rustc_private` |
+| OS | Windows 11 | Develop in WSL2 and target Linux ELF first |
+
+At gpucc's density of about 20 warps per SM, this card offers roughly 180 workers, against about 1,600 on an RTX 3090. It may well lose to the local CPU. Benchmarks need a rented or newer GPU with at least 12 GB.
+
+This GPU also predates independent thread scheduling, so locks between lanes of one warp can deadlock. Use lock-free structures only.
+
+## 10. Milestones
+
+Each milestone ends in a gate. If a gate fails, stop and reconsider rather than continuing.
+
+| | Deliverable | Gate |
+|---|---|---|
+| **M0** | Profile rustc on ~10 crates; GMIR draft; exporter; CPU reference backend | Backend share justifies the work; `hello world` runs via `cpu-ref` |
+| **M1** | GPU codegen for monomorphized MIR, `panic=abort` | Small `no_std` programs, then `std` programs, match rustc's output |
+| **M2** | GPU monomorphization, simplification, function merging | Instance set matches rustc; **backend stages beat Cranelift on a modern GPU** |
+| **M3** | Unwinding, wider coverage, fallback merging, daemon | `ripgrep` and `regex` build and pass their tests |
+| **M4** | GPU lexing, parsing, `macro_rules!`, name resolution | AST and resolutions match rustc on the top 100 crates |
+| **M5** | GPU type checking prototype | At least 90% of bodies checked without fallback, with no disagreements with rustc |
+| **M6** | GPU borrow checking, const evaluation, MIR building | End-to-end build with rustc used only for fallback |
+
+**M2 is the main go/no-go point.** M5 is the main research risk. M0-M3 remain a useful product if M5 fails.
+
+## 11. Testing
+
+- **Differential, per stage:** compare every GPU stage with `cpu-ref` or rustc.
+- **End to end:** run rustc's run-pass UI tests, then the test suites of popular crates.
+- **Negative tests:** rustc's compile-fail tests must be rejected from M5 onward.
+- **Fuzzing:** generate random MIR with [Rustlantis](https://github.com/cbeuw/rustlantis) and compare program behaviour.
+- **Determinism:** build twice with different worker counts and require identical objects.
+- **Fallback rate:** track it as a headline metric, so silent CPU work cannot flatter results.
+
+## 12. Main risks
+
+| Risk | Mitigation |
+|---|---|
+| Trait solving does not fit GPU workers | Leave until M5; limits plus fallback; M0-M3 stand alone |
+| CPU frontend hides backend gains | Measure in M0 before building |
+| rustc internals change constantly | Pin a nightly; confine all `rustc_private` use to the exporter |
+| Monomorphization exhausts VRAM | Counting passes, waves, early deduplication |
+| Miscompilation | Differential testing and fuzzing from M1 |
+| Export and copy cost cancels gains | Measure the exporter in M0; write GMIR directly into pinned memory |
+
+## 13. Open decisions
+
+1. **Goal:** practical faster builds, or a research demonstration? A demonstration could skip to a Rust subset compiled entirely on the GPU, which is quicker to show but cannot build real crates. This plan assumes practical builds.
+2. **Benchmark GPU:** which card and budget?
+3. **Vendor support:** is NVIDIA-only acceptable? This plan assumes yes.
+
+## 14. First steps
+
+1. Set up WSL2 with CUDA 12.x and a pinned nightly.
+2. Profile the chosen crates with `-Zself-profile` and record the frontend, backend and link split.
+3. Write the GMIR specification and text dumper.
+4. Build the exporter and compile `fn main() {}` through `cpu-ref`.
+5. Port instruction encoding to the GPU as the first kernel, because its output can be checked byte for byte.
