@@ -39,7 +39,7 @@ enum OpCode : u8 {
     OP_BRZ,       // if a:w == 0 goto c
     OP_BRNZ,      // if a:w != 0 goto c
     OP_BREQ,      // if a:w == imm goto c
-    OP_ARG,       // register cc = a:w ; F_FLOAT for xmm ; F_STACK: [rsp + c] = a:w
+    OP_ARG,       // register cc = a:w ; F_FLOAT for xmm ; F_STACK: [rsp + c] = a:w, or [rbp + c] if cc == 1
     OP_CALL,      // call symbol c
     OP_CALLP,     // call *(ptr in a)
     OP_RETGET,    // dst:w = return register cc ; F_FLOAT
@@ -61,6 +61,7 @@ enum OpCode : u8 {
     OP_SETAL,     // eax = c: xmm registers used by a System V variadic call
     OP_VEC,       // dst:w = vector instruction with opcode cc on a, b and (c, 0) ; imm = VecBits
     OP_SAVE,      // dst = registers that Win64 functions preserve and System V ones do not; cc = 1: restore
+    OP_TAIL,      // leaves the frame and jumps to symbol c, or to the pointer in a if cc == 1
     OP__COUNT
 };
 

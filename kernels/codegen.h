@@ -401,13 +401,19 @@ HD void encode(Enc& e, const Op& o, u32 idx, const Frame& fr) {
     case OP_ARG: {
         i32 A = SLOT(o.a, o.aoff);
         if (o.f & F_STACK) {
-            for (u32 i = 0; i < w; i += 8) { e.ld(RAX, w > 8 ? 8 : w, sg, RSP, A + i); e.st(RAX, 8, RSP, (i32)(o.c + i)); }
+            for (u32 i = 0; i < w; i += 8) { e.ld(RAX, w > 8 ? 8 : w, sg, RSP, A + i); e.st(RAX, 8, o.cc ? RBP : RSP, (i32)(o.c + i)); }
         } else if (o.f & F_FLOAT) {
             if (w == 16) e.rm(0, 0, 0x0F10, o.cc, RSP, A); else e.sse(w, 0x0F10, o.cc, RSP, A);
         } else e.ld(o.cc, w, sg, RSP, A);
         break;
     }
     case OP_CALL: e.b(0xE8); e.rel(REL_CALL, o.c, 0); break;
+    case OP_TAIL:
+        if (o.cc) e.ld(RAX, 8, false, RSP, SLOT(o.a, o.aoff));
+        e.rm(0, 1, 0x8D, RSP, RBP, 0);
+        e.b(0x5D);
+        if (o.cc) { e.b(0xFF); e.b(0xE0); } else { e.b(0xE9); e.rel(REL_CALL, o.c, 0); }
+        break;
     case OP_CALLP: e.rm(0, 0, 0xFF, 2, RSP, SLOT(o.a, o.aoff)); break;
     case OP_RETGET:
         if (w == 16) e.rm(0, 0, 0x0F11, o.cc, RSP, SLOT(o.dst, o.doff)); // movups

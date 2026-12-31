@@ -39,7 +39,7 @@ use rustc_data_structures::unord::UnordSet;
 use rustc_middle::dep_graph::IncrCompSession;
 use rustc_middle::ty::TyCtxt;
 use rustc_session::{CodegenBackendInit, EarlySession, Session};
-use rustc_session::config::Lto;
+use rustc_session::config::LtoCli;
 use rustc_span::{Symbol, sym};
 use rustc_target::spec::{Arch, Os, PanicStrategy};
 
@@ -55,6 +55,13 @@ impl CodegenBackend for GpuBackend {
     fn init(&mut self, sess: &EarlySession) -> (CodegenBackendInit, TargetConfig) {
         if sess.target.arch != Arch::X86_64 || !matches!(sess.target.os, Os::Windows | Os::Linux) {
             sess.dcx().fatal("rustc_codegen_gpu only supports x86_64 Windows and Linux targets for now");
+        }
+        if !matches!(sess.opts.cg.lto, LtoCli::No | LtoCli::Unspecified) {
+            sess.dcx().warn("rustc_codegen_gpu does not optimize across crates yet, so LTO has no effect");
+            // The linker step would otherwise leave out every library that LTO is supposed to have
+            // merged. SAFETY: rustc has a single thread at this point and holds no reference into
+            // the options; `EarlySession` has interior mutability, so nothing is assumed constant.
+            unsafe { (&raw const sess.opts.cg.lto).cast_mut().write(LtoCli::No) }
         }
         let init = CodegenBackendInit {
             backend_target_features: vec![],
@@ -80,9 +87,6 @@ impl CodegenBackend for GpuBackend {
     fn codegen_crate(&self, tcx: TyCtxt<'_>) -> Box<dyn Any> {
         if tcx.sess.target.os == Os::Windows && tcx.sess.panic_strategy() != PanicStrategy::Abort {
             tcx.dcx().fatal("rustc_codegen_gpu does not support unwinding on Windows yet; pass `-Cpanic=abort`");
-        }
-        if matches!(tcx.sess.lto(), Lto::Fat | Lto::Thin) {
-            tcx.dcx().fatal("rustc_codegen_gpu does not support LTO yet");
         }
         Box::new(rustc_codegen_ssa::base::codegen_crate(GpuDriver, tcx))
     }

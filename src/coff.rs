@@ -64,6 +64,15 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
         o
     };
 
+    // A weak symbol takes three entries: its default, the symbol itself, and a record linking the two.
+    let weak = |s: &Symbol| matches!(s.linkage, Linkage::Weak | Linkage::WeakImport);
+    let mut index = vec![];
+    let mut count = 0u32;
+    for s in &m.syms {
+        index.push(count + weak(s) as u32);
+        count += if weak(s) { 3 } else { 1 };
+    }
+
     let mut out = vec![];
     let hdr_len = 20 + 40 * secs.len();
     let mut pos = hdr_len;
@@ -95,7 +104,7 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
     out.extend_from_slice(&(secs.len() as u16).to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes()); // timestamp: zero for reproducible output
     out.extend_from_slice(&(pos as u32).to_le_bytes());
-    out.extend_from_slice(&(m.syms.len() as u32).to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
     for h in &headers {
         out.extend_from_slice(h);
@@ -108,25 +117,35 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
         }
         for &(o, sym, ty) in &s.relocs {
             out.extend_from_slice(&o.to_le_bytes());
-            out.extend_from_slice(&sym.to_le_bytes());
+            out.extend_from_slice(&index[sym as usize].to_le_bytes());
             out.extend_from_slice(&ty.to_le_bytes());
         }
     }
-    for (s, d) in m.syms.iter().zip(&defs) {
-        if s.name.len() <= 8 {
+    let mut entry = |out: &mut Vec<u8>, name: &str, (sec, off, func): (i16, u32, bool), class: u8, aux: u8| {
+        if name.len() <= 8 {
             let mut n = [0u8; 8];
-            n[..s.name.len()].copy_from_slice(s.name.as_bytes());
+            n[..name.len()].copy_from_slice(name.as_bytes());
             out.extend_from_slice(&n);
         } else {
             out.extend_from_slice(&0u32.to_le_bytes());
-            out.extend_from_slice(&intern(&s.name).to_le_bytes());
+            out.extend_from_slice(&intern(name).to_le_bytes());
         }
-        let (sec, off, func) = d.unwrap_or((0, 0, false));
         out.extend_from_slice(&off.to_le_bytes());
         out.extend_from_slice(&sec.to_le_bytes());
         out.extend_from_slice(&(if func { 0x20u16 } else { 0 }).to_le_bytes());
-        out.push(if d.is_some() && s.linkage == Linkage::Local { 3 } else { 2 });
-        out.push(0);
+        out.extend_from_slice(&[class, aux]);
+    };
+    for ((s, d), &i) in m.syms.iter().zip(&defs).zip(&index) {
+        if weak(s) {
+            // Without a definition the default is the absolute address zero.
+            entry(&mut out, &format!(".weak.{}.default.{}", s.name, m.unit), d.unwrap_or((-1, 0, false)), 2, 0);
+            entry(&mut out, &s.name, (0, 0, false), 105, 1);
+            out.extend_from_slice(&(i - 1).to_le_bytes());
+            out.extend_from_slice(&3u32.to_le_bytes()); // search for the symbol, then use the default
+            out.extend_from_slice(&[0; 10]);
+        } else {
+            entry(&mut out, &s.name, d.unwrap_or((0, 0, false)), if d.is_some() && s.linkage == Linkage::Local { 3 } else { 2 }, 0);
+        }
     }
     let n = strtab.len() as u32;
     strtab[..4].copy_from_slice(&n.to_le_bytes());

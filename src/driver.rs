@@ -36,14 +36,20 @@ use crate::{asm, coff, elf, gpu};
 #[derive(Copy, Clone)]
 pub struct GpuDriver;
 
+/// Name of a codegen unit as part of a symbol.
+fn symbol_part(name: &str) -> String {
+    name.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
+}
+
 fn lower_cgu(tcx: TyCtxt<'_>, name: Symbol) -> Module {
     let cgu = tcx.codegen_unit(name);
     let mut cx = ModCx::new(tcx);
-    cx.unit = name.as_str().replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+    cx.m.unit = symbol_part(name.as_str());
     let link = |l: RLinkage| match l {
         RLinkage::Internal => Linkage::Local,
         RLinkage::External => Linkage::Export,
-        l => tcx.dcx().fatal(format!("rustc_codegen_gpu does not support {l:?} linkage yet")),
+        RLinkage::WeakAny | RLinkage::WeakODR | RLinkage::LinkOnceAny | RLinkage::LinkOnceODR => Linkage::Weak,
+        RLinkage::AvailableExternally | RLinkage::ExternalWeak => unreachable!("definition with {l:?} linkage"),
     };
     for (item, data) in cgu.items_in_deterministic_order(tcx) {
         match item {
@@ -68,8 +74,12 @@ fn lower_cgu(tcx: TyCtxt<'_>, name: Symbol) -> Module {
                 if let Some(a) = cx.m.func_align.get_mut(at) {
                     *a = align;
                 }
+                cx.foreign_alias(i.def_id(), link);
             }
-            MonoItem::Static(d) => cx.define_static(d, link(data.linkage)),
+            MonoItem::Static(d) => {
+                cx.define_static(d, link(data.linkage));
+                cx.foreign_alias(d, link);
+            }
             MonoItem::GlobalAsm(id) => codegen_global_asm(&mut cx, id),
         }
     }
@@ -92,8 +102,9 @@ fn lower_cgu(tcx: TyCtxt<'_>, name: Symbol) -> Module {
 impl ExtraBackendMethods for GpuDriver {
     type Module = Module;
 
-    fn codegen_allocator<'tcx>(&self, tcx: TyCtxt<'tcx>, _name: &str, methods: &[AllocatorMethod]) -> Module {
+    fn codegen_allocator<'tcx>(&self, tcx: TyCtxt<'tcx>, name: &str, methods: &[AllocatorMethod]) -> Module {
         let mut cx = ModCx::new(tcx);
+        cx.m.unit = symbol_part(name);
         for m in methods {
             let n = m.inputs.iter().map(|i| if let AllocatorTy::Layout = i.ty { 2 } else { 1 }).sum();
             let ret = matches!(m.output, AllocatorTy::ResultPtr);

@@ -8,7 +8,7 @@ macro_rules! consts { ($t:ty; $($n:ident)*) => { consts!(@ $t, 0; $($n)*); };
 pub mod op {
     consts!(u8; NOP FUNC RET CONST COPY LOAD STORE LEA SYMADDR BIN OVF CMP UN EXT SELECT JMP BRZ BRNZ
         BREQ ARG CALL CALLP RETGET RETSET PARAM TRAP FBIN FCMP FSQRT I2F F2I F2F XCHG XADD CAS RMW
-        FENCE PAUSE SETAL VEC SAVE COUNT);
+        FENCE PAUSE SETAL VEC SAVE TAIL COUNT);
 }
 pub mod bin {
     consts!(u8; ADD SUB MUL DIV REM AND OR XOR SHL SHR ROL ROR NAND MIN MAX);
@@ -107,6 +107,10 @@ pub enum Linkage {
     Import,
     Export,
     Local,
+    /// Defined here, but a definition elsewhere takes precedence.
+    Weak,
+    /// Null if no other object defines it.
+    WeakImport,
 }
 
 pub struct Symbol {
@@ -149,6 +153,8 @@ pub struct Data {
 /// One codegen unit, ready to be sent to the GPU.
 #[derive(Default)]
 pub struct Module {
+    /// Name of the unit, usable in symbols.
+    pub unit: String,
     /// Linux (ELF, System V) rather than Windows (COFF, Win64).
     pub linux: bool,
     pub ops: Vec<Op>,
@@ -172,15 +178,6 @@ pub struct Module {
     pub shims: String,
     /// The rustc that assembles it, and the target to pass.
     pub assembler: Option<(std::path::PathBuf, String)>,
-}
-
-impl Module {
-    /// Gives a symbol of this unit an additional, exported name.
-    pub fn alias(&mut self, sym: u32, name: &str) {
-        self.aliases.push((self.syms.len() as u32, sym));
-        let tls = self.syms[sym as usize].tls;
-        self.syms.push(Symbol { name: name.into(), linkage: Linkage::Export, tls });
-    }
 }
 
 /// Machine code produced by either backend.

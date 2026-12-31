@@ -245,7 +245,7 @@ impl<'tcx> ModCx<'tcx> {
             Scalar::Int(i) => asm_const_to_str(span, i, layout),
             Scalar::Ptr(p, _) => {
                 let (prov, off) = p.prov_and_relative_offset();
-                let Some(s) = self.global_sym(prov.alloc_id(), span) else { rustc_span::bug!("asm operand {value:?}") };
+                let Some(s) = self.global_sym(prov.alloc_id()) else { rustc_span::bug!("asm operand {value:?}") };
                 let mut t = symbol_ref(&self.m.syms[s as usize].name);
                 if off.bytes() != 0 {
                     write!(t, "{:+}", off.bytes() as i64).unwrap();
@@ -261,7 +261,7 @@ impl<'tcx> ModCx<'tcx> {
             return;
         }
         let text = std::mem::take(&mut self.m.asm);
-        let unit = self.unit.clone();
+        let unit = self.m.unit.clone();
         let mut names: FxHashMap<&str, String> = FxHashMap::default();
         let mut out = String::with_capacity(text.len());
         for (i, part) in text.split(['\u{1}', '\u{2}']).enumerate() {
@@ -281,7 +281,7 @@ impl<'tcx> ModCx<'tcx> {
                             self.m.syms[s as usize].name = alias.clone();
                             self.m.syms[s as usize].linkage = Linkage::Import;
                         } else {
-                            self.m.alias(s, &alias);
+                            self.alias(s, &alias, Linkage::Export);
                         }
                         alias
                     }

@@ -99,8 +99,7 @@ pub struct ModCx<'tcx> {
     names: FxHashMap<String, u32>,
     allocs: FxHashMap<AllocId, u32>,
     todo: Vec<AllocId>,
-    /// Name of the unit as part of a symbol, and how many `asm!` blocks it has so far.
-    pub unit: String,
+    /// Number of functions in the assembly object so far.
     asm_count: u32,
     /// Naked functions that only this unit uses.
     pub private_naked: Vec<u32>,
@@ -145,7 +144,7 @@ impl<'tcx> ModCx<'tcx> {
     pub fn new(tcx: TyCtxt<'tcx>) -> Self {
         let m = Module { linux: tcx.sess.target.os == Os::Linux, ..Default::default() };
         let unwinds = tcx.sess.panic_strategy() == PanicStrategy::Unwind;
-        ModCx { tcx, m, unwinds, names: Default::default(), allocs: Default::default(), todo: vec![], unit: String::new(), asm_count: 0, private_naked: vec![] }
+        ModCx { tcx, m, unwinds, names: Default::default(), allocs: Default::default(), todo: vec![], asm_count: 0, private_naked: vec![] }
     }
 
     pub fn sym(&mut self, name: &str) -> u32 {
@@ -161,11 +160,29 @@ impl<'tcx> ModCx<'tcx> {
     /// Name for the next function in the assembly object.
     pub fn asm_name(&mut self) -> String {
         self.asm_count += 1;
-        format!("gpurust_{}_asm{}", self.unit, self.asm_count)
+        format!("gpurust_{}_asm{}", self.m.unit, self.asm_count)
     }
 
     pub fn lookup(&self, name: &str) -> Option<u32> {
         self.names.get(name).copied()
+    }
+
+    /// Gives a symbol of this unit another name.
+    pub fn alias(&mut self, sym: u32, name: &str, linkage: Linkage) {
+        let a = self.sym(name);
+        self.m.syms[a as usize].linkage = linkage;
+        self.m.syms[a as usize].tls = self.m.syms[sym as usize].tls;
+        self.m.aliases.push((a, sym));
+    }
+
+    /// The default implementation of an externally implementable item also defines, weakly, the
+    /// foreign item that it implements.
+    pub fn foreign_alias(&mut self, def: DefId, link: impl Fn(rustc_attr_ir::Linkage) -> Linkage) {
+        if let Some((foreign, linkage, _)) = self.tcx.codegen_fn_attrs(def).foreign_item_symbol_alias {
+            let sym = self.instance_sym(Instance::mono(self.tcx, def));
+            let name = self.tcx.symbol_name(Instance::mono(self.tcx, foreign)).name;
+            self.alias(sym, name, link(linkage));
+        }
     }
 
     pub fn set_private_naked(&mut self, i: Instance<'tcx>) {
@@ -208,10 +225,22 @@ impl<'tcx> ModCx<'tcx> {
         self.alloc_sym(id)
     }
 
-    fn static_sym(&mut self, def: DefId, span: Span) -> u32 {
+    fn static_sym(&mut self, def: DefId) -> u32 {
         let attrs = self.tcx.codegen_fn_attrs(def);
-        if attrs.import_linkage.is_some() {
-            self.unsupported(span, "weak extern statics");
+        if let Some(linkage) = attrs.import_linkage {
+            // The static is a pointer to the symbol, which is null if nothing defines it.
+            let name = self.tcx.symbol_name(Instance::mono(self.tcx, def)).name;
+            let pointer = format!("_rust_extern_with_linkage_{name}");
+            if let Some(s) = self.lookup(&pointer) {
+                return s;
+            }
+            let (s, target) = (self.sym(&pointer), self.sym(name));
+            self.m.syms[s as usize].linkage = Linkage::Local;
+            if linkage == rustc_attr_ir::Linkage::ExternalWeak {
+                self.m.syms[target as usize].linkage = Linkage::WeakImport;
+            }
+            self.m.data.push(Data { sym: s, aliases: vec![], bytes: vec![0; 8], align: 8, writable: false, section: None, relocs: vec![(0, target)] });
+            return s;
         }
         let tls = attrs.flags.contains(CodegenFnAttrFlags::THREAD_LOCAL);
         let s = self.instance_sym(Instance::mono(self.tcx, def));
@@ -220,7 +249,7 @@ impl<'tcx> ModCx<'tcx> {
     }
 
     /// Symbol an allocation id refers to, or `None` for integer-like type ids.
-    pub fn global_sym(&mut self, id: AllocId, span: Span) -> Option<u32> {
+    pub fn global_sym(&mut self, id: AllocId) -> Option<u32> {
         Some(match self.tcx.global_alloc(id) {
             GlobalAlloc::Memory(_) => self.alloc_sym(id),
             GlobalAlloc::Function { instance, .. } => self.instance_sym(instance),
@@ -228,7 +257,7 @@ impl<'tcx> ModCx<'tcx> {
                 let tr = d.principal().map(|p| self.tcx.instantiate_bound_regions_with_erased(p));
                 self.vtable_sym(ty, tr)
             }
-            GlobalAlloc::Static(def) => self.static_sym(def, span),
+            GlobalAlloc::Static(def) => self.static_sym(def),
             GlobalAlloc::TypeId { .. } => return None,
         })
     }
@@ -237,12 +266,12 @@ impl<'tcx> ModCx<'tcx> {
         self.tcx.dcx().span_err(span, format!("rustc_codegen_gpu does not support {what} yet"));
     }
 
-    fn define_data(&mut self, sym: u32, alloc: &mir::interpret::Allocation, section: Option<String>, span: Span) {
+    fn define_data(&mut self, sym: u32, alloc: &mir::interpret::Allocation, section: Option<String>) {
         let bytes = alloc.inspect_with_uninit_and_ptr_outside_interpreter(0..alloc.len()).to_vec();
         let mut relocs = vec![];
         for &(off, prov) in alloc.provenance().ptrs().iter() {
             let o = off.bytes() as usize;
-            if let Some(t) = self.global_sym(prov.alloc_id(), span) {
+            if let Some(t) = self.global_sym(prov.alloc_id()) {
                 relocs.push((o as u32, t)); // the addend stays in place, as COFF expects
             }
         }
@@ -258,12 +287,11 @@ impl<'tcx> ModCx<'tcx> {
     }
 
     pub fn define_static(&mut self, def: DefId, linkage: Linkage) {
-        let span = self.tcx.def_span(def);
-        let sym = self.static_sym(def, span);
+        let sym = self.static_sym(def);
         self.m.syms[sym as usize].linkage = linkage;
         let section = self.tcx.codegen_fn_attrs(def).link_section.map(|s| s.as_str().to_owned());
         if let Ok(alloc) = self.tcx.eval_static_initializer(def) {
-            self.define_data(sym, alloc.inner(), section, span);
+            self.define_data(sym, alloc.inner(), section);
         }
     }
 
@@ -272,7 +300,7 @@ impl<'tcx> ModCx<'tcx> {
         while let Some(id) = self.todo.pop() {
             let sym = self.allocs[&id];
             let alloc = self.tcx.global_alloc(id).unwrap_memory();
-            self.define_data(sym, alloc.inner(), None, rustc_span::DUMMY_SP);
+            self.define_data(sym, alloc.inner(), None);
             // Identical constants share memory, as in other backends.
             let d = self.m.data.last().unwrap();
             if !d.writable {
@@ -355,6 +383,8 @@ pub struct Raw<'a, 'tcx> {
     /// Whether this function and the next call use the System V convention.
     sysv: bool,
     callee_sysv: bool,
+    /// Set for a tail call: the size of the argument area it can use. Cleared if that is too small.
+    tail_area: Option<u32>,
 }
 
 impl<'a, 'tcx> Raw<'a, 'tcx> {
@@ -369,7 +399,7 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
         cx.m.func_align.push(1);
         let first_call = cx.m.calls.len();
         let sysv = cx.m.linux;
-        let mut r = Raw { cx, fidx, labels: vec![], first_call, pad: None, sysv, callee_sysv: sysv };
+        let mut r = Raw { cx, fidx, labels: vec![], first_call, pad: None, sysv, callee_sysv: sysv, tail_area: None };
         r.op(Op { op: op::FUNC, c: fidx as u32, a: u32::MAX, ..Default::default() });
         r
     }
@@ -552,6 +582,7 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
         // The calls made while preparing the arguments are ordinary ones.
         let sysv = std::mem::replace(&mut self.callee_sysv, self.cx.m.linux);
         let mut abi = Assign::new(sysv);
+        let tail = self.tail_area;
         let (mut regs, mut stack) = (vec![], vec![]);
         for &a in args {
             let mut put = |s: S, w: u64, f: u8, l: Loc| {
@@ -559,6 +590,8 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
                 match l {
                     Loc::Gpr(r) => regs.push(Op { cc: r, ..o }),
                     Loc::Xmm(r) => regs.push(Op { cc: r, f: F_FLOAT, ..o }),
+                    // A tail call overwrites the arguments of this function.
+                    Loc::Stack(at) if tail.is_some() => stack.push(Op { c: at + 16, cc: 1, f: o.f | F_STACK, ..o }),
                     Loc::Stack(at) => stack.push(Op { c: at, f: o.f | F_STACK, ..o }),
                 }
             };
@@ -579,7 +612,8 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
                 Arg::ByVal(p, size, align) => {
                     let c = abi.stack_offset(size, align);
                     let d = self.tmp(8);
-                    self.op(Op { op: op::LEA, f: F_STACK, cc: 1, c, dst: d.0, ..Default::default() });
+                    let (cc, c) = if tail.is_some() { (0, c + 16) } else { (1, c) };
+                    self.op(Op { op: op::LEA, f: F_STACK, cc, c, dst: d.0, ..Default::default() });
                     if size <= INLINE_COPY {
                         let t = self.load(p, 0, size);
                         self.store(d, 0, t, size);
@@ -597,6 +631,16 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
         }
         if variadic && sysv {
             self.op(Op { op: op::SETAL, c: abi.floats as u32, ..Default::default() });
+        }
+        if let Some(area) = tail {
+            if abi.area() > area {
+                self.tail_area = None;
+            }
+            let o = Op { op: op::TAIL, ..Default::default() };
+            return self.op(match callee {
+                Callee::Sym(c) => Op { c, ..o },
+                Callee::Ptr(p) => Op { cc: 1, a: p.0, aoff: p.1, ..o },
+            });
         }
         let f = &mut self.cx.m.funcs[self.fidx];
         f.out_area = f.out_area.max(abi.area());
@@ -649,6 +693,12 @@ pub struct Fx<'a, 'tcx> {
     pads: Vec<(UnwindAction, u32)>,
     /// Holds the caller's registers in a Win64 function on Linux.
     saved: Option<u32>,
+    /// Pointers to the arguments that the caller passed in memory, for reuse by tail calls.
+    arg_ptrs: Vec<Option<S>>,
+    /// Size of the caller's argument area.
+    arg_area: u32,
+    /// The call being lowered is a tail call.
+    tail: bool,
     caller_loc: Option<V<'tcx>>,
     span: Span,
 }
@@ -691,7 +741,7 @@ pub fn lower_fn<'tcx>(cx: &mut ModCx<'tcx>, instance: Instance<'tcx>, linkage: L
     let mut r = Raw::begin(cx, sym);
     let blocks = mir.basic_blocks.iter().map(|_| r.label()).collect();
     let mut fx = Fx {
-        r, tcx, instance, mir, abi, blocks, locals: vec![], ret_ptr: None, exc: None, pads: vec![], saved: None, caller_loc: None, span: mir.span,
+        r, tcx, instance, mir, abi, blocks, locals: vec![], ret_ptr: None, exc: None, pads: vec![], saved: None, arg_ptrs: vec![], arg_area: 0, tail: false, caller_loc: None, span: mir.span,
     };
     if fx.prologue() {
         fx.body();
@@ -958,7 +1008,6 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             let p = self.stack(layout);
             return self.read(p);
         }
-        let span = self.span;
         match c {
             ConstValue::ZeroSized => unreachable!(),
             ConstValue::Scalar(CScalar::Int(i)) => self.imm(i.to_bits(i.size()), layout),
@@ -970,7 +1019,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 {
                     return self.imm(a.inner().align.bytes().wrapping_add(off.bytes()) as u128, layout);
                 }
-                match self.r.cx.global_sym(id, span) {
+                match self.r.cx.global_sym(id) {
                     None => self.imm(off.bytes() as u128, layout),
                     Some(s) => {
                         let s = self.symaddr(s, off.bytes() as i64);
@@ -1169,11 +1218,14 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         let mut deferred = vec![];
         let mut incoming = vec![];
         for a in &abi.args {
-            incoming.push(self.receive(a, &mut n, &mut deferred));
+            let p = self.receive(a, &mut n, &mut deferred);
+            self.arg_ptrs.push(if let Base::Ptr(s) = p.base { Some(s) } else { None });
+            incoming.push(p);
         }
         for (d, s, size) in deferred {
             self.copy(d, s, size);
         }
+        self.arg_area = n.area();
         if let Some(area) = varargs {
             let list = self.layout(self.mono(mir.local_decls[mir.args_iter().last().unwrap()].ty));
             incoming.push(self.va_list(list, area, &n));
@@ -1446,6 +1498,10 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             self.copy(c, p, 8);
             dest.base = Base::Ptr(c);
         }
+        // A tail call cannot pass pointers into this frame: such arguments replace the ones that this
+        // function got, which are of the same type, once all of them have been computed.
+        let mut replace = vec![];
+        let reuse = |fx: &Self, i: usize| if fx.tail { fx.arg_ptrs.get(i).copied().flatten() } else { None };
         let ptr = |s| Arg::Val(s, 8, 0);
         if matches!(abi.ret.mode, PassMode::Indirect { .. }) {
             out.push(ptr(self.addr(dest)));
@@ -1460,7 +1516,12 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 let t = (self.slot(16, 16), 0);
                 let s = self.part(v, 0, size);
                 self.copy(t, s, size);
-                out.push(ptr(self.lea(t)));
+                if let Some(p) = reuse(self, i) {
+                    replace.push((p, self.val(t, v.layout)));
+                    out.push(ptr(p));
+                } else {
+                    out.push(ptr(self.lea(t)));
+                }
                 continue;
             }
             if let Some(parts) = self.slot_parts(a) {
@@ -1492,7 +1553,10 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                     let t = self.stack(v.layout);
                     self.write(t, v);
                     let p = self.addr(t);
-                    out.push(if *mode == IndirectMode::OnStack {
+                    out.push(if let Some(p) = reuse(self, i) && *mode != IndirectMode::OnStack {
+                        replace.push((p, self.read(t)));
+                        ptr(p)
+                    } else if *mode == IndirectMode::OnStack {
                         Arg::ByVal(p, size, attrs.pointee_align.unwrap_or(a.layout.align).bytes())
                     } else {
                         ptr(p)
@@ -1504,6 +1568,21 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                     out.push(ptr(p.meta.unwrap()));
                 }
             }
+        }
+        for (p, v) in replace {
+            self.write(Place { base: Base::Ptr(p), off: 0, meta: None, layout: v.layout }, v);
+        }
+        if self.tail {
+            if sysv != self.r.sysv || self.saved.is_some() {
+                return self.unsup("tail calls between calling conventions");
+            }
+            self.r.tail_area = Some(self.arg_area);
+            self.r.callee_sysv = sysv;
+            self.call_with(callee, &out, abi.c_variadic);
+            if self.r.tail_area.take().is_none() {
+                self.unsup("tail calls to functions that need more space for arguments than the caller has");
+            }
+            return;
         }
         // System V functions may overwrite registers that this function's caller expects back.
         let save = (sysv && !self.r.cx.m.linux).then(|| self.slot(SAVE_SIZE, 16));
@@ -1847,7 +1926,12 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                     self.inline_asm(template, operands, targets, *options);
                 }
             }
-            TerminatorKind::TailCall { .. } => self.unsup("explicit tail calls"),
+            TerminatorKind::TailCall { func, args, fn_span } => {
+                self.tail = true;
+                let si = SourceInfo { span: *fn_span, ..t.source_info };
+                self.call(si, func, args, mir::Place::return_place(), None);
+                self.tail = false;
+            }
             k => rustc_span::bug!("unexpected terminator in codegen: {k:?}"),
         }
     }
@@ -1993,12 +2077,12 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                     let p = self.call_c(Callee::Sym(c), &[], true).unwrap();
                     self.write_s(d, p);
                 } else if self.r.cx.m.linux {
-                    let c = self.r.cx.static_sym(*def, self.span);
+                    let c = self.r.cx.static_sym(*def);
                     let p = self.tmp(8);
                     self.op(Op { op: op::SYMADDR, cc: access::TLS, dst: p.0, c, ..Default::default() });
                     self.write_s(d, p);
                 } else {
-                    let c = self.r.cx.static_sym(*def, self.span);
+                    let c = self.r.cx.static_sym(*def);
                     let index = self.r.cx.sym("_tls_index");
                     let index = self.symaddr(index, 0);
                     let index = self.load(index, 0, 4);

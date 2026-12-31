@@ -156,7 +156,11 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
         index[i] = (content + n) as u64;
         let (sec, off, size, ty) = defs[i].unwrap_or((0, 0, 0, if m.syms[i].tls { 6 } else { 0 }));
         symtab.extend_from_slice(&(strtab.len() as u32).to_le_bytes());
-        symtab.push(if is_local(i) { 0 } else { 0x10 } | ty);
+        symtab.push(match m.syms[i].linkage {
+            Linkage::Local => 0,
+            Linkage::Import | Linkage::Export => 0x10,
+            Linkage::Weak | Linkage::WeakImport => 0x20,
+        } | ty);
         symtab.push(0);
         symtab.extend_from_slice(&sec.to_le_bytes());
         symtab.extend_from_slice(&off.to_le_bytes());
