@@ -15,9 +15,11 @@ one() {
     for b in llvm gpu; do
         timeout 60 "$o/$b.exe" >"$o/$b.out" 2>"$o/$b.err"; echo "exit $?" >>"$o/$b.out"
         sed -i -E "s/thread '([^']*)' \([0-9]+\)/thread '\1'/" "$o/$b.err"
+        # Aborting panics print a backtrace, which names inlined functions and line numbers.
+        sed -i -E '/^ +[0-9]+: /d; /^ +at /d' "$o/$b.err"
     done
     if cmp -s "$o/llvm.out" "$o/gpu.out" && cmp -s "$o/llvm.err" "$o/gpu.err"; then echo "ok   $n"
-    else echo "FAIL $n: output differs, compare $o/{llvm,gpu}.{out,err}"; return 1; fi
+    else echo "FAIL $n: output differs, compare $o/{llvm,gpu}.{out,err}"; diff "$o/llvm.out" "$o/gpu.out" | head -20; diff "$o/llvm.err" "$o/gpu.err" | head -20; return 1; fi
 }
 export -f one
 names=("$@"); [ $# -eq 0 ] && names=($(basename -s .rs tests/run/*.rs))

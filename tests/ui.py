@@ -9,7 +9,7 @@ Covers tests marked run-pass, run-fail or run-crash. When the GPU build misbehav
 is repeated with LLVM and identical flags. If that fails too, this runner (or -Cpanic=abort, on
 Windows) is to blame, and the test is reported as "no baseline" rather than as a backend failure.
 """
-import argparse, collections, concurrent.futures as cf, ctypes, json, os, re, shutil, subprocess, sys
+import argparse, collections, concurrent.futures as cf, ctypes, difflib, json, os, re, shutil, subprocess, sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -177,7 +177,10 @@ def one(job):
         shutil.rmtree(work, ignore_errors=True)
         return name, "pass", []
     (work / "gpu.log").write_text(gpu["err"], encoding="utf-8")
-    return name, "fail", reasons(gpu)
+    detail = gpu["err"][-1500:]
+    if ran:
+        detail += "\n".join(difflib.unified_diff(normal(llvm.get("out", "")).splitlines(), normal(gpu["out"]).splitlines(), "llvm", "gpu", "", "", 1, ""))[:1500]
+    return name, "fail", reasons(gpu), detail
 
 
 def report(results):

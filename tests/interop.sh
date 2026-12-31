@@ -15,7 +15,7 @@ for caller in llvm gpu; do for callee in llvm gpu; do
     n=$caller-$callee; F="--edition 2024 $PANIC -Cdebuginfo=0 $FLAGS"
     [ $caller = gpu ] && F="$F -Zcodegen-backend=$BACKEND"
     rustc $F tests/interop/caller.rs --extern callee=$OUT/$callee/libcallee.rlib -o $OUT/$n.exe || { echo "FAIL $n: compile error"; fail=1; continue; }
-    $OUT/$n.exe > $OUT/$n.txt 2>&1; echo "exit $?" >> $OUT/$n.txt
+    $OUT/$n.exe 2>&1 | sed -E "s/^(thread .*) \([0-9]+\) panicked/\1 panicked/" > $OUT/$n.txt; echo "exit ${PIPESTATUS[0]}" >> $OUT/$n.txt
     if cmp -s $OUT/llvm-llvm.txt $OUT/$n.txt && grep -q "^exit 0" $OUT/$n.txt; then echo "ok   interop $n"
     else echo "FAIL interop $n"; diff $OUT/llvm-llvm.txt $OUT/$n.txt | head -20; fail=1; fi
 done; done
