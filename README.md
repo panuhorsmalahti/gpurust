@@ -18,7 +18,7 @@ Everything before that, such as parsing, type checking, borrow checking and mono
 
 ### What It Compiles
 
-Tested on an **NVIDIA GTX 1060 3 GB**. Each test program must match an LLVM build from the same `rustc` in stdout, stderr and exit code.
+Each test program must match an LLVM build from the same `rustc` in stdout, stderr and exit code.
 
 | Program | Functions | Machine code | Covers | Status |
 |---|---:|---:|---|---|
