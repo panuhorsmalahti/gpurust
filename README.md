@@ -119,7 +119,7 @@ flowchart LR
 - **No unwinding.** Programs must use `panic=abort`, and `catch_unwind` cannot catch panics.
 - **No debug info or unwind tables.** Debuggers and backtraces cannot follow the generated code.
 - **Missing language support.** Most inline assembly and SIMD, locally defined thread-locals, `f16`/`f128`, and LTO. Unsupported code gives a compile error.
-- **Windows x86-64 and NVIDIA only.** Only one GPU, a GTX 1060, has been tested.
+- **Windows x86-64 and NVIDIA only.** Only one GPU has been tested.
 
 ---
 
