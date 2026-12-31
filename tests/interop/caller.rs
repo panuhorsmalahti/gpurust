@@ -30,6 +30,11 @@ fn main() {
     println!("{:?} {:?}", c_vec1(a, 9, b, c, d).get(), r_vec1(a, 9, b, c, d).get());
     let v = |i: u32| bb(Simd([i, 100 * i]));
     println!("{:?} {:?}", c_vecs(v(1), v(2), v(3), v(4), v(5), v(6), v(7), v(8), v(9), v(10)).get(), r_vecs(v(1), v(2), v(3), v(4), v(5), v(6), v(7), v(8), v(9), v(10)).get());
+    println!("{:?} {:?}", win(1, 2.5, Pair(3, 4), 5, 6, 7, 8.5, 9), sysv(1, 2.5, Pair(3, 4), 5, 6, 7, 8.5, 9));
+    extern "win64" fn w(a: u64, b: f64) -> f64 { let v: Vec<f64> = (0..20).map(|i| (i as f64 + b).sqrt() * a as f64).collect(); v.iter().sum() }
+    extern "sysv64" fn s(a: u64, b: f64) -> f64 { let v: Vec<f64> = (0..20).map(|i| (i as f64 + b).sqrt() * a as f64).collect(); v.iter().sum() }
+    let x = bb([1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11., 12.]);
+    println!("{} {}", call_win(w, &x), call_sysv(s, &x));
     println!("{} {}", c_aligned(1, bb(Aligned { a: 3 }), 2, Aligned { a: 4 }), r_aligned(1, bb(Aligned { a: 3 }), 2, Aligned { a: 4 }));
     let k = bb(10u8);
     println!("{:?}", pairs("abc", Some(4), (0.5, 1.5), &[9, 8], Some(-1 << 80), &|x| format!("<{}>", x + k), "end"));

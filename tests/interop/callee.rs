@@ -27,6 +27,23 @@ impl<T: Copy, const N: usize> Copy for Simd<T, N> {}
 impl<T: Copy, const N: usize> Clone for Simd<T, N> { fn clone(&self) -> Self { *self } }
 impl<T: Copy, const N: usize> Simd<T, N> { pub fn get(self) -> [T; N] { unsafe { std::mem::transmute_copy(&self) } } }
 
+// Functions with a fixed convention, called on either platform. The callbacks check that registers
+// are preserved: optimized callers keep values in them.
+macro_rules! fixed { ($($abi:literal $f:ident $call:ident;)*) => { $(
+    #[inline(never)]
+    pub extern $abi fn $f(a: u64, b: f64, c: Pair, d: u8, e: i128, f: u64, g: f32, h: u64) -> Pair { Pair((a + c.0 as u64 + d as u64 + f) as u32, b as u64 + c.1 + e as u64 + g as u64 + h) }
+    #[inline(never)]
+    pub fn $call(f: extern $abi fn(u64, f64) -> f64, x: &[f64; 12]) -> f64 {
+        let y: [f64; 12] = std::array::from_fn(|i| x[i] * 1.5 + i as f64);
+        let mut n = [x.len() as u64; 6];
+        for (i, n) in n.iter_mut().enumerate() { *n = *n * 3 + i as u64; }
+        let r = f(n[0], y[0]);
+        y.iter().sum::<f64>() + r + n.iter().sum::<u64>() as f64
+    }
+)* } }
+#[repr(C)] #[derive(Debug, Clone, Copy)] pub struct Pair(pub u32, pub u64);
+fixed! { "win64" win call_win; "sysv64" sysv call_sysv; }
+
 macro_rules! both { ($($c:ident $r:ident ($($a:ident: $t:ty),*) -> $ret:ty $b:block)*) => { $(
     #[inline(never)] pub extern "C" fn $c($($a: $t),*) -> $ret $b
     #[inline(never)] pub fn $r($($a: $t),*) -> $ret $b

@@ -134,6 +134,10 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
         }
     }
 
+    for &(a, s) in &m.aliases {
+        defs[a as usize] = defs[s as usize];
+    }
+
     // Local symbols must come first in the table.
     let mut strtab = vec![0u8];
     let mut symtab = vec![0u8; 24];

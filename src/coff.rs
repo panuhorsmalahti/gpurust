@@ -50,6 +50,10 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
         }
     }
 
+    for &(a, s) in &m.aliases {
+        defs[a as usize] = defs[s as usize];
+    }
+
     let mut strtab: Vec<u8> = vec![0; 4];
     let mut intern = |n: &str| {
         let o = strtab.len() as u32;

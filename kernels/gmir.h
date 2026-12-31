@@ -60,6 +60,7 @@ enum OpCode : u8 {
     OP_PAUSE,
     OP_SETAL,     // eax = c: xmm registers used by a System V variadic call
     OP_VEC,       // dst:w = vector instruction with opcode cc on a, b and (c, 0) ; imm = VecBits
+    OP_SAVE,      // dst = registers that Win64 functions preserve and System V ones do not; cc = 1: restore
     OP__COUNT
 };
 

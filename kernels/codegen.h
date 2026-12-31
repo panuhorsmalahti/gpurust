@@ -585,6 +585,15 @@ HD void encode(Enc& e, const Op& o, u32 idx, const Frame& fr) {
 #undef BIT
         break;
     }
+    case OP_SAVE: {
+        const i32 D = SLOT(o.dst, 0);
+        for (u32 i = 0; i < 2; i++) {
+            const u32 r = i ? (u32)RDI : (u32)RSI;
+            if (o.cc) e.ld(r, 8, false, RSP, D + 8 * i); else e.st(r, 8, RSP, D + 8 * i);
+        }
+        for (u32 i = 6; i < 16; i++) e.rm(0, 0, o.cc ? 0x0F10 : 0x0F11, i, RSP, D + 16 * (i - 5));
+        break;
+    }
     case OP_SETAL: e.b(0xB8); e.d(o.c); break;
     case OP_PAUSE: e.b(0xF3); e.b(0x90); break;
     case OP_FENCE: e.b(0x0F); e.b(0xAE); e.b(o.cc ? o.cc : 0xF0); break;

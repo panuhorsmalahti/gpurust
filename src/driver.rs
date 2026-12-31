@@ -9,6 +9,8 @@ use rustc_ast::expand::allocator::{
 };
 use rustc_attr_ir::Linkage as RLinkage;
 use rustc_attr_ir::lang_items::LangItem;
+use rustc_codegen_ssa::base::codegen_global_asm;
+use rustc_codegen_ssa::mir::naked_asm::codegen_naked_asm;
 use rustc_codegen_ssa::back::lto::ThinModule;
 use rustc_codegen_ssa::back::write::{
     CodegenContext, FatLtoInput, ModuleConfig, SharedEmitter, TargetMachineFactoryFn, ThinLtoInput,
@@ -19,7 +21,7 @@ use rustc_data_structures::profiling::SelfProfilerRef;
 use rustc_errors::DiagCtxt;
 use rustc_middle::dep_graph::IncrCompSession;
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
-use rustc_middle::mono::MonoItem;
+use rustc_middle::mono::{MonoItem, MonoItemData, Visibility};
 use rustc_middle::ty::{self, Instance, TyCtxt, Unnormalized};
 use rustc_session::Session;
 use rustc_session::config::EntryFnType;
@@ -29,7 +31,7 @@ use rustc_symbol_mangling::mangle_internal_symbol;
 
 use crate::gmir::{Linkage, Module};
 use crate::lower::{ModCx, lower_fn};
-use crate::{coff, elf, gpu};
+use crate::{asm, coff, elf, gpu};
 
 #[derive(Copy, Clone)]
 pub struct GpuDriver;
@@ -37,6 +39,7 @@ pub struct GpuDriver;
 fn lower_cgu(tcx: TyCtxt<'_>, name: Symbol) -> Module {
     let cgu = tcx.codegen_unit(name);
     let mut cx = ModCx::new(tcx);
+    cx.unit = name.as_str().replace(|c: char| !c.is_ascii_alphanumeric(), "_");
     let link = |l: RLinkage| match l {
         RLinkage::Internal => Linkage::Local,
         RLinkage::External => Linkage::Export,
@@ -46,7 +49,13 @@ fn lower_cgu(tcx: TyCtxt<'_>, name: Symbol) -> Module {
         match item {
             MonoItem::Fn(i) => {
                 if tcx.codegen_instance_attrs(i.def).flags.contains(CodegenFnAttrFlags::NAKED) {
-                    tcx.dcx().span_err(tcx.def_span(i.def_id()), "rustc_codegen_gpu does not support naked functions yet");
+                    let private = link(data.linkage) == Linkage::Local;
+                    // The function lives in another object file than its callers.
+                    let data = if private { MonoItemData { linkage: RLinkage::External, visibility: Visibility::Hidden, ..data } } else { data };
+                    codegen_naked_asm(&mut cx, i, data);
+                    if private {
+                        cx.set_private_naked(i);
+                    }
                     continue;
                 }
                 let min = tcx.sess.opts.unstable_opts.min_function_alignment;
@@ -61,9 +70,7 @@ fn lower_cgu(tcx: TyCtxt<'_>, name: Symbol) -> Module {
                 }
             }
             MonoItem::Static(d) => cx.define_static(d, link(data.linkage)),
-            MonoItem::GlobalAsm(_) => {
-                tcx.dcx().err("rustc_codegen_gpu does not support global_asm! yet");
-            }
+            MonoItem::GlobalAsm(id) => codegen_global_asm(&mut cx, id),
         }
     }
     // The C entry point goes next to the user's main, or in the primary unit if main is imported.
@@ -153,11 +160,15 @@ impl WriteBackendMethods for GpuDriver {
         if let Err(e) = res {
             dcx.handle().fatal(format!("GPU code generation failed: {e}"));
         }
+        let asm_object = (!m.asm.is_empty()).then(|| cgcx.output_filenames.temp_path_ext_for_cgu("asm.o", &module.name));
+        if let Some(p) = &asm_object && let Err(e) = asm::assemble(m, p) {
+            dcx.handle().fatal(e);
+        }
         CompiledModule {
             name: module.name,
             kind: module.kind,
             object: Some(path),
-            global_asm_object: None,
+            global_asm_object: asm_object,
             dwarf_object: None,
             bytecode: None,
             assembly: None,

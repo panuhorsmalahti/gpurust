@@ -1,8 +1,8 @@
 //! Lowers monomorphized MIR to GMIR. Everything type-dependent (layouts, ABIs, trait resolution)
 //! is decided here, on the CPU, so the GPU only sees sizes, slots and symbols.
 use rustc_abi::{
-    BackendRepr, ExternAbi, FIRST_VARIANT, FieldIdx, HasDataLayout, Primitive, Scalar, Size,
-    TagEncoding, VariantIdx, Variants,
+    BackendRepr, CanonAbi, ExternAbi, FIRST_VARIANT, FieldIdx, HasDataLayout, Primitive, Scalar, Size,
+    TagEncoding, VariantIdx, Variants, X86Call,
 };
 use rustc_attr_ir::lang_items::LangItem;
 use rustc_data_structures::fx::FxHashMap;
@@ -23,6 +23,7 @@ use rustc_target::callconv::{ArgAbi, CastTarget, FnAbi, IndirectMode, PassMode};
 use rustc_target::spec::{HasTargetSpec, Os, PanicStrategy, Target};
 
 use crate::abi::{Assign, Loc};
+use crate::asm::{AsmOperand, RegOperand, symbol_ref};
 use crate::gmir::{self, *};
 
 /// A stack slot plus byte offset.
@@ -98,6 +99,11 @@ pub struct ModCx<'tcx> {
     names: FxHashMap<String, u32>,
     allocs: FxHashMap<AllocId, u32>,
     todo: Vec<AllocId>,
+    /// Name of the unit as part of a symbol, and how many `asm!` blocks it has so far.
+    pub unit: String,
+    asm_count: u32,
+    /// Naked functions that only this unit uses.
+    pub private_naked: Vec<u32>,
 }
 
 impl<'tcx> LayoutOfHelpers<'tcx> for ModCx<'tcx> {
@@ -139,7 +145,7 @@ impl<'tcx> ModCx<'tcx> {
     pub fn new(tcx: TyCtxt<'tcx>) -> Self {
         let m = Module { linux: tcx.sess.target.os == Os::Linux, ..Default::default() };
         let unwinds = tcx.sess.panic_strategy() == PanicStrategy::Unwind;
-        ModCx { tcx, m, unwinds, names: Default::default(), allocs: Default::default(), todo: vec![] }
+        ModCx { tcx, m, unwinds, names: Default::default(), allocs: Default::default(), todo: vec![], unit: String::new(), asm_count: 0, private_naked: vec![] }
     }
 
     pub fn sym(&mut self, name: &str) -> u32 {
@@ -150,6 +156,15 @@ impl<'tcx> ModCx<'tcx> {
         self.m.syms.push(Symbol { name: name.into(), linkage: Linkage::Import, tls: false });
         self.names.insert(name.into(), id);
         id
+    }
+
+    pub fn lookup(&self, name: &str) -> Option<u32> {
+        self.names.get(name).copied()
+    }
+
+    pub fn set_private_naked(&mut self, i: Instance<'tcx>) {
+        let s = self.instance_sym(i);
+        self.private_naked.push(s);
     }
 
     fn need_personality(&mut self) {
@@ -202,7 +217,7 @@ impl<'tcx> ModCx<'tcx> {
     }
 
     /// Symbol an allocation id refers to, or `None` for integer-like type ids.
-    fn global_sym(&mut self, id: AllocId, span: Span) -> Option<u32> {
+    pub fn global_sym(&mut self, id: AllocId, span: Span) -> Option<u32> {
         Some(match self.tcx.global_alloc(id) {
             GlobalAlloc::Memory(_) => self.alloc_sym(id),
             GlobalAlloc::Function { instance, .. } => self.instance_sym(instance),
@@ -267,6 +282,7 @@ impl<'tcx> ModCx<'tcx> {
                 }
             }
         }
+        self.finish_asm();
         if self.m.linux {
             // Symbols visible outside this unit may end up in a shared library.
             for o in &mut self.m.ops {
@@ -333,6 +349,9 @@ pub struct Raw<'a, 'tcx> {
     first_call: usize,
     /// Landing pad label for the calls being emitted.
     pad: Option<(u32, PadAction)>,
+    /// Whether this function and the next call use the System V convention.
+    sysv: bool,
+    callee_sysv: bool,
 }
 
 impl<'a, 'tcx> Raw<'a, 'tcx> {
@@ -346,7 +365,8 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
         cx.m.func_syms.push(sym);
         cx.m.func_align.push(1);
         let first_call = cx.m.calls.len();
-        let mut r = Raw { cx, fidx, labels: vec![], first_call, pad: None };
+        let sysv = cx.m.linux;
+        let mut r = Raw { cx, fidx, labels: vec![], first_call, pad: None, sysv, callee_sysv: sysv };
         r.op(Op { op: op::FUNC, c: fidx as u32, a: u32::MAX, ..Default::default() });
         r
     }
@@ -502,7 +522,7 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
         }
     }
     fn assign(&self) -> Assign {
-        Assign::new(self.cx.m.linux)
+        Assign::new(self.sysv)
     }
     fn param(&mut self, abi: &mut Assign, w: u64, float: bool) -> S {
         let d = self.tmp(w);
@@ -526,7 +546,9 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
 
     /// Loads arguments and calls.
     fn call_with(&mut self, callee: Callee, args: &[Arg], variadic: bool) {
-        let mut abi = self.assign();
+        // The calls made while preparing the arguments are ordinary ones.
+        let sysv = std::mem::replace(&mut self.callee_sysv, self.cx.m.linux);
+        let mut abi = Assign::new(sysv);
         let (mut regs, mut stack) = (vec![], vec![]);
         for &a in args {
             let mut put = |s: S, w: u64, f: u8, l: Loc| {
@@ -541,7 +563,7 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
                 Arg::Val(s, w, f) => {
                     let l = abi.next(w, f & F_FLOAT != 0);
                     put(s, w, f, l);
-                    if variadic && !self.cx.m.linux && let Loc::Xmm(i) = l {
+                    if variadic && !sysv && let Loc::Xmm(i) = l {
                         // Win64 variadic callees read floats from the integer registers.
                         put(s, w, 0, Loc::Gpr([1, 2, 8, 9][i as usize]));
                     }
@@ -570,7 +592,7 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
         for o in stack.into_iter().chain(regs) {
             self.op(o);
         }
-        if variadic && self.cx.m.linux {
+        if variadic && sysv {
             self.op(Op { op: op::SETAL, c: abi.floats as u32, ..Default::default() });
         }
         let f = &mut self.cx.m.funcs[self.fidx];
@@ -622,6 +644,8 @@ pub struct Fx<'a, 'tcx> {
     /// Exception being cleaned up.
     exc: Option<S>,
     pads: Vec<(UnwindAction, u32)>,
+    /// Holds the caller's registers in a Win64 function on Linux.
+    saved: Option<u32>,
     caller_loc: Option<V<'tcx>>,
     span: Span,
 }
@@ -664,7 +688,7 @@ pub fn lower_fn<'tcx>(cx: &mut ModCx<'tcx>, instance: Instance<'tcx>, linkage: L
     let mut r = Raw::begin(cx, sym);
     let blocks = mir.basic_blocks.iter().map(|_| r.label()).collect();
     let mut fx = Fx {
-        r, tcx, instance, mir, abi, blocks, locals: vec![], ret_ptr: None, exc: None, pads: vec![], caller_loc: None, span: mir.span,
+        r, tcx, instance, mir, abi, blocks, locals: vec![], ret_ptr: None, exc: None, pads: vec![], saved: None, caller_loc: None, span: mir.span,
     };
     if fx.prologue() {
         fx.body();
@@ -1073,8 +1097,8 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
 
     /// Win64 passes vectors by reference even when rustc calls them direct. The callee may read
     /// all 16 bytes of the register it would otherwise get.
-    fn by_ref_vector(&self, l: TyAndLayout<'tcx>) -> bool {
-        !self.r.cx.m.linux && matches!(l.backend_repr, BackendRepr::SimdVector { count, .. } if count.as_u64() > 1)
+    fn by_ref_vector(&self, l: TyAndLayout<'tcx>, sysv: bool) -> bool {
+        !sysv && matches!(l.backend_repr, BackendRepr::SimdVector { count, .. } if count.as_u64() > 1)
     }
 
     /// Parts of values that go through a padded slot: casts and vectors.
@@ -1132,6 +1156,12 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             }
         }
         // All incoming registers are saved first; anything else could clobber them.
+        self.r.sysv = self.convention(abi);
+        if !self.r.sysv && self.r.cx.m.linux {
+            let s = self.slot(SAVE_SIZE, 16);
+            self.op(Op { op: op::SAVE, dst: s, ..Default::default() });
+            self.saved = Some(s);
+        }
         let mut n = self.assign();
         if matches!(abi.ret.mode, PassMode::Indirect { .. }) {
             self.ret_ptr = Some(self.param(&mut n, 8, false));
@@ -1183,6 +1213,26 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         true
     }
 
+    /// Whether a function follows the System V rather than the Win64 convention.
+    fn convention(&mut self, abi: &FnAbi<'tcx, Ty<'tcx>>) -> bool {
+        match abi.conv {
+            CanonAbi::X86(X86Call::SysV64) => true,
+            CanonAbi::X86(X86Call::Win64) => false,
+            CanonAbi::C | CanonAbi::Rust | CanonAbi::RustCold | CanonAbi::RustPreserveNone | CanonAbi::RustTail => self.r.cx.m.linux,
+            c => {
+                self.unsup(&format!("the {c:?} calling convention"));
+                self.r.cx.m.linux
+            }
+        }
+    }
+
+    fn leave(&mut self) {
+        if let Some(s) = self.saved {
+            self.op(Op { op: op::SAVE, dst: s, cc: 1, ..Default::default() });
+        }
+        self.op(Op { op: op::RET, ..Default::default() });
+    }
+
     fn receive_parts(&mut self, n: &mut Assign, t: u32, parts: &[Part]) {
         let mut hi = None;
         for &(off, w, f) in parts {
@@ -1201,7 +1251,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
 
     fn receive(&mut self, a: &ArgAbi<'tcx, Ty<'tcx>>, n: &mut Assign, later: &mut Vec<(S, S, u64)>) -> Place<'tcx> {
         let l = a.layout;
-        if let PassMode::Direct(_) = a.mode && self.by_ref_vector(l) {
+        if let PassMode::Direct(_) = a.mode && self.by_ref_vector(l, self.r.sysv) {
             let ptr = self.param(n, 8, false);
             return Place { base: Base::Ptr(ptr), off: 0, meta: None, layout: l };
         }
@@ -1250,7 +1300,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             let s = self.part(v, 0, size);
             self.copy((t, 0), s, size);
             self.set_ret(&parts, |_, p| (t, p.0 as u32));
-            self.op(Op { op: op::RET, ..Default::default() });
+            self.leave();
             return;
         }
         match &self.abi.ret.mode {
@@ -1265,13 +1315,14 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             }
             PassMode::Cast { .. } => unreachable!(),
         }
-        self.op(Op { op: op::RET, ..Default::default() });
+        self.leave();
     }
 
     // --- calls ---
 
     fn call_abi(&mut self, callee: Callee, abi: &FnAbi<'tcx, Ty<'tcx>>, args: &[V<'tcx>], self_ptr: Option<S>, dest: Place<'tcx>) {
         let mut out: Vec<Arg> = vec![];
+        let sysv = self.convention(abi);
         let mut dest = dest;
         if let Base::Ptr(p) = dest.base {
             // The callee may change the variable this pointer came from.
@@ -1289,7 +1340,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 continue;
             }
             let size = v.layout.size.bytes();
-            if let PassMode::Direct(_) = a.mode && self.by_ref_vector(a.layout) {
+            if let PassMode::Direct(_) = a.mode && self.by_ref_vector(a.layout, sysv) {
                 let t = (self.slot(16, 16), 0);
                 let s = self.part(v, 0, size);
                 self.copy(t, s, size);
@@ -1338,7 +1389,16 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 }
             }
         }
+        // System V functions may overwrite registers that this function's caller expects back.
+        let save = (sysv && !self.r.cx.m.linux).then(|| self.slot(SAVE_SIZE, 16));
+        if let Some(s) = save {
+            self.op(Op { op: op::SAVE, dst: s, ..Default::default() });
+        }
+        self.r.callee_sysv = sysv;
         self.call_with(callee, &out, abi.c_variadic);
+        if let Some(s) = save {
+            self.op(Op { op: op::SAVE, dst: s, cc: 1, ..Default::default() });
+        }
         if let Some(parts) = self.slot_parts(&abi.ret) {
             let t = self.cast_slot(abi.ret.layout, &parts);
             self.get_ret(&parts, t);
@@ -1656,7 +1716,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 let si = SourceInfo { span: *fn_span, ..t.source_info };
                 self.call(si, func, args, *destination, *target);
             }
-            TerminatorKind::InlineAsm { template, operands, targets, .. } => {
+            TerminatorKind::InlineAsm { template, operands, targets, options, .. } => {
                 // The one form std needs so far: `__fastfail`, used by `abort`.
                 if let [rustc_ast::InlineAsmTemplatePiece::String(t)] = &template[..]
                     && matches!(&**t, "int $0x29" | "int $$0x29")
@@ -1668,12 +1728,99 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                     self.op(Op { op: op::ARG, w: 4, cc: 1, a: s.0, aoff: s.1, ..Default::default() });
                     self.op(Op { op: op::TRAP, cc: 1, ..Default::default() });
                 } else {
-                    self.unsup("inline assembly");
+                    self.inline_asm(template, operands, targets, *options);
                 }
             }
             TerminatorKind::TailCall { .. } => self.unsup("explicit tail calls"),
             k => rustc_span::bug!("unexpected terminator in codegen: {k:?}"),
         }
+    }
+
+    /// Runs an `asm!` block through its wrapper function: inputs and outputs travel in one stack slot.
+    fn inline_asm(&mut self, template: &[rustc_ast::InlineAsmTemplatePiece], operands: &[InlineAsmOperand<'tcx>], targets: &[BasicBlock], options: rustc_ast::InlineAsmOptions) {
+        const REG: u32 = 64; // the largest register
+        let state = self.slot(REG as u64 * operands.len().max(1) as u64, 64);
+        let mut ops = vec![];
+        let mut outs: Vec<(Place<'tcx>, u32)> = vec![];
+        let input = |fx: &mut Self, o: &Operand<'tcx>, at: u32| {
+            let v = fx.operand(o);
+            let size = v.layout.size.bytes();
+            if size < 8 {
+                fx.op(Op { op: op::CONST, w: 8, dst: state, doff: at, ..Default::default() });
+            }
+            let s = fx.part(v, 0, size);
+            fx.copy((state, at), s, size);
+            !v.layout.is_uninhabited()
+        };
+        for (i, o) in operands.iter().enumerate() {
+            let at = i as u32 * REG;
+            let text = |fx: &mut Self, c: CScalar, l| AsmOperand::Text(fx.r.cx.asm_const(c, l, fx.span));
+            ops.push(match o {
+                InlineAsmOperand::In { reg, value } => {
+                    if !input(self, value, at) {
+                        return self.trap(); // never reached: the operand has no values
+                    }
+                    AsmOperand::Reg(RegOperand { reg: *reg, input: true, early: false, load: Some(at), store: None })
+                }
+                InlineAsmOperand::Out { reg, late, place } => {
+                    if let Some(p) = place {
+                        outs.push((self.place(*p), at));
+                    }
+                    AsmOperand::Reg(RegOperand { reg: *reg, input: false, early: !late, load: None, store: place.map(|_| at) })
+                }
+                InlineAsmOperand::InOut { reg, late, in_value, out_place } => {
+                    if !input(self, in_value, at) {
+                        return self.trap();
+                    }
+                    if let Some(p) = out_place {
+                        outs.push((self.place(*p), at));
+                    }
+                    // Without an output place the register is still overwritten.
+                    let _ = late;
+                    AsmOperand::Reg(RegOperand { reg: *reg, input: true, early: true, load: Some(at), store: out_place.map(|_| at) })
+                }
+                InlineAsmOperand::Const { value } => {
+                    let l = self.layout(self.mono(value.const_.ty()));
+                    let c = self.mono(value.const_).eval(self.tcx, env(), self.span).expect("erroneous constant missed by collector");
+                    let ConstValue::Scalar(c) = c else { rustc_span::bug!("asm const {c:?}") };
+                    text(self, rustc_codegen_ssa::common::asm_const_ptr_clean(self.tcx, c), l)
+                }
+                InlineAsmOperand::SymFn { value } => {
+                    let ty = self.mono(value.const_.ty());
+                    let ty::FnDef(def, args) = ty.kind() else { rustc_span::bug!("asm sym {ty:?}") };
+                    let inst = Instance::resolve_for_fn_ptr(self.tcx, env(), def, args.no_bound_vars().unwrap()).unwrap();
+                    AsmOperand::Text(symbol_ref(self.tcx.symbol_name(inst).name))
+                }
+                InlineAsmOperand::SymStatic { def_id } => {
+                    AsmOperand::Text(symbol_ref(self.tcx.symbol_name(Instance::mono(self.tcx, *def_id)).name))
+                }
+                InlineAsmOperand::Label { target_index } => AsmOperand::Label(*target_index),
+            });
+        }
+        let cx = &mut *self.r.cx;
+        let name = format!("gpurust_{}_asm{}", cx.unit, cx.asm_count);
+        cx.asm_count += 1;
+        let Some(text) = crate::asm::wrapper(self.tcx, self.instance.def_id(), cx.m.linux, &name, template, &ops, options) else {
+            return self.unsup("inline assembly that needs this many registers");
+        };
+        cx.m.asm += &text;
+        let c = cx.sym(&name);
+        let p = self.lea((state, 0));
+        self.call_raw(Callee::Sym(c), &[Arg::Val(p, 8, 0)]);
+        let exit = self.tmp(4);
+        self.retget(exit, 4, 0, 0);
+        for (d, at) in outs {
+            let v = self.val((state, at), d.layout);
+            self.write(d, v);
+        }
+        for (i, &t) in targets.iter().enumerate().rev() {
+            let l = self.block(t);
+            if i == 0 {
+                return self.jmp(l);
+            }
+            self.op(Op { op: op::BREQ, w: 4, a: exit.0, aoff: exit.1, c: l, imm: i as i64, ..Default::default() });
+        }
+        self.trap();
     }
 
     fn statement(&mut self, s: &Statement<'tcx>) {

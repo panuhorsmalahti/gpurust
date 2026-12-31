@@ -20,6 +20,7 @@ extern crate rustc_target;
 extern crate rustc_driver;
 
 mod abi;
+mod asm;
 mod coff;
 mod driver;
 mod eh;

@@ -8,7 +8,7 @@ macro_rules! consts { ($t:ty; $($n:ident)*) => { consts!(@ $t, 0; $($n)*); };
 pub mod op {
     consts!(u8; NOP FUNC RET CONST COPY LOAD STORE LEA SYMADDR BIN OVF CMP UN EXT SELECT JMP BRZ BRNZ
         BREQ ARG CALL CALLP RETGET RETSET PARAM TRAP FBIN FCMP FSQRT I2F F2I F2F XCHG XADD CAS RMW
-        FENCE PAUSE SETAL VEC COUNT);
+        FENCE PAUSE SETAL VEC SAVE COUNT);
 }
 pub mod bin {
     consts!(u8; ADD SUB MUL DIV REM AND OR XOR SHL SHR ROL ROR NAND MIN MAX);
@@ -22,6 +22,8 @@ pub mod un {
 pub mod fbin {
     consts!(u8; ADD SUB MUL DIV);
 }
+/// Size of the area that `SAVE` uses: rsi, rdi and xmm6 to xmm15.
+pub const SAVE_SIZE: u64 = 176;
 pub const F_SIGNED: u8 = 1;
 pub const F_BIMM: u8 = 2;
 pub const F_FLOAT: u8 = 4;
@@ -161,7 +163,22 @@ pub struct Module {
     /// Symbol of the function that interprets the exception tables, if any landing pad exists.
     pub personality: Option<u32>,
     pub syms: Vec<Symbol>,
+    /// (new symbol, symbol it is another name of)
+    pub aliases: Vec<(u32, u32)>,
     pub data: Vec<Data>,
+    /// Assembly that goes into an object file of its own.
+    pub asm: String,
+    /// The rustc that assembles it, and the target to pass.
+    pub assembler: Option<(std::path::PathBuf, String)>,
+}
+
+impl Module {
+    /// Gives a symbol of this unit an additional, exported name.
+    pub fn alias(&mut self, sym: u32, name: &str) {
+        self.aliases.push((self.syms.len() as u32, sym));
+        let tls = self.syms[sym as usize].tls;
+        self.syms.push(Symbol { name: name.into(), linkage: Linkage::Export, tls });
+    }
 }
 
 /// Machine code produced by either backend.
