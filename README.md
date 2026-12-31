@@ -93,6 +93,9 @@ The first compilation takes several seconds longer, because it builds the GPU ke
 bash tests/run.sh    # compares program behaviour with LLVM builds
 bash tests/interop.sh    # checks calls between LLVM and gpurust code
 bash tests/cli.sh    # checks the gpurust and cargo gpurust commands
+
+# Rust's own tests (a few thousand programs; add --shard 1/40 for a quick sample)
+bash scripts/fetch-rust-tests.sh && python tests/ui.py
 ```
 
 ---
@@ -135,7 +138,7 @@ flowchart LR
 - [x] `gpurust` and `cargo gpurust` commands
 - [x] Linux code generation, tested in CI
 - [ ] Linux on a real NVIDIA GPU ([plan](architecture.md#16-platforms)), the current top priority
-- [ ] Rust's own `tests/ui` suite as the work list
+- [ ] Rust's own `tests/ui` suite: 94% of the tests that run a program pass on Linux ([details](architecture.md#11-testing))
 - [ ] Unwinding, thread-locals, wider SIMD and inline assembly support
 - [ ] Register allocation
 - [ ] Monomorphization on the GPU, and the first benchmarks against Cranelift

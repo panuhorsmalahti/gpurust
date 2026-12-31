@@ -250,7 +250,21 @@ Each milestone ends in a gate. If a gate fails, stop and reconsider rather than 
 
 ## 11. Testing
 
-**Final acceptance gate:** pass the tests in [`rust-lang/rust/tests`](https://github.com/rust-lang/rust/tree/main/tests). Suites that inspect another backend's internals, such as `codegen-llvm`, cannot apply to any non-LLVM backend. Every exclusion must be listed with a reason, and nothing may be skipped silently. Track the pass rate from M3 onward.
+**Final acceptance gate:** pass the tests in [`rust-lang/rust/tests`](https://github.com/rust-lang/rust/tree/main/tests). Suites that inspect another backend's internals, such as `codegen-llvm`, cannot apply to any non-LLVM backend. Every exclusion must be listed with a reason, and nothing may be skipped silently. 
+**Status on 2027-01-01, Linux, CPU mode:** 3,931 of 4,176 executable `tests/ui` tests pass (94.1%). Another 130 are skipped with a reason, and 74 cannot be judged because they also fail with LLVM under `tests/ui.py` and `-Cpanic=abort`. Tests that only check compiler errors are not counted: they never reach code generation.
+
+| Blocked by | Tests affected |
+|---|---:|
+| Unwinding | 134 |
+| SIMD: small vectors, shuffles, reductions and other operations | about 35 |
+| Inline assembly, `global_asm!`, naked functions | about 20 |
+| LTO | 13 |
+| Explicit tail calls | 10 |
+| Defining C-variadic functions | 7 |
+| Default implementations of externally implementable items | 5 |
+| Large values copied through the stack, causing overflow | 2 |
+
+`tests/ui.py` prints the current list, and `.github/workflows/ui.yml` runs it on eight machines in about two minutes.
 
 - **Differential, per stage:** compare every GPU stage with `cpu-ref` or rustc.
 - **End to end:** run rustc's run-pass UI tests, then the test suites of popular crates.
@@ -282,7 +296,7 @@ Each milestone ends in a gate. If a gate fails, stop and reconsider rather than 
 Implementation comes before profiling and benchmarks, by decision. The M0 measurements move to before the M2 gate.
 
 0. **Top priority: Linux support** (section 16). Next: test on a Linux machine with an NVIDIA GPU.
-1. Run `tests/ui` from rust-lang/rust on Linux and use the failures as the work list.
+1. Work through the `tests/ui` failures listed in section 11.
 2. Unwinding: landing pads with `.eh_frame` on Linux, then `.pdata`/`.xdata` on Windows, then drop the `-Cpanic=abort` requirement.
 3. Fill the gaps in section 15, and build real crates through cargo.
 4. Register allocation, so values stop round-tripping through the stack.
