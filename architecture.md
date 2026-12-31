@@ -303,4 +303,4 @@ Implementation comes before profiling and benchmarks, by decision. The M0 measur
 
 **Not supported yet** (each reports a compile error): unwinding, locally defined thread-locals, general inline assembly, `f16`/`f128`, 128-bit float casts and atomics, C-variadic floats, weak linkage, most SIMD intrinsics, LTO, debug info. Unwind tables are not emitted either, so backtraces through generated code do not work.
 
-**Usage:** `cargo build`, then `rustc -Cpanic=abort -Zcodegen-backend=target/debug/rustc_codegen_gpu.dll file.rs`. `GPURUST_BACKEND` selects `gpu` (default), `cpu`, or `verify`, which runs both and requires identical output. `tests/run.sh` compares program behaviour with LLVM builds.
+**Usage:** see [README.md](README.md). `gpurust` and `cargo gpurust` wrap `rustc` and `cargo` with the backend flags. `GPURUST_BACKEND` selects `gpu` (default), `cpu`, or `verify`, which runs both and requires identical output. `tests/run.sh` compares program behaviour with LLVM builds.

@@ -3,6 +3,8 @@ name = "rustc_codegen_gpu"
 version = "0.1.0"
 edition = "2024"
 publish = false
+license = "MIT"
+default-run = "gpurust"
 
 [lib]
 crate-type = ["dylib"]

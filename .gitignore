@@ -1,3 +1,4 @@
 /target
 /.toolchain
 /.cache
+/tests/cargo-project/target

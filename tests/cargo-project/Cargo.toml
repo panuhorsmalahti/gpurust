@@ -1,0 +1,10 @@
+# Fixture for tests/cli.sh: a build script, a proc macro and a unit test.
+[package]
+name = "cargo-project"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+shout = { path = "shout" }
+
+[workspace]
