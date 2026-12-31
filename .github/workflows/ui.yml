@@ -1,0 +1,45 @@
+# Runs rust-lang/rust's executable UI tests with the CPU build of the encoder and prints a summary
+# of what fails and why. Failing tests do not fail the job: this produces a work list.
+name: Rust UI tests
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths: [tests/ui.py, .github/workflows/ui.yml, scripts/fetch-rust-tests.sh]
+permissions:
+  contents: read
+concurrency:
+  group: ui-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  run:
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GPURUST_BACKEND: cpu
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - run: bash scripts/fetch-rust-tests.sh & cargo build && wait $!
+      - name: Run tests
+        run: |
+          python3 tests/ui.py --jobs 4 --shard ${{ matrix.shard }}/8 || [ -s target/ui/results.json ]
+          mv target/ui/results.json results-${{ matrix.shard }}.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: results-${{ matrix.shard }}
+          path: results-*.json
+  report:
+    needs: run
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - run: python3 tests/ui.py --report results-*.json | tee report.txt || true
+      - run: (echo '```'; cat report.txt; echo '```') >> "$GITHUB_STEP_SUMMARY"
