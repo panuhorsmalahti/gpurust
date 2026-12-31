@@ -219,7 +219,7 @@ The current machine constrains the project:
 | GPU | GTX 1060 3 GB (compute capability 6.1) | Usable for correctness work, not for performance claims |
 | CUDA | No `nvcc` found | NVRTC 12.9 in `.toolchain/` compiles the kernels at runtime, so no toolkit install is needed. CUDA 13 dropped this GPU generation |
 | Rust | Stable 1.98.1 | Needs a pinned nightly for `rustc_private` |
-| OS | Windows 11, no WSL distribution | Develop natively and target Windows COFF first; ELF later |
+| OS | Windows 11, WSL2 not wanted | Develop natively; run Linux programs in CI (section 16) |
 
 At gpucc's density of about 20 warps per SM, this card offers roughly 180 workers, against about 1,600 on an RTX 3090. It may well lose to the local CPU. Benchmarks need a rented or newer GPU with at least 12 GB.
 
@@ -273,7 +273,7 @@ Each milestone ends in a gate. If a gate fails, stop and reconsider rather than 
 ## 13. Decisions
 
 1. **Goal:** practical faster builds of real crates, not a research demonstration on a Rust subset.
-2. **Vendor support:** NVIDIA only.
+2. **Vendor support:** NVIDIA only for now. Apple GPUs may follow after Linux (section 16).
 3. **Performance measurement:** deferred. M0 and M1 can proceed on the current GPU. The M2 gate still needs a newer GPU with at least 12 GB; the card is not chosen yet.
 4. **CUDA versions:** 12.x and 13.x, with `sm_61` as the initial minimum (section 9).
 
@@ -281,8 +281,9 @@ Each milestone ends in a gate. If a gate fails, stop and reconsider rather than 
 
 Implementation comes before profiling and benchmarks, by decision. The M0 measurements move to before the M2 gate.
 
-1. Run `tests/ui` from rust-lang/rust and use the failures as the work list.
-2. Unwinding: `.pdata`/`.xdata` tables and landing pads, then drop the `-Cpanic=abort` requirement.
+0. **Top priority: Linux support** (section 16).
+1. Run `tests/ui` from rust-lang/rust on Linux and use the failures as the work list.
+2. Unwinding: landing pads with `.eh_frame` on Linux, then `.pdata`/`.xdata` on Windows, then drop the `-Cpanic=abort` requirement.
 3. Fill the gaps in section 15, and build real crates through cargo.
 4. Register allocation, so values stop round-tripping through the stack.
 5. Move monomorphization to the GPU (M2).
@@ -304,3 +305,22 @@ Implementation comes before profiling and benchmarks, by decision. The M0 measur
 **Not supported yet** (each reports a compile error): unwinding, locally defined thread-locals, general inline assembly, `f16`/`f128`, 128-bit float casts and atomics, C-variadic floats, weak linkage, most SIMD intrinsics, LTO, debug info. Unwind tables are not emitted either, so backtraces through generated code do not work.
 
 **Usage:** see [README.md](README.md). `gpurust` and `cargo gpurust` wrap `rustc` and `cargo` with the backend flags. `GPURUST_BACKEND` selects `gpu` (default), `cpu`, or `verify`, which runs both and requires identical output. `tests/run.sh` compares program behaviour with LLVM builds.
+
+## 16. Platforms
+
+**Linux on x86-64 with NVIDIA is the top priority.** Development continues on Windows, and both platforms stay supported.
+
+| Platform | Status |
+|---|---|
+| Windows x86-64, NVIDIA | Works. The development platform |
+| Linux x86-64, NVIDIA | In progress. The main target, because build servers and cloud GPUs mostly run it |
+| macOS on Apple Silicon | Later. Needs Metal kernels, an AArch64 encoder and Mach-O output |
+
+The output format and calling convention follow the **compilation target**, not the host. A Windows machine can therefore generate Linux object files, and the same kernels serve both.
+
+| Layer | Windows | Linux |
+|---|---|---|
+| Object files | COFF | ELF |
+| Calling convention | Win64 | System V |
+| CUDA library | `nvcuda.dll` | `libcuda.so.1` |
+| Testing | Local GPU | GitHub Actions runs programs in CPU mode; the local GPU generates Linux code on Windows and compares it with the CPU encoder |

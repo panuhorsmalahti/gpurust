@@ -127,13 +127,14 @@ flowchart LR
 
 - [x] GPU code generation for ordinary `std` programs
 - [x] `gpurust` and `cargo gpurust` commands
+- [ ] **Linux support** ([plan](architecture.md#16-platforms)), the current top priority
 - [ ] Rust's own `tests/ui` suite as the work list
 - [ ] Unwinding, thread-locals, wider SIMD and inline assembly support
 - [ ] Register allocation
 - [ ] Monomorphization on the GPU, and the first benchmarks against Cranelift
 - [ ] Lexing, parsing, macro expansion and name resolution on the GPU
 - [ ] Type checking and borrow checking on the GPU
-- [ ] Linux support
+- [ ] macOS on Apple Silicon, using Metal
 
 The final goal is to pass the [`rust-lang/rust` test suite](https://github.com/rust-lang/rust/tree/main/tests), except for tests that cannot apply to a non-LLVM backend.
 
