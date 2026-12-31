@@ -208,9 +208,6 @@ impl<'tcx> ModCx<'tcx> {
             self.unsupported(span, "weak extern statics");
         }
         let tls = attrs.flags.contains(CodegenFnAttrFlags::THREAD_LOCAL);
-        if tls && !self.m.linux {
-            self.unsupported(span, "thread-local statics");
-        }
         let s = self.instance_sym(Instance::mono(self.tcx, def));
         self.m.syms[s as usize].tls = tls;
         s
@@ -1883,7 +1880,13 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                     self.op(Op { op: op::SYMADDR, cc: access::TLS, dst: p.0, c, ..Default::default() });
                     self.write_s(d, p);
                 } else {
-                    self.unsup("thread-local statics");
+                    let c = self.r.cx.static_sym(*def, self.span);
+                    let index = self.r.cx.sym("_tls_index");
+                    let index = self.symaddr(index, 0);
+                    let index = self.load(index, 0, 4);
+                    let p = self.tmp(8);
+                    self.op(Op { op: op::SYMADDR, cc: access::SECREL, dst: p.0, a: index.0, aoff: index.1, c, ..Default::default() });
+                    self.write_s(d, p);
                 }
             }
             Rvalue::BinaryOp(o, ab) => {

@@ -9,6 +9,7 @@ const DATA: u32 = 0xC000_0040;
 const NRELOC_OVFL: u32 = 0x0100_0000;
 const REL32: u16 = 4;
 const ADDR64: u16 = 1;
+const SECREL: u16 = 11;
 
 struct Section {
     name: String,
@@ -24,7 +25,7 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
         flags: TEXT,
         align: 16,
         bytes: code.bytes.clone(),
-        relocs: code.relocs.iter().map(|r| (r.off, r.sym, REL32)).collect(),
+        relocs: code.relocs.iter().map(|r| (r.off, r.sym, if r.kind == REL_SECREL { SECREL } else { REL32 })).collect(),
     }];
     // Where each defined symbol lives: (1-based section, offset, is function).
     let mut defs: Vec<Option<(i16, u32, bool)>> = vec![None; m.syms.len()];
@@ -33,9 +34,10 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
     }
     let mut by_name: BTreeMap<(String, bool), usize> = BTreeMap::new();
     for d in &m.data {
-        let name = d.section.clone().unwrap_or(if d.writable { ".data" } else { ".rdata" }.into());
-        let i = *by_name.entry((name.clone(), d.writable)).or_insert_with(|| {
-            let flags = if d.writable { DATA } else { RDATA };
+        let name = d.section.clone().unwrap_or(if m.syms[d.sym as usize].tls { ".tls$" } else if d.writable { ".data" } else { ".rdata" }.into());
+        let writable = d.writable || m.syms[d.sym as usize].tls;
+        let i = *by_name.entry((name.clone(), writable)).or_insert_with(|| {
+            let flags = if writable { DATA } else { RDATA };
             secs.push(Section { name, flags, align: 1, bytes: vec![], relocs: vec![] });
             secs.len() - 1
         });

@@ -235,7 +235,12 @@ HD void encode(Enc& e, const Op& o, u32 idx, const Frame& fr) {
         break;
     case OP_SYMADDR:
         if (o.cc == S_DIRECT) { e.b(0x48); e.b(0x8D); e.b(0x05); e.rel(REL_PC, o.c, (i32)o.imm); } // lea rax, [rip+sym]
-        else {
+        else if (o.cc == S_SECREL) { // Windows thread-locals: the thread's block for this module, plus an offset
+            e.ld(RCX, 4, false, RSP, SLOT(o.a, o.aoff));
+            e.b(0x65); e.b(0x48); e.b(0x8B); e.b(0x04); e.b(0x25); e.d(0x58); // mov rax, gs:[0x58]
+            e.b(0x48); e.b(0x8B); e.b(0x04); e.b(0xC8);                       // mov rax, [rax+rcx*8]
+            e.b(0x48); e.b(0x05); e.rel(REL_SECREL, o.c, (i32)o.imm);         // add rax, sym@secrel
+        } else {
             if (o.cc == S_GOT) { e.b(0x48); e.b(0x8B); e.b(0x05); e.rel(REL_GOT, o.c, 0); } // mov rax, [rip+sym@got]
             else {
                 e.b(0x64); e.b(0x48); e.b(0x8B); e.b(0x04); e.b(0x25); e.d(0);  // mov rax, fs:[0]

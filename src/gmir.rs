@@ -30,7 +30,7 @@ pub const F_FLOAT: u8 = 4;
 pub const F_STACK: u8 = 8;
 /// How `SYMADDR` reaches its symbol.
 pub mod access {
-    consts!(u8; DIRECT GOT TLS);
+    consts!(u8; DIRECT GOT TLS SECREL);
 }
 /// Bit positions in the `imm` of `VEC`.
 pub mod vec {
@@ -53,7 +53,7 @@ pub mod vec {
     pub const RES_ECX: i64 = 3;
     pub const RES_XMM0: i64 = 4;
 }
-consts!(u32; REL_PC REL_CALL REL_GOT REL_TPOFF);
+consts!(u32; REL_PC REL_CALL REL_GOT REL_TPOFF REL_SECREL);
 
 #[repr(C)]
 #[derive(Copy, Clone, Default, Debug)]

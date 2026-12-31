@@ -28,7 +28,7 @@ enum OpCode : u8 {
     OP_LOAD,      // dst = *(ptr in a + imm), c bytes
     OP_STORE,     // *(ptr in a + imm) = b, c bytes
     OP_LEA,       // dst = &a ; F_STACK: dst = rbp + c, or rsp + c if cc == 1
-    OP_SYMADDR,   // dst = &symbol c + imm ; cc = SymAccess
+    OP_SYMADDR,   // dst = &symbol c + imm ; cc = SymAccess ; S_SECREL: a = _tls_index
     OP_BIN,       // dst:w = a <cc> b ; F_SIGNED, F_BIMM
     OP_OVF,       // same, plus overflow flag byte at dst slot + c
     OP_CMP,       // dst:1 = a <cc> b ; F_SIGNED, F_BIMM
@@ -70,8 +70,8 @@ enum CmpKind : u8 { C_EQ, C_NE, C_LT, C_LE, C_GT, C_GE };
 enum UnKind : u8 { U_NEG, U_NOT, U_BSWAP, U_CLZ, U_CTZ, U_POPCNT, U_BITREV };
 enum FBinKind : u8 { FB_ADD, FB_SUB, FB_MUL, FB_DIV };
 enum OpFlags : u8 { F_SIGNED = 1, F_BIMM = 2, F_FLOAT = 4, F_STACK = 8 };
-enum SymAccess : u8 { S_DIRECT, S_GOT, S_TLS };
-enum RelKind : u8 { REL_PC, REL_CALL, REL_GOT, REL_TPOFF };
+enum SymAccess : u8 { S_DIRECT, S_GOT, S_TLS, S_SECREL };
+enum RelKind : u8 { REL_PC, REL_CALL, REL_GOT, REL_TPOFF, REL_SECREL };
 
 // Fields of OP_VEC's imm. Operands: a in xmm1 or rax, b in xmm2 or rcx, c in xmm0.
 enum VecBits : u32 {
