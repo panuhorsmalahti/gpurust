@@ -26,7 +26,7 @@ macro_rules! both { ($($c:ident $r:ident ($($a:ident: $t:ty),*) -> $ret:ty $b:bl
 )* } }
 both! {
     c_small r_small(x: Ints, y: Bytes3, z: Floats) -> Bytes3 { Bytes3 { a: (x.a + x.b) as u8, b: y.c, c: (z.a + z.b * z.c) as u8 } }
-    c_mixed r_mixed(x: Mixed, y: MixedRev, z: Doubles, w: Mixed) -> Mixed { Mixed { a: x.a + y.b as f64 + z.a * z.b, b: x.b ^ w.b, c: x.c + y.a as u32 + w.c } }
+    c_mixed r_mixed(x: Mixed, y: MixedRev, z: Doubles, w: Mixed) -> Mixed { Mixed { a: x.a + y.b as f64 + z.a * z.b, b: x.b ^ w.b, c: x.c.wrapping_add(y.a as u32).wrapping_add(w.c) } }
     c_rev r_rev(x: Mixed) -> MixedRev { MixedRev { a: x.c as i64 - 9, b: x.a as f32 } }
     c_floats r_floats(x: Floats, k: f32) -> Floats { Floats { a: x.c * k, b: x.a * k, c: x.b * k } }
     c_doubles r_doubles(x: Doubles) -> Doubles { Doubles { a: x.b, b: x.a } }
