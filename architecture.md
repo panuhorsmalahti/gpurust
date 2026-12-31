@@ -217,13 +217,20 @@ The current machine constrains the project:
 | Item | Found | Impact |
 |---|---|---|
 | GPU | GTX 1060 3 GB (compute capability 6.1) | Usable for correctness work, not for performance claims |
-| CUDA | No `nvcc` found | Needs CUDA **12.x**; CUDA 13 dropped this GPU generation |
+| CUDA | No `nvcc` found | Needs CUDA **12.x** locally; CUDA 13 dropped this GPU generation |
 | Rust | Stable 1.98.1 | Needs a pinned nightly for `rustc_private` |
 | OS | Windows 11 | Develop in WSL2 and target Linux ELF first |
 
 At gpucc's density of about 20 warps per SM, this card offers roughly 180 workers, against about 1,600 on an RTX 3090. It may well lose to the local CPU. Benchmarks need a rented or newer GPU with at least 12 GB.
 
 This GPU also predates independent thread scheduling, so locks between lanes of one warp can deadlock. Use lock-free structures only.
+
+### CUDA and GPU support policy
+
+- Kernels must build with both **CUDA 12.x and 13.x**.
+- The minimum architecture is **`sm_61`** (Pascal) for now, so development works on the current machine. CUDA 13 builds start at `sm_75` (Turing).
+- Newer hardware features are optional fast paths, never requirements.
+- If Pascal support becomes a burden, raise the minimum to `sm_75`, which is also gpucc's stated minimum.
 
 ## 10. Milestones
 
@@ -261,11 +268,12 @@ Each milestone ends in a gate. If a gate fails, stop and reconsider rather than 
 | Miscompilation | Differential testing and fuzzing from M1 |
 | Export and copy cost cancels gains | Measure the exporter in M0; write GMIR directly into pinned memory |
 
-## 13. Open decisions
+## 13. Decisions
 
-1. **Goal:** practical faster builds, or a research demonstration? A demonstration could skip to a Rust subset compiled entirely on the GPU, which is quicker to show but cannot build real crates. This plan assumes practical builds.
-2. **Benchmark GPU:** which card and budget?
-3. **Vendor support:** is NVIDIA-only acceptable? This plan assumes yes.
+1. **Goal:** practical faster builds of real crates, not a research demonstration on a Rust subset.
+2. **Vendor support:** NVIDIA only.
+3. **Performance measurement:** deferred. M0 and M1 can proceed on the current GPU. The M2 gate still needs a newer GPU with at least 12 GB; the card is not chosen yet.
+4. **CUDA versions:** 12.x and 13.x, with `sm_61` as the initial minimum (section 9).
 
 ## 14. First steps
 
