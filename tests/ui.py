@@ -129,6 +129,7 @@ def attempt(src, rev, d, dest, gpu, env):
 
 
 def normal(out):
+    out = re.sub(r"(thread '[^']*') \(\d+\)", r"\1", out)
     return re.sub(r"finished in [\d.]+s", "finished in $TIME", out)
 
 
