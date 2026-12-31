@@ -1,6 +1,8 @@
 //! Functions with awkward signatures. tests/interop.sh links this crate and its caller in every
 //! combination of LLVM and GPU code, so any disagreement about calling conventions shows up.
 #![crate_type = "lib"]
+#![feature(repr_simd)]
+#![allow(internal_features)]
 #![allow(improper_ctypes_definitions)]
 use std::arch::x86_64::*;
 
@@ -19,6 +21,11 @@ structs! {
     Huge { a: [u64; 40] }
 }
 #[repr(C, align(32))] #[derive(Debug, Clone, Copy, PartialEq)] pub struct Aligned { pub a: u64 }
+
+#[repr(simd)] pub struct Simd<T, const N: usize>(pub [T; N]);
+impl<T: Copy, const N: usize> Copy for Simd<T, N> {}
+impl<T: Copy, const N: usize> Clone for Simd<T, N> { fn clone(&self) -> Self { *self } }
+impl<T: Copy, const N: usize> Simd<T, N> { pub fn get(self) -> [T; N] { unsafe { std::mem::transmute_copy(&self) } } }
 
 macro_rules! both { ($($c:ident $r:ident ($($a:ident: $t:ty),*) -> $ret:ty $b:block)*) => { $(
     #[inline(never)] pub extern "C" fn $c($($a: $t),*) -> $ret $b
@@ -40,6 +47,11 @@ both! {
             + k as u8 as f64 * 11. + l * 12. + m as u32 as f64 * 13. + n as f64 * 14. + o as f64 * 15. + p * 16. + q * 17.
     }
     c_vec r_vec(a: __m128i, n: u64, b: __m128i) -> __m128i { unsafe { _mm_add_epi64(_mm_xor_si128(a, b), _mm_set1_epi64x(n as i64)) } }
+    c_vec2 r_vec2(k: u8, a: Simd<u8, 2>, b: Simd<f32, 2>, c: Simd<u16, 4>) -> Simd<u16, 4> { Simd([a.get()[0] as u16 + k as u16, a.get()[1] as u16, b.get()[1] as u16, c.get()[3]]) }
+    c_vec1 r_vec1(a: Simd<u64, 1>, k: u8, b: Simd<f32, 1>, c: Simd<u32, 3>, d: Simd<u8, 1>) -> Simd<u64, 1> { Simd([a.get()[0] + k as u64 + b.get()[0] as u64 + c.get()[2] as u64 + d.get()[0] as u64]) }
+    c_vecs r_vecs(a: Simd<u32, 2>, b: Simd<u32, 2>, c: Simd<u32, 2>, d: Simd<u32, 2>, e: Simd<u32, 2>, f: Simd<u32, 2>, g: Simd<u32, 2>, h: Simd<u32, 2>, i: Simd<u32, 2>, j: Simd<u32, 2>) -> Simd<u32, 2> {
+        let s = |k: usize| [a, b, c, d, e, f, g, h, i, j].iter().enumerate().map(|(n, v)| v.get()[k] * (n as u32 + 1)).sum(); Simd([s(0), s(1)])
+    }
     c_aligned r_aligned(n: u8, x: Aligned, m: u8, y: Aligned) -> u64 { (&raw const x as u64 % 32) + (&raw const y as u64 % 32) + x.a * 100 + y.a * 10 + (n + m) as u64 }
 }
 #[inline(never)] pub fn pairs(a: &str, b: Option<u32>, c: (f64, f64), d: &[u8], e: Option<i128>, f: &dyn Fn(u8) -> String, g: &str) -> (usize, String) {

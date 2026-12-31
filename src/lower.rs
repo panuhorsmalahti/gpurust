@@ -1019,11 +1019,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         let scalars = match l.backend_repr {
             BackendRepr::Scalar(a) => vec![(0, a)],
             BackendRepr::ScalarPair { a, b, b_offset } => vec![(0, a), (b_offset.bytes(), b)],
-            BackendRepr::SimdVector { .. } if l.size.bytes() == 16 => return vec![(0, 16, F_FLOAT)],
-            _ => {
-                self.unsup("passing SIMD vectors smaller than 128 bits by value");
-                return vec![];
-            }
+            _ => rustc_span::bug!("{l:?} is not passed as scalars"),
         };
         let mut out = vec![];
         for (off, s) in scalars {
@@ -1075,9 +1071,31 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         self.slot(l.size.bytes().max(end).next_multiple_of(8), 16)
     }
 
-    /// Win64 passes 128-bit vectors by reference even when rustc calls them direct.
+    /// Win64 passes vectors by reference even when rustc calls them direct. The callee may read
+    /// all 16 bytes of the register it would otherwise get.
     fn by_ref_vector(&self, l: TyAndLayout<'tcx>) -> bool {
-        !self.r.cx.m.linux && matches!(l.backend_repr, BackendRepr::SimdVector { .. }) && l.size.bytes() == 16
+        !self.r.cx.m.linux && matches!(l.backend_repr, BackendRepr::SimdVector { count, .. } if count.as_u64() > 1)
+    }
+
+    /// Parts of values that go through a padded slot: casts and vectors.
+    fn slot_parts(&mut self, a: &ArgAbi<'tcx, Ty<'tcx>>) -> Option<Vec<Part>> {
+        match (&a.mode, a.layout.backend_repr) {
+            (PassMode::Cast { cast, .. }, _) => Some(self.cast_parts(cast)),
+            (PassMode::Direct(_), BackendRepr::SimdVector { element, count }) => {
+                let size = a.layout.size.bytes();
+                Some(if count.as_u64() == 1 && size == 16 {
+                    vec![(0, 8, PAIR), (8, 8, 0)]
+                } else if count.as_u64() == 1 {
+                    vec![(0, size, self.scalar_flags(element))]
+                } else if size <= 16 {
+                    vec![(0, 16, F_FLOAT)]
+                } else {
+                    self.unsup("passing vectors larger than 128 bits by value");
+                    vec![]
+                })
+            }
+            _ => None,
+        }
     }
 
     fn set_ret(&mut self, parts: &[Part], s: impl Fn(&mut Self, Part) -> S) {
@@ -1183,12 +1201,20 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
 
     fn receive(&mut self, a: &ArgAbi<'tcx, Ty<'tcx>>, n: &mut Assign, later: &mut Vec<(S, S, u64)>) -> Place<'tcx> {
         let l = a.layout;
+        if let PassMode::Direct(_) = a.mode && self.by_ref_vector(l) {
+            let ptr = self.param(n, 8, false);
+            return Place { base: Base::Ptr(ptr), off: 0, meta: None, layout: l };
+        }
+        if let Some(parts) = self.slot_parts(a) {
+            let t = self.cast_slot(l, &parts);
+            self.receive_parts(n, t, &parts);
+            let p = self.stack(l);
+            let Base::Slot(s) = p.base else { unreachable!() };
+            later.push(((s, 0), (t, 0), l.size.bytes()));
+            return p;
+        }
         match &a.mode {
             PassMode::Ignore => self.stack(l),
-            PassMode::Direct(_) if self.by_ref_vector(l) => {
-                let ptr = self.param(n, 8, false);
-                Place { base: Base::Ptr(ptr), off: 0, meta: None, layout: l }
-            }
             PassMode::Direct(_) | PassMode::Pair(..) => {
                 let p = self.stack(l);
                 let Base::Slot(s) = p.base else { unreachable!() };
@@ -1196,15 +1222,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 self.receive_parts(n, s, &parts);
                 p
             }
-            PassMode::Cast { cast, .. } => {
-                let parts = self.cast_parts(cast);
-                let t = self.cast_slot(l, &parts);
-                self.receive_parts(n, t, &parts);
-                let p = self.stack(l);
-                let Base::Slot(s) = p.base else { unreachable!() };
-                later.push(((s, 0), (t, 0), l.size.bytes()));
-                p
-            }
+            PassMode::Cast { .. } => unreachable!(),
             PassMode::Indirect { attrs, mode: IndirectMode::OnStack, .. } => {
                 let align = attrs.pointee_align.unwrap_or(l.align).bytes();
                 let c = n.stack_offset(l.size.bytes(), align) + 16;
@@ -1226,6 +1244,15 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
 
     fn ret(&mut self) {
         let v = self.read(self.locals[0]);
+        if let Some(parts) = self.slot_parts(&self.abi.ret) {
+            let t = self.cast_slot(v.layout, &parts);
+            let size = v.layout.size.bytes();
+            let s = self.part(v, 0, size);
+            self.copy((t, 0), s, size);
+            self.set_ret(&parts, |_, p| (t, p.0 as u32));
+            self.op(Op { op: op::RET, ..Default::default() });
+            return;
+        }
         match &self.abi.ret.mode {
             PassMode::Ignore => {}
             PassMode::Indirect { .. } | PassMode::IndirectUnsized { .. } => {
@@ -1236,14 +1263,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 let parts = self.scalar_parts(v.layout);
                 self.set_ret(&parts, |fx, p| fx.part(v, p.0, p.1));
             }
-            PassMode::Cast { cast, .. } => {
-                let parts = self.cast_parts(cast);
-                let t = self.cast_slot(v.layout, &parts);
-                let size = v.layout.size.bytes();
-                let s = self.part(v, 0, size);
-                self.copy((t, 0), s, size);
-                self.set_ret(&parts, |_, p| (t, p.0 as u32));
-            }
+            PassMode::Cast { .. } => unreachable!(),
         }
         self.op(Op { op: op::RET, ..Default::default() });
     }
@@ -1269,13 +1289,26 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 continue;
             }
             let size = v.layout.size.bytes();
+            if let PassMode::Direct(_) = a.mode && self.by_ref_vector(a.layout) {
+                let t = (self.slot(16, 16), 0);
+                let s = self.part(v, 0, size);
+                self.copy(t, s, size);
+                out.push(ptr(self.lea(t)));
+                continue;
+            }
+            if let Some(parts) = self.slot_parts(a) {
+                let t = self.cast_slot(v.layout, &parts);
+                let s = self.part(v, 0, size);
+                self.copy((t, 0), s, size);
+                if parts[..].first().is_some_and(|p| p.2 & PAIR != 0) {
+                    out.push(Arg::Pair((t, 0)));
+                } else {
+                    out.extend(parts.iter().map(|&(off, w, f)| Arg::Val((t, off as u32), w, f)));
+                }
+                continue;
+            }
             match &a.mode {
                 PassMode::Ignore => {}
-                PassMode::Direct(_) if self.by_ref_vector(a.layout) => {
-                    let t = self.stack(v.layout);
-                    self.write(t, v);
-                    out.push(ptr(self.addr(t)));
-                }
                 PassMode::Direct(_) | PassMode::Pair(..) => {
                     let mut parts = self.scalar_parts(a.layout).into_iter();
                     while let Some((off, w, f)) = parts.next() {
@@ -1287,13 +1320,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                         }
                     }
                 }
-                PassMode::Cast { cast, .. } => {
-                    let parts = self.cast_parts(cast);
-                    let t = self.cast_slot(v.layout, &parts);
-                    let s = self.part(v, 0, size);
-                    self.copy((t, 0), s, size);
-                    out.extend(parts.iter().map(|&(off, w, f)| Arg::Val((t, off as u32), w, f)));
-                }
+                PassMode::Cast { .. } => unreachable!(),
                 PassMode::Indirect { attrs, mode, .. } => {
                     let t = self.stack(v.layout);
                     self.write(t, v);
@@ -1312,6 +1339,12 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             }
         }
         self.call_with(callee, &out, abi.c_variadic);
+        if let Some(parts) = self.slot_parts(&abi.ret) {
+            let t = self.cast_slot(abi.ret.layout, &parts);
+            self.get_ret(&parts, t);
+            let v = self.val((t, 0), abi.ret.layout);
+            return self.write(dest, v);
+        }
         match &abi.ret.mode {
             PassMode::Ignore | PassMode::Indirect { .. } | PassMode::IndirectUnsized { .. } => {}
             PassMode::Direct(_) | PassMode::Pair(..) => {
@@ -1322,13 +1355,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 let v = self.read(t);
                 self.write(dest, v);
             }
-            PassMode::Cast { cast, .. } => {
-                let parts = self.cast_parts(cast);
-                let t = self.cast_slot(abi.ret.layout, &parts);
-                self.get_ret(&parts, t);
-                let v = self.val((t, 0), abi.ret.layout);
-                self.write(dest, v);
-            }
+            PassMode::Cast { .. } => unreachable!(),
         }
     }
 
@@ -2011,7 +2038,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         t
     }
 
-    fn cast(&mut self, d: Place<'tcx>, k: CastKind, o: &Operand<'tcx>, ty: Ty<'tcx>) {
+    fn cast(&mut self, d: Place<'tcx>, k: CastKind, o: &Operand<'tcx>, _: Ty<'tcx>) {
         if let CastKind::PointerCoercion(PointerCoercion::ReifyFnPointer(_), _) = k {
             let from = self.mono(o.ty(self.mir, self.tcx));
             let ty::FnDef(def, args) = from.kind() else { rustc_span::bug!("reify {from:?}") };
@@ -2039,7 +2066,15 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 self.write(d, v)
             }
             CastKind::PointerCoercion(..) => rustc_span::bug!("{k:?} in codegen"),
-            _ => {
+            _ => self.num_cast(d, v),
+        }
+    }
+
+    /// `v as T`, where `d` has type `T`.
+    fn num_cast(&mut self, d: Place<'tcx>, v: V<'tcx>) {
+        let (from, ty) = (v.layout.ty, d.layout.ty);
+        {
+            {
                 let (fw, tw) = (v.layout.size.bytes(), d.layout.size.bytes());
                 if let BackendRepr::ScalarPair { .. } = v.layout.backend_repr {
                     if let BackendRepr::ScalarPair { .. } = d.layout.backend_repr {
@@ -2214,12 +2249,23 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             "assert_inhabited", "assert_zero_valid", "assert_mem_uninitialized_valid", "volatile_load", "volatile_store",
             "unaligned_volatile_load", "unaligned_volatile_store",
             "nontemporal_store", "ptr_offset_from", "ptr_offset_from_unsigned", "caller_location", "catch_unwind",
-            "compare_bytes", "sqrtf32", "sqrtf64", "black_box", "raw_eq",
+            "compare_bytes", "sqrtf32", "sqrtf64", "black_box", "raw_eq", "fadd_fast", "fsub_fast", "fmul_fast",
+            "fdiv_fast", "frem_fast",
         ];
         const SIMD: &[&str] = &[
             "simd_eq", "simd_ne", "simd_lt", "simd_le", "simd_gt", "simd_ge", "simd_add", "simd_sub", "simd_mul",
             "simd_div", "simd_rem", "simd_and", "simd_or", "simd_xor", "simd_shl", "simd_shr", "simd_splat",
-            "simd_bitmask", "simd_extract", "simd_insert",
+            "simd_bitmask", "simd_extract", "simd_insert", "simd_extract_dyn", "simd_insert_dyn", "simd_shuffle",
+            "simd_shuffle_const_generic", "simd_select", "simd_select_bitmask", "simd_neg", "simd_cast", "simd_as",
+            "simd_cast_ptr", "simd_expose_provenance", "simd_with_exposed_provenance", "simd_arith_offset",
+            "simd_saturating_add", "simd_saturating_sub", "simd_bswap", "simd_bitreverse", "simd_ctlz", "simd_cttz",
+            "simd_ctpop", "simd_funnel_shl", "simd_funnel_shr", "simd_carryless_mul", "simd_fabs", "simd_fsqrt",
+            "simd_ceil", "simd_floor", "simd_round", "simd_round_ties_even", "simd_trunc", "simd_fma",
+            "simd_relaxed_fma", "simd_minimum_number_nsz", "simd_maximum_number_nsz", "simd_fsin", "simd_fcos",
+            "simd_fexp", "simd_fexp2", "simd_flog", "simd_flog2", "simd_flog10", "simd_gather", "simd_scatter",
+            "simd_masked_load", "simd_masked_store", "simd_reduce_add_ordered", "simd_reduce_add_unordered",
+            "simd_reduce_mul_ordered", "simd_reduce_mul_unordered", "simd_reduce_all", "simd_reduce_any",
+            "simd_reduce_and", "simd_reduce_or", "simd_reduce_xor", "simd_reduce_min", "simd_reduce_max",
         ];
         if !HANDLED.contains(&name) && !SIMD.contains(&name) && !name.starts_with("atomic_") {
             if info.must_be_overridden {
@@ -2294,6 +2340,96 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                     self.write_s(d, r);
                 }
             }
+            "saturating_add" | "saturating_sub" | "rotate_left" | "rotate_right" | "arith_offset" | "ptr_mask" | "ctlz" | "ctlz_nonzero" | "cttz" | "cttz_nonzero" | "ctpop" | "bitreverse" | "bswap" => self.int_op(name, d, &v),
+            "assert_inhabited" | "assert_zero_valid" | "assert_mem_uninitialized_valid" => {
+                let ty = ga.type_at(0);
+                let req = layout::ValidityRequirement::from_rustc_intrinsic(self.tcx.item_name(inst.def_id()));
+                if let Some(req) = req
+                    && !self.tcx.check_validity_requirement((req, env().as_query_input(ty))).unwrap()
+                {
+                    let msg = if self.layout(ty).is_uninhabited() {
+                        format!("attempted to instantiate uninhabited type `{ty}`")
+                    } else if name == "assert_zero_valid" {
+                        format!("attempted to zero-initialize type `{ty}`, which is invalid")
+                    } else {
+                        format!("attempted to leave type `{ty}` uninitialized, which is invalid")
+                    };
+                    self.panic_str(&msg);
+                }
+            }
+            "volatile_load" | "unaligned_volatile_load" => {
+                let p = self.scalar(v[0]);
+                let src = Place { base: Base::Ptr(p), off: 0, meta: None, layout: d.layout };
+                let x = self.read(src);
+                self.write(d, x);
+            }
+            "volatile_store" | "unaligned_volatile_store" | "nontemporal_store" => {
+                let p = self.scalar(v[0]);
+                self.write(Place { base: Base::Ptr(p), off: 0, meta: None, layout: v[1].layout }, v[1]);
+            }
+            "ptr_offset_from" | "ptr_offset_from_unsigned" => {
+                let el = self.layout(ga.type_at(0)).size.bytes();
+                let (p, q) = (self.scalar(v[0]), self.scalar(v[1]));
+                let r = self.bin(bin::SUB, 8, false, p, Rhs::S(q));
+                let r = self.bin(bin::DIV, 8, name == "ptr_offset_from", r, Rhs::I(el as i64));
+                self.write_s(d, r);
+            }
+            "caller_location" => {
+                let l = self.caller_location(si);
+                self.write(d, l);
+            }
+            "black_box" => self.write(d, v[0]),
+            "catch_unwind" => {
+                let (f, data) = (self.scalar(v[0]), self.scalar(v[1]));
+                let (caught, done) = (self.label(), self.label());
+                let outer = self.r.pad.take();
+                self.r.pad = self.r.cx.unwinds.then_some((caught, PadAction::Catch));
+                self.call_c(Callee::Ptr(f), &[data], false);
+                self.r.pad = None;
+                let z = self.imm(0, d.layout);
+                self.write(d, z);
+                self.jmp(done);
+                self.place_label(caught);
+                let e = self.tmp(8);
+                self.retget(e, 8, 0, 0);
+                let handler = self.scalar(v[2]);
+                self.call_c(Callee::Ptr(handler), &[data, e], false);
+                let one = self.imm(1, d.layout);
+                self.write(d, one);
+                self.place_label(done);
+                self.r.pad = outer;
+            }
+            "sqrtf32" | "sqrtf64" => {
+                let x = self.scalar(v[0]);
+                let t = self.tmp(w);
+                self.op(Op { op: op::FSQRT, w: w as u8, dst: t.0, a: x.0, aoff: x.1, ..Default::default() });
+                self.write_s(d, t);
+            }
+            "fadd_fast" => self.binop(d, BinOp::Add, v[0], v[1]),
+            "fsub_fast" => self.binop(d, BinOp::Sub, v[0], v[1]),
+            "fmul_fast" => self.binop(d, BinOp::Mul, v[0], v[1]),
+            "fdiv_fast" => self.binop(d, BinOp::Div, v[0], v[1]),
+            "frem_fast" => self.binop(d, BinOp::Rem, v[0], v[1]),
+            "simd_shuffle" => {
+                let n = d.layout.ty.simd_size_and_type(self.tcx).0;
+                let idx = self.shuffle_indices(&args[2].node, n);
+                self.shuffle(d, v[0], v[1], &idx);
+            }
+            "simd_shuffle_const_generic" => {
+                let idx: Vec<u32> = ga[2].expect_const().to_branch().iter().map(|i| i.to_leaf().to_u32()).collect();
+                self.shuffle(d, v[0], v[1], &idx);
+            }
+            _ if name.starts_with("simd_") => self.simd(&name[5..], d, &v),
+            _ => self.atomic(name, d, &v),
+        }
+        None
+    }
+
+    /// Integer and pointer intrinsics, also used for the lanes of vectors.
+    fn int_op(&mut self, name: &str, d: Place<'tcx>, v: &[V<'tcx>]) {
+        let w = v[0].layout.size.bytes();
+        let sg = is_signed(v[0].layout.ty);
+        match name {
             "saturating_add" | "saturating_sub" => {
                 let add = name == "saturating_add";
                 let x = self.scalar(v[0]);
@@ -2372,74 +2508,52 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                     self.write_s(d, r);
                 }
             }
-            "assert_inhabited" | "assert_zero_valid" | "assert_mem_uninitialized_valid" => {
-                let ty = ga.type_at(0);
-                let req = layout::ValidityRequirement::from_rustc_intrinsic(self.tcx.item_name(inst.def_id()));
-                if let Some(req) = req
-                    && !self.tcx.check_validity_requirement((req, env().as_query_input(ty))).unwrap()
-                {
-                    let msg = if self.layout(ty).is_uninhabited() {
-                        format!("attempted to instantiate uninhabited type `{ty}`")
-                    } else if name == "assert_zero_valid" {
-                        format!("attempted to zero-initialize type `{ty}`, which is invalid")
-                    } else {
-                        format!("attempted to leave type `{ty}` uninitialized, which is invalid")
-                    };
-                    self.panic_str(&msg);
-                }
-            }
-            "volatile_load" | "unaligned_volatile_load" => {
-                let p = self.scalar(v[0]);
-                let src = Place { base: Base::Ptr(p), off: 0, meta: None, layout: d.layout };
-                let x = self.read(src);
-                self.write(d, x);
-            }
-            "volatile_store" | "unaligned_volatile_store" | "nontemporal_store" => {
-                let p = self.scalar(v[0]);
-                self.write(Place { base: Base::Ptr(p), off: 0, meta: None, layout: v[1].layout }, v[1]);
-            }
-            "ptr_offset_from" | "ptr_offset_from_unsigned" => {
-                let el = self.layout(ga.type_at(0)).size.bytes();
-                let (p, q) = (self.scalar(v[0]), self.scalar(v[1]));
-                let r = self.bin(bin::SUB, 8, false, p, Rhs::S(q));
-                let r = self.bin(bin::DIV, 8, name == "ptr_offset_from", r, Rhs::I(el as i64));
-                self.write_s(d, r);
-            }
-            "caller_location" => {
-                let l = self.caller_location(si);
-                self.write(d, l);
-            }
-            "black_box" => self.write(d, v[0]),
-            "catch_unwind" => {
-                let (f, data) = (self.scalar(v[0]), self.scalar(v[1]));
-                let (caught, done) = (self.label(), self.label());
-                let outer = self.r.pad.take();
-                self.r.pad = self.r.cx.unwinds.then_some((caught, PadAction::Catch));
-                self.call_c(Callee::Ptr(f), &[data], false);
-                self.r.pad = None;
-                let z = self.imm(0, d.layout);
-                self.write(d, z);
-                self.jmp(done);
-                self.place_label(caught);
-                let e = self.tmp(8);
-                self.retget(e, 8, 0, 0);
-                let handler = self.scalar(v[2]);
-                self.call_c(Callee::Ptr(handler), &[data, e], false);
-                let one = self.imm(1, d.layout);
-                self.write(d, one);
-                self.place_label(done);
-                self.r.pad = outer;
-            }
-            "sqrtf32" | "sqrtf64" => {
-                let x = self.scalar(v[0]);
-                let t = self.tmp(w);
-                self.op(Op { op: op::FSQRT, w: w as u8, dst: t.0, a: x.0, aoff: x.1, ..Default::default() });
-                self.write_s(d, t);
-            }
-            _ if name.starts_with("simd_") => self.simd(&name[5..], d, &v),
-            _ => self.atomic(name, d, &v),
+            _ => rustc_span::bug!("integer operation {name}"),
         }
-        None
+    }
+
+    /// Calls a C math function on `f32` or `f64` values.
+    fn math(&mut self, name: &str, w: u64, args: &[S]) -> S {
+        let c = self.r.cx.sym(&format!("{name}{}", if w == 4 { "f" } else { "" }));
+        let a: Vec<_> = args.iter().map(|&s| Arg::Val(s, w, F_FLOAT)).collect();
+        self.call_raw(Callee::Sym(c), &a);
+        let t = self.tmp(w);
+        self.retget(t, w, 0, F_FLOAT);
+        t
+    }
+
+    /// Lane numbers of a `simd_shuffle` index operand, which is always a constant.
+    fn shuffle_indices(&mut self, o: &Operand<'tcx>, n: u64) -> Vec<u32> {
+        let Operand::Constant(c) = o else { rustc_span::bug!("shuffle index {o:?}") };
+        let c = self.mono(c.const_).eval(self.tcx, env(), self.span).expect("erroneous constant missed by collector");
+        let ConstValue::Indirect { alloc_id, offset } = c else { rustc_span::bug!("shuffle index {c:?}") };
+        let a = self.tcx.global_alloc(alloc_id).unwrap_memory().inner();
+        let at = offset.bytes() as usize;
+        let b = a.inspect_with_uninit_and_ptr_outside_interpreter(at..at + 4 * n as usize);
+        b.chunks(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect()
+    }
+
+    fn shuffle(&mut self, d: Place<'tcx>, x: V<'tcx>, y: V<'tcx>, idx: &[u32]) {
+        let (n, t) = x.layout.ty.simd_size_and_type(self.tcx);
+        let w = self.layout(t).size.bytes();
+        let out = self.stack(d.layout);
+        let Base::Slot(o) = out.base else { unreachable!() };
+        let size = x.layout.size.bytes();
+        let (x, y) = (self.part(x, 0, size), self.part(y, 0, size));
+        for (i, &from) in idx.iter().enumerate() {
+            let (s, k) = if (from as u64) < n { (x, from as u64) } else { (y, from as u64 - n) };
+            self.copy((o, (i as u64 * w) as u32), (s.0, s.1 + (k * w) as u32), w);
+        }
+        let v = self.read(out);
+        self.write(d, v);
+    }
+
+    /// Runs `body` only if the integer `c` is not zero.
+    fn when(&mut self, c: S, w: u64, body: impl FnOnce(&mut Self)) {
+        let l = self.label();
+        self.br(op::BRZ, c, w, l);
+        body(self);
+        self.place_label(l);
     }
 
     /// Vector operations, expanded lane by lane.
@@ -2449,6 +2563,8 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             (n, fx.layout(t))
         };
         let lane = |p: Place<'tcx>, l: TyAndLayout<'tcx>, i: u64| Place { off: p.off + (l.size.bytes() * i) as i64, layout: l, ..p };
+        // The destination may alias an operand.
+        let (dest, d) = (d, self.stack(d.layout));
         let mem = |fx: &mut Self, v: V<'tcx>| match v.k {
             Kind::Mem(p) => p,
             Kind::Imm(_) => {
@@ -2466,33 +2582,258 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             }
             "bitmask" => {
                 let (n, l) = lanes(self, v[0].layout.ty);
-                if n > 64 {
-                    return self.unsup("`simd_bitmask` with more than 64 lanes");
-                }
                 let (src, w) = (mem(self, v[0]), l.size.bytes());
-                let acc = self.konst(0, 8);
-                for i in 0..n {
-                    let x = self.read(lane(src, l, i));
-                    let x = self.scalar(x);
-                    let bit = self.bin(bin::SHR, w, false, x, Rhs::I(8 * w as i64 - 1));
-                    let bit = self.ext(bit, w, 8, false);
-                    let bit = self.bin(bin::SHL, 8, false, bit, Rhs::I(i as i64));
-                    self.bin_to(acc, op::BIN, bin::OR, 8, false, acc, Rhs::S(bit), 0);
+                let Base::Slot(out) = d.base else { unreachable!() };
+                for byte in 0..d.layout.size.bytes() {
+                    let acc = self.konst(0, 8);
+                    for i in 8 * byte..n.min(8 * byte + 8) {
+                        let x = self.part(self.read(src), i * w + w - 1, 1);
+                        let bit = self.bin(bin::SHR, 1, false, x, Rhs::I(7));
+                        let bit = self.ext(bit, 1, 8, false);
+                        let bit = self.bin(bin::SHL, 8, false, bit, Rhs::I(i as i64 % 8));
+                        self.bin_to(acc, op::BIN, bin::OR, 8, false, acc, Rhs::S(bit), 0);
+                    }
+                    self.copy((out, byte as u32), acc, 1);
                 }
-                self.write_s(d, acc);
             }
-            "extract" | "insert" => {
+            "select" | "select_bitmask" => {
+                let (n, l) = lanes(self, d.layout.ty);
+                let (m, a, b) = (mem(self, v[0]), mem(self, v[1]), mem(self, v[2]));
+                for i in 0..n {
+                    let c = if name == "select" {
+                        let (_, ml) = lanes(self, v[0].layout.ty);
+                        let x = self.read(lane(m, ml, i));
+                        let x = self.scalar(x);
+                        self.cmp(cmp::NE, ml.size.bytes(), false, x, Rhs::I(0))
+                    } else {
+                        let x = self.part(self.read(m), i / 8, 1);
+                        let x = self.bin(bin::SHR, 1, false, x, Rhs::I(i as i64 % 8));
+                        self.bin(bin::AND, 1, false, x, Rhs::I(1))
+                    };
+                    let (x, y) = (self.read(lane(a, l, i)), self.read(lane(b, l, i)));
+                    let (x, y) = (self.scalar(x), self.scalar(y));
+                    let r = self.select(c, l.size.bytes(), x, y);
+                    self.write_s(lane(d, l, i), r);
+                }
+            }
+            "neg" => {
+                let (n, l) = lanes(self, d.layout.ty);
+                let (a, w) = (mem(self, v[0]), l.size.bytes());
+                for i in 0..n {
+                    let x = self.read(lane(a, l, i));
+                    let x = self.scalar(x);
+                    let r = if float_size(l.ty).is_some() {
+                        self.bin(bin::XOR, w, false, x, Rhs::I((1u64 << (8 * w - 1)) as i64))
+                    } else {
+                        self.un(un::NEG, w, x)
+                    };
+                    self.write_s(lane(d, l, i), r);
+                }
+            }
+            "cast" | "as" => {
+                let ((n, l), (_, dl)) = (lanes(self, v[0].layout.ty), lanes(self, d.layout.ty));
+                let a = mem(self, v[0]);
+                for i in 0..n {
+                    let x = self.read(lane(a, l, i));
+                    self.num_cast(lane(d, dl, i), x);
+                }
+            }
+            "cast_ptr" | "expose_provenance" | "with_exposed_provenance" => {
+                let a = Place { layout: d.layout, ..mem(self, v[0]) };
+                let a = self.read(a);
+                self.write(d, a);
+            }
+            "arith_offset" => {
+                let ((n, l), (_, ol)) = (lanes(self, v[0].layout.ty), lanes(self, v[1].layout.ty));
+                let size = self.layout(l.ty.builtin_deref(true).unwrap()).size.bytes();
+                let (a, b) = (mem(self, v[0]), mem(self, v[1]));
+                for i in 0..n {
+                    let (x, y) = (self.read(lane(a, l, i)), self.read(lane(b, ol, i)));
+                    let (x, y) = (self.scalar(x), self.scalar(y));
+                    let y = self.bin(bin::MUL, 8, false, y, Rhs::I(size as i64));
+                    let r = self.bin(bin::ADD, 8, false, x, Rhs::S(y));
+                    self.write_s(lane(d, l, i), r);
+                }
+            }
+            "saturating_add" | "saturating_sub" | "bswap" | "bitreverse" => {
+                let (n, l) = lanes(self, d.layout.ty);
+                let a: Vec<_> = v.iter().map(|&v| mem(self, v)).collect();
+                for i in 0..n {
+                    let x: Vec<_> = a.iter().map(|&a| self.read(lane(a, l, i))).collect();
+                    self.int_op(name, lane(d, l, i), &x);
+                }
+            }
+            "ctlz" | "cttz" | "ctpop" => {
+                let (n, l) = lanes(self, d.layout.ty);
+                let a = mem(self, v[0]);
+                let count = self.layout(self.tcx.types.u32);
+                for i in 0..n {
+                    let t = self.stack(count);
+                    let x = self.read(lane(a, l, i));
+                    self.int_op(name, t, &[x]);
+                    let c = self.read(t);
+                    let c = self.scalar(c);
+                    let c = self.ext(c, 4, l.size.bytes(), false);
+                    self.write_s(lane(d, l, i), c);
+                }
+            }
+            "funnel_shl" | "funnel_shr" => {
+                let (n, l) = lanes(self, d.layout.ty);
+                let w = l.size.bytes();
+                let a: Vec<_> = v.iter().map(|&v| mem(self, v)).collect();
+                for i in 0..n {
+                    let mut x = vec![];
+                    for &a in &a {
+                        let y = self.read(lane(a, l, i));
+                        x.push(self.scalar(y));
+                    }
+                    // The far half is shifted in two steps, so that a shift of zero drops it all.
+                    let bits = 8 * w as i64;
+                    let sh = self.bin(bin::AND, w, false, x[2], Rhs::I(bits - 1));
+                    let last = self.konst(bits as u128 - 1, w);
+                    let inv = self.bin(bin::SUB, w, false, last, Rhs::S(sh));
+                    let (near, far, k, back) = if name == "funnel_shl" { (x[0], x[1], bin::SHL, bin::SHR) } else { (x[1], x[0], bin::SHR, bin::SHL) };
+                    let near = self.bin(k, w, false, near, Rhs::S(sh));
+                    let far = self.bin(back, w, false, far, Rhs::I(1));
+                    let far = self.bin(back, w, false, far, Rhs::S(inv));
+                    let r = self.bin(bin::OR, w, false, near, Rhs::S(far));
+                    self.write_s(lane(d, l, i), r);
+                }
+            }
+            "carryless_mul" => {
+                let (n, l) = lanes(self, d.layout.ty);
+                let (a, b, w) = (mem(self, v[0]), mem(self, v[1]), l.size.bytes());
+                for i in 0..n {
+                    let (x, y) = (self.read(lane(a, l, i)), self.read(lane(b, l, i)));
+                    let (x, y) = (self.scalar(x), self.scalar(y));
+                    let acc = self.konst(0, w);
+                    let one = self.konst(1, w);
+                    for bit in 0..8 * w as i64 {
+                        let m = self.bin(bin::SHR, w, false, y, Rhs::I(bit));
+                        let m = self.bin(bin::AND, w, false, m, Rhs::S(one));
+                        let m = self.un(un::NEG, w, m);
+                        let t = self.bin(bin::SHL, w, false, x, Rhs::I(bit));
+                        let t = self.bin(bin::AND, w, false, t, Rhs::S(m));
+                        self.bin_to(acc, op::BIN, bin::XOR, w, false, acc, Rhs::S(t), 0);
+                    }
+                    self.write_s(lane(d, l, i), acc);
+                }
+            }
+            "fabs" | "fsqrt" | "ceil" | "floor" | "round" | "round_ties_even" | "trunc" | "fma" | "relaxed_fma"
+            | "minimum_number_nsz" | "maximum_number_nsz" | "fsin" | "fcos" | "fexp" | "fexp2" | "flog" | "flog2" | "flog10" => {
+                let (n, l) = lanes(self, d.layout.ty);
+                let w = l.size.bytes();
+                if w != 4 && w != 8 {
+                    return self.unsup("f16/f128 vectors");
+                }
+                let a: Vec<_> = v.iter().map(|&v| mem(self, v)).collect();
+                for i in 0..n {
+                    let mut x = vec![];
+                    for &a in &a {
+                        let y = self.read(lane(a, l, i));
+                        x.push(self.scalar(y));
+                    }
+                    let r = match name {
+                        "fabs" => {
+                            let m = self.konst(u64::MAX as u128 >> (65 - 8 * w), w);
+                            self.bin(bin::AND, w, false, x[0], Rhs::S(m))
+                        }
+                        "fsqrt" => {
+                            let t = self.tmp(w);
+                            self.op(Op { op: op::FSQRT, w: w as u8, dst: t.0, a: x[0].0, aoff: x[0].1, ..Default::default() });
+                            t
+                        }
+                        // Rounds to even in the default floating-point environment, which Rust assumes.
+                        "round_ties_even" => self.math("rint", w, &x),
+                        "relaxed_fma" => self.math("fma", w, &x),
+                        "minimum_number_nsz" => self.math("fmin", w, &x),
+                        "maximum_number_nsz" => self.math("fmax", w, &x),
+                        "fsin" | "fcos" | "fexp" | "fexp2" | "flog" | "flog2" | "flog10" => self.math(&name[1..], w, &x),
+                        _ => self.math(name, w, &x),
+                    };
+                    self.write_s(lane(d, l, i), r);
+                }
+            }
+            "gather" | "scatter" | "masked_load" | "masked_store" => {
+                let (val, ptr, mask) = if name.starts_with("masked") { (v[2], v[1], v[0]) } else { (v[0], v[1], v[2]) };
+                let ((n, l), (_, ml)) = (lanes(self, val.layout.ty), lanes(self, mask.layout.ty));
+                let (w, a, m) = (l.size.bytes(), mem(self, val), mem(self, mask));
+                let load = matches!(name, "gather" | "masked_load");
+                if load {
+                    let x = self.read(a);
+                    self.write(d, x);
+                }
+                let ptrs = mem(self, ptr);
+                for i in 0..n {
+                    let c = self.read(lane(m, ml, i));
+                    let c = self.scalar(c);
+                    self.when(c, ml.size.bytes(), |fx| {
+                        let (p, off) = if name.starts_with("masked") {
+                            (fx.scalar(ptr), (i * w) as i64)
+                        } else {
+                            let pl = fx.layout(ptr.layout.ty.simd_size_and_type(fx.tcx).1);
+                            let p = fx.read(lane(ptrs, pl, i));
+                            (fx.scalar(p), 0)
+                        };
+                        if load {
+                            let x = fx.load(p, off, w);
+                            fx.write_s(lane(d, l, i), x);
+                        } else {
+                            let x = fx.read(lane(a, l, i));
+                            let x = fx.scalar(x);
+                            fx.store(p, off, x, w);
+                        }
+                    });
+                }
+            }
+            _ if name.starts_with("reduce_") => {
+                let (n, l) = lanes(self, v[0].layout.ty);
+                let (a, w) = (mem(self, v[0]), l.size.bytes());
+                let acc = self.stack(l);
+                let (first, start) = if name.ends_with("_ordered") { (v[1], 0) } else { (self.read(lane(a, l, 0)), 1) };
+                self.write(acc, first);
+                for i in start..n {
+                    let (x, y) = (self.read(acc), self.read(lane(a, l, i)));
+                    let o = match &name[7..] {
+                        "add_ordered" | "add_unordered" => BinOp::Add,
+                        "mul_ordered" | "mul_unordered" => BinOp::Mul,
+                        "and" | "all" => BinOp::BitAnd,
+                        "or" | "any" => BinOp::BitOr,
+                        "xor" => BinOp::BitXor,
+                        k => {
+                            let (x, y) = (self.scalar(x), self.scalar(y));
+                            let r = if float_size(l.ty).is_some() {
+                                self.math(if k == "min" { "fmin" } else { "fmax" }, w, &[x, y])
+                            } else {
+                                let c = self.cmp(if k == "min" { cmp::LT } else { cmp::GT }, w, is_signed(l.ty), x, Rhs::S(y));
+                                self.select(c, w, x, y)
+                            };
+                            self.write_s(acc, r);
+                            continue;
+                        }
+                    };
+                    self.binop(acc, o, x, y);
+                }
+                let r = self.read(acc);
+                if matches!(name, "reduce_all" | "reduce_any") {
+                    let r = self.scalar(r);
+                    let r = self.cmp(cmp::NE, w, false, r, Rhs::I(0));
+                    self.write_s(d, r);
+                } else {
+                    self.write(d, r);
+                }
+            }
+            "extract" | "insert" | "extract_dyn" | "insert_dyn" => {
                 let (_, l) = lanes(self, v[0].layout.ty);
                 let i = self.scalar(v[1]);
                 let i = self.ext(i, 4, 8, false);
                 let o = self.bin(bin::MUL, 8, false, i, Rhs::I(l.size.bytes() as i64));
-                // Build inserts in a temporary: the destination may alias the source.
                 let t = self.stack(v[0].layout);
                 self.write(t, v[0]);
                 let base = self.addr(t);
                 let p = self.bin(bin::ADD, 8, false, base, Rhs::S(o));
                 let e = Place { base: Base::Ptr(p), off: 0, meta: None, layout: l };
-                if name == "insert" {
+                if name.starts_with("insert") {
                     self.write(e, v[2]);
                     let r = self.read(t);
                     self.write(d, r);
@@ -2540,6 +2881,8 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 }
             }
         }
+        let r = self.read(d);
+        self.write(dest, r);
     }
 
     fn atomic(&mut self, name: &str, d: Place<'tcx>, v: &[V<'tcx>]) {

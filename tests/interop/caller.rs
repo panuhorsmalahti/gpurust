@@ -24,6 +24,12 @@ fn main() {
     println!("{} {}", c_many(-1, 1.5, -2, 2.5, -3, 3.5, -4, 4.5, 200, 5.5, true, 6.5, 'x', 7.5, -8, 8.5, 9.5), r_many(-1, 1.5, -2, 2.5, -3, 3.5, -4, 4.5, 200, 5.5, true, 6.5, 'x', 7.5, -8, 8.5, 9.5));
     let v = unsafe { (_mm_set_epi64x(1, bb(2)), _mm_set_epi64x(bb(30), 40)) };
     println!("{:?} {:?}", c_vec(v.0, 5, v.1), r_vec(v.0, 5, v.1));
+    let (a, b, c) = (bb(Simd([1u8, 2])), bb(Simd([3f32, 4.])), bb(Simd([5u16, 6, 7, 8])));
+    println!("{:?} {:?}", c_vec2(9, a, b, c).get(), r_vec2(9, a, b, c).get());
+    let (a, b, c, d) = (bb(Simd([1u64 << 40])), bb(Simd([3f32])), bb(Simd([5u32, 6, 7])), bb(Simd([8u8])));
+    println!("{:?} {:?}", c_vec1(a, 9, b, c, d).get(), r_vec1(a, 9, b, c, d).get());
+    let v = |i: u32| bb(Simd([i, 100 * i]));
+    println!("{:?} {:?}", c_vecs(v(1), v(2), v(3), v(4), v(5), v(6), v(7), v(8), v(9), v(10)).get(), r_vecs(v(1), v(2), v(3), v(4), v(5), v(6), v(7), v(8), v(9), v(10)).get());
     println!("{} {}", c_aligned(1, bb(Aligned { a: 3 }), 2, Aligned { a: 4 }), r_aligned(1, bb(Aligned { a: 3 }), 2, Aligned { a: 4 }));
     let k = bb(10u8);
     println!("{:?}", pairs("abc", Some(4), (0.5, 1.5), &[9, 8], Some(-1 << 80), &|x| format!("<{}>", x + k), "end"));
