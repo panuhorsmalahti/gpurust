@@ -22,7 +22,11 @@ pub fn backend() -> PathBuf {
 }
 
 pub fn flags() -> Vec<String> {
-    vec![format!("-Zcodegen-backend={}", backend().display()), "-Cpanic=abort".into()]
+    let mut f = vec![format!("-Zcodegen-backend={}", backend().display())];
+    if cfg!(windows) {
+        f.push("-Cpanic=abort".into()); // unwinding is not supported there yet
+    }
+    f
 }
 
 pub fn run(mut cmd: Command) -> ! {

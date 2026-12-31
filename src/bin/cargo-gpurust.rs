@@ -19,7 +19,9 @@ fn main() {
         _ => vec![],
     };
     flags.extend(cli::flags());
-    flags.push("-Zpanic-abort-tests".into()); // lets `cargo gpurust test` work without unwinding
+    if cfg!(windows) {
+        flags.push("-Zpanic-abort-tests".into()); // lets `cargo gpurust test` work without unwinding
+    }
     // Cargo does not notice when the backend itself is rebuilt, so make that change the flags.
     let built = std::fs::metadata(cli::backend()).and_then(|m| m.modified()).ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis());

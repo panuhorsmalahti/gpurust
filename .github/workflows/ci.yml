@@ -28,9 +28,9 @@ jobs:
         run: rustup toolchain install && rustc -vV
       - run: cargo build
       - run: bash tests/run.sh
-      - name: Test programs with -Copt-level=3
+      - name: Test programs with -Copt-level=3 and panic=abort
         if: always()
-        run: OUT=$PWD/target/rt-opt FLAGS=-Copt-level=3 bash tests/run.sh
+        run: OUT=$PWD/target/rt-opt FLAGS="-Copt-level=3 -Cpanic=abort" bash tests/run.sh
       - name: Calls between LLVM and gpurust code
         if: always()
         run: bash tests/interop.sh

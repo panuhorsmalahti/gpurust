@@ -7,7 +7,8 @@ source tests/backend.sh
 mkdir -p "$OUT"
 one() {
     n=$1; src=tests/run/$n.rs; o=$OUT/$n; mkdir -p "$o"
-    flags="--edition 2024 -Cpanic=abort -Ccodegen-units=1 -Cdebuginfo=0 $FLAGS"
+    if [[ "$PANIC$FLAGS" == *panic=abort* ]] && grep -q "^// needs-unwind" "$src"; then echo "skip $n: needs unwinding"; return 0; fi
+    flags="--edition 2024 $PANIC -Ccodegen-units=1 -Cdebuginfo=0 $FLAGS"
     rustc $flags "$src" -o "$o/llvm.exe" 2>"$o/llvm.log" || { echo "SKIP $n: LLVM build failed, see $o/llvm.log"; return 1; }
     rm -f "$o/gpu.exe"
     rustc $flags -Zcodegen-backend="$BACKEND" "$src" -o "$o/gpu.exe" 2>"$o/gpu.log" || { echo "FAIL $n: compile error, see $o/gpu.log"; return 1; }

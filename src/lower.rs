@@ -20,7 +20,7 @@ use rustc_middle::ty::{
 use rustc_hir::def_id::DefId;
 use rustc_span::{Span, Spanned};
 use rustc_target::callconv::{ArgAbi, CastTarget, FnAbi, IndirectMode, PassMode};
-use rustc_target::spec::{HasTargetSpec, Os, Target};
+use rustc_target::spec::{HasTargetSpec, Os, PanicStrategy, Target};
 
 use crate::abi::{Assign, Loc};
 use crate::gmir::{self, *};
@@ -93,6 +93,8 @@ const INLINE_COPY: u64 = 128;
 pub struct ModCx<'tcx> {
     pub tcx: TyCtxt<'tcx>,
     pub m: Module,
+    /// Whether panics unwind; otherwise nothing ever runs a cleanup block.
+    unwinds: bool,
     names: FxHashMap<String, u32>,
     allocs: FxHashMap<AllocId, u32>,
     todo: Vec<AllocId>,
@@ -136,7 +138,8 @@ fn env<'tcx>() -> ty::TypingEnv<'tcx> {
 impl<'tcx> ModCx<'tcx> {
     pub fn new(tcx: TyCtxt<'tcx>) -> Self {
         let m = Module { linux: tcx.sess.target.os == Os::Linux, ..Default::default() };
-        ModCx { tcx, m, names: Default::default(), allocs: Default::default(), todo: vec![] }
+        let unwinds = tcx.sess.panic_strategy() == PanicStrategy::Unwind;
+        ModCx { tcx, m, unwinds, names: Default::default(), allocs: Default::default(), todo: vec![] }
     }
 
     pub fn sym(&mut self, name: &str) -> u32 {
@@ -147,6 +150,19 @@ impl<'tcx> ModCx<'tcx> {
         self.m.syms.push(Symbol { name: name.into(), linkage: Linkage::Import, tls: false });
         self.names.insert(name.into(), id);
         id
+    }
+
+    fn need_personality(&mut self) {
+        if self.m.personality.is_none() {
+            let s = match self.tcx.lang_items().eh_personality() {
+                Some(def) => self.instance_sym(Instance::mono(self.tcx, def)),
+                None => {
+                    let name = rustc_symbol_mangling::eh_personality_symbol(self.tcx);
+                    self.sym(&name)
+                }
+            };
+            self.m.personality = Some(s);
+        }
     }
 
     fn instance_sym(&mut self, i: Instance<'tcx>) -> u32 {
@@ -314,6 +330,9 @@ pub struct Raw<'a, 'tcx> {
     pub cx: &'a mut ModCx<'tcx>,
     fidx: usize,
     labels: Vec<u32>,
+    first_call: usize,
+    /// Landing pad label for the calls being emitted.
+    pad: Option<(u32, PadAction)>,
 }
 
 impl<'a, 'tcx> Raw<'a, 'tcx> {
@@ -326,7 +345,8 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
         });
         cx.m.func_syms.push(sym);
         cx.m.func_align.push(1);
-        let mut r = Raw { cx, fidx, labels: vec![] };
+        let first_call = cx.m.calls.len();
+        let mut r = Raw { cx, fidx, labels: vec![], first_call, pad: None };
         r.op(Op { op: op::FUNC, c: fidx as u32, a: u32::MAX, ..Default::default() });
         r
     }
@@ -342,6 +362,12 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
                 let t = self.labels[o.c as usize];
                 assert!(t != u32::MAX, "unplaced label");
                 o.c = t;
+            }
+        }
+        for c in &mut m.calls[self.first_call..] {
+            if c.pad != u32::MAX {
+                c.pad = self.labels[c.pad as usize];
+                assert!(c.pad != u32::MAX, "unplaced landing pad");
             }
         }
         // The prologue only references the stack probe when the frame is large; interning the
@@ -549,6 +575,14 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
         }
         let f = &mut self.cx.m.funcs[self.fidx];
         f.out_area = f.out_area.max(abi.area());
+        if self.cx.unwinds {
+            let (pad, action) = self.pad.unwrap_or((u32::MAX, PadAction::Cleanup));
+            let op = self.cx.m.ops.len() as u32;
+            self.cx.m.calls.push(CallSite { op, pad, action });
+            if self.pad.is_some() {
+                self.cx.need_personality();
+            }
+        }
         self.op(match callee {
             Callee::Sym(c) => Op { op: op::CALL, c, ..Default::default() },
             Callee::Ptr(p) => Op { op: op::CALLP, a: p.0, aoff: p.1, ..Default::default() },
@@ -585,6 +619,9 @@ pub struct Fx<'a, 'tcx> {
     locals: Vec<Place<'tcx>>,
     blocks: Vec<u32>,
     ret_ptr: Option<S>,
+    /// Exception being cleaned up.
+    exc: Option<S>,
+    pads: Vec<(UnwindAction, u32)>,
     caller_loc: Option<V<'tcx>>,
     span: Span,
 }
@@ -627,7 +664,7 @@ pub fn lower_fn<'tcx>(cx: &mut ModCx<'tcx>, instance: Instance<'tcx>, linkage: L
     let mut r = Raw::begin(cx, sym);
     let blocks = mir.basic_blocks.iter().map(|_| r.label()).collect();
     let mut fx = Fx {
-        r, tcx, instance, mir, abi, blocks, locals: vec![], ret_ptr: None, caller_loc: None, span: mir.span,
+        r, tcx, instance, mir, abi, blocks, locals: vec![], ret_ptr: None, exc: None, pads: vec![], caller_loc: None, span: mir.span,
     };
     if fx.prologue() {
         fx.body();
@@ -1446,6 +1483,37 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         self.jmp(l);
     }
 
+    // --- unwinding ---
+
+    fn exception(&mut self) -> S {
+        if let Some(e) = self.exc {
+            return e;
+        }
+        let e = self.tmp(8);
+        self.exc = Some(e);
+        e
+    }
+
+    fn pad_for(&mut self, u: UnwindAction) -> Option<(u32, PadAction)> {
+        let action = match u {
+            UnwindAction::Cleanup(_) => PadAction::Cleanup,
+            UnwindAction::Terminate(_) => PadAction::Terminate,
+            UnwindAction::Continue | UnwindAction::Unreachable => return None,
+        };
+        if !self.r.cx.unwinds {
+            return None;
+        }
+        let l = match self.pads.iter().find(|p| p.0 == u) {
+            Some(p) => p.1,
+            None => {
+                let l = self.label();
+                self.pads.push((u, l));
+                l
+            }
+        };
+        Some((l, action))
+    }
+
     // --- body ---
 
     fn body(&mut self) {
@@ -1455,8 +1523,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         for (bb, data) in mir.basic_blocks.iter_enumerated() {
             let l = self.block(bb);
             self.place_label(l);
-            // With panic=abort nothing ever runs a cleanup block.
-            if !live.contains(bb) || data.is_cleanup {
+            if !live.contains(bb) || (data.is_cleanup && !self.r.cx.unwinds) {
                 self.trap();
                 continue;
             }
@@ -1466,7 +1533,22 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             }
             let t = &data.terminator;
             self.span = t.source_info.span;
+            self.r.pad = t.unwind().and_then(|u| self.pad_for(*u));
             self.terminator(t);
+            self.r.pad = None;
+        }
+        for (u, l) in std::mem::take(&mut self.pads) {
+            self.place_label(l);
+            match u {
+                UnwindAction::Cleanup(bb) => {
+                    let e = self.exception();
+                    self.retget(e, 8, 0, 0);
+                    let l = self.block(bb);
+                    self.jmp(l);
+                }
+                UnwindAction::Terminate(r) => self.panic(r.lang_item(), &[], None),
+                _ => unreachable!(),
+            }
         }
     }
 
@@ -1477,7 +1559,12 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 self.jmp(l);
             }
             TerminatorKind::Return => self.ret(),
-            TerminatorKind::Unreachable | TerminatorKind::UnwindResume => self.trap(),
+            TerminatorKind::Unreachable => self.trap(),
+            TerminatorKind::UnwindResume => {
+                let e = self.exception();
+                self.call_lib("_Unwind_Resume", &[e], false);
+                self.trap();
+            }
             TerminatorKind::UnwindTerminate(r) => self.panic(r.lang_item(), &[], None),
             TerminatorKind::Drop { place, target, .. } => {
                 let p = self.place(*place);
@@ -2324,11 +2411,24 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             }
             "black_box" => self.write(d, v[0]),
             "catch_unwind" => {
-                // panic=abort: the closure either returns or the process ends.
                 let (f, data) = (self.scalar(v[0]), self.scalar(v[1]));
+                let (caught, done) = (self.label(), self.label());
+                let outer = self.r.pad.take();
+                self.r.pad = self.r.cx.unwinds.then_some((caught, PadAction::Catch));
                 self.call_c(Callee::Ptr(f), &[data], false);
+                self.r.pad = None;
                 let z = self.imm(0, d.layout);
                 self.write(d, z);
+                self.jmp(done);
+                self.place_label(caught);
+                let e = self.tmp(8);
+                self.retget(e, 8, 0, 0);
+                let handler = self.scalar(v[2]);
+                self.call_c(Callee::Ptr(handler), &[data, e], false);
+                let one = self.imm(1, d.layout);
+                self.write(d, one);
+                self.place_label(done);
+                self.r.pad = outer;
             }
             "sqrtf32" | "sqrtf64" => {
                 let x = self.scalar(v[0]);

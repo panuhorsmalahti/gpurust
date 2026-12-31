@@ -322,6 +322,7 @@ impl Gpu {
             bytes: self.download(code.1, code_len)?,
             relocs: self.download(relocs.1, rel_len)?,
             func_offsets: m.funcs.iter().map(|f| op_off[f.op_start as usize]).collect(),
+            op_offsets: op_off,
         })
     }
 }
@@ -346,7 +347,7 @@ fn compile_cpu(m: &Module) -> Code {
         let mut relocs = vec![Reloc::default(); rl as usize];
         cpu_emit(m.ops.as_ptr(), n as u32, funcs.as_ptr(), off.as_ptr(), op_off.as_ptr(),
             rel_idx.as_ptr(), bytes.as_mut_ptr(), relocs.as_mut_ptr());
-        Code { bytes, relocs, func_offsets: m.funcs.iter().map(|f| op_off[f.op_start as usize]).collect() }
+        Code { bytes, relocs, func_offsets: m.funcs.iter().map(|f| op_off[f.op_start as usize]).collect(), op_offsets: op_off }
     }
 }
 

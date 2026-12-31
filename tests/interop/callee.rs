@@ -53,3 +53,14 @@ both! {
 thread_local!(pub static COUNT: std::cell::Cell<u32> = const { std::cell::Cell::new(5) });
 #[cfg(target_os = "linux")]
 #[inline(never)] pub fn bump() -> u32 { COUNT.with(|c| { c.set(c.get() + 1); c.get() }) }
+
+pub struct Noisy(pub &'static str);
+impl Drop for Noisy { fn drop(&mut self) { println!("drop {}", self.0); } }
+/// Unwinds through this crate from a closure in the caller, or from here.
+#[inline(never)] pub fn unwinding(n: u32, f: &dyn Fn(u32) -> u32) -> u32 {
+    let _a = Noisy("callee a");
+    let r = f(n);
+    let _b = Noisy("callee b");
+    if r == 9 { std::panic::panic_any(r) }
+    r
+}

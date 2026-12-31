@@ -22,6 +22,7 @@ extern crate rustc_driver;
 mod abi;
 mod coff;
 mod driver;
+mod eh;
 mod elf;
 mod gmir;
 mod gpu;
@@ -75,8 +76,8 @@ impl CodegenBackend for GpuBackend {
     }
 
     fn codegen_crate(&self, tcx: TyCtxt<'_>) -> Box<dyn Any> {
-        if tcx.sess.panic_strategy() != PanicStrategy::Abort {
-            tcx.dcx().fatal("rustc_codegen_gpu does not support unwinding yet; pass `-Cpanic=abort`");
+        if tcx.sess.target.os == Os::Windows && tcx.sess.panic_strategy() != PanicStrategy::Abort {
+            tcx.dcx().fatal("rustc_codegen_gpu does not support unwinding on Windows yet; pass `-Cpanic=abort`");
         }
         if matches!(tcx.sess.lto(), Lto::Fat | Lto::Thin) {
             tcx.dcx().fatal("rustc_codegen_gpu does not support LTO yet");

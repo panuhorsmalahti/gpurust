@@ -6,8 +6,8 @@ Usage: python tests/ui.py [--jobs N] [--shard I/N] [filter...]
 Fetch the tests first with scripts/fetch-rust-tests.sh.
 
 Covers tests marked run-pass, run-fail or run-crash. When the GPU build misbehaves, the same test
-is repeated with LLVM and identical flags. If that fails too, this runner or -Cpanic=abort is to
-blame, and the test is reported as "no baseline" rather than as a backend failure.
+is repeated with LLVM and identical flags. If that fails too, this runner (or -Cpanic=abort, on
+Windows) is to blame, and the test is reported as "no baseline" rather than as a backend failure.
 """
 import argparse, collections, concurrent.futures as cf, ctypes, json, os, re, shutil, subprocess, sys
 from pathlib import Path
@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 UI = ROOT / ".toolchain/rust/tests/ui"
 OUT = ROOT / "target/ui"
 PLATFORM = {"x86_64", "64bit", "nightly", "endian-little"}
+PANIC = ["-Cpanic=abort", "-Zpanic-abort-tests"] if os.name == "nt" else []  # no unwinding on Windows yet
 if os.name == "nt":
     DLL = ROOT / "target/debug/rustc_codegen_gpu.dll"
     DYLIB = ("", ".dll")
@@ -109,7 +110,7 @@ def build(src, rev, d, dest, gpu, env, test_dir, aux_name=None):
     else:
         cmd += ["-o", dest / "a.exe"]
     if aux_name != "proc-macro":
-        cmd += ["-Cpanic=abort", "-Zpanic-abort-tests"]
+        cmd += PANIC
     if gpu:
         cmd.append(f"-Zcodegen-backend={DLL}")
     env = dict(env, **dict(v.split("=", 1) for v in d["rustc-env"] if "=" in v))
@@ -156,7 +157,7 @@ def one(job):
     d = directives(src, rev)
     if s := skip_reason(name, d):
         return name, "skipped", [s]
-    if "needs-unwind" in d:
+    if PANIC and "needs-unwind" in d:
         return name, "fail", ["unwinding (needs-unwind, not attempted)"]
     env = {k: v for k, v in os.environ.items() if not k.startswith("RUST_")}
     env.update(RUSTUP_TOOLCHAIN=CHANNEL)

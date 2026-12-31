@@ -34,6 +34,14 @@ fn main() {
         let t = std::thread::spawn(|| (bump(), bump())).join().unwrap();
         println!("{} {t:?} {}", bump(), COUNT.with(|c| c.get()));
     }
+    #[cfg(panic = "unwind")]
+    for n in 0..3 {
+        let r = std::panic::catch_unwind(|| {
+            let _c = Noisy("caller");
+            unwinding(n, &|x| { let _d = Noisy("closure"); if x == 1 { std::panic::panic_any("from the caller") } else { x * x + 5 } })
+        });
+        println!("{:?}", r.map_err(|e| (e.downcast_ref::<&str>().copied(), e.downcast_ref::<u32>().copied())));
+    }
     let mut s = [0u8; 64];
     let n = unsafe { snprintf(s.as_mut_ptr(), 64, c"%d %.2f %s %.3f %lld".as_ptr().cast(), bb(-3i32), bb(2.5f64), c"str".as_ptr(), 0.125f64, 1i64 << 40) };
     println!("{n} {:?}", std::str::from_utf8(&s[..n as usize]));

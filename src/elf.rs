@@ -1,6 +1,7 @@
 //! Minimal x86-64 ELF object writer.
 use std::collections::BTreeMap;
 
+use crate::eh;
 use crate::gmir::*;
 
 const PROGBITS: u32 = 1;
@@ -12,6 +13,8 @@ const A: u64 = 2;
 const X: u64 = 4;
 const INFO_LINK: u64 = 0x40;
 const TLS: u64 = 0x400;
+/// Marks a relocation target as a section number instead of a symbol.
+const SECTION: u32 = 1 << 31;
 
 const R_64: u64 = 1;
 const R_PC32: u64 = 2;
@@ -54,6 +57,7 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
     // One section per function lets the linker drop unused ones and align the rest. Section
     // numbers are 16 bits, so very large units share a single section instead.
     let split = m.funcs.len() < 20_000;
+    let mut text = vec![];
     let ends = code.func_offsets.iter().skip(1).copied().chain([code.bytes.len() as u32]);
     let mut relocs = code.relocs.iter().peekable();
     for (i, (&start, end)) in code.func_offsets.iter().zip(ends).enumerate() {
@@ -69,6 +73,7 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
         s.bytes.resize(at, 0xCC);
         s.bytes.extend_from_slice(&code.bytes[start as usize..end as usize]);
         defs[sym as usize] = Some((index as u16, at as u64, (end - start) as u64, 2));
+        text.push((index as u32, at as u32, end - start));
         // Relocations are ordered by offset, like the functions.
         while let Some(r) = relocs.next_if(|r| r.off < end) {
             let off = r.off as usize;
@@ -84,6 +89,24 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
         }
     }
     debug_assert!(relocs.next().is_none());
+
+    let t = eh::tables(m, code);
+    let n = secs.len() as u32;
+    let (except, personality) = (n + 1, n + 2);
+    let relocs = t.frame_relocs.iter().map(|&(off, target)| {
+        let (sec, addend) = match target {
+            eh::Target::Func(i) => (text[i].0, text[i].1),
+            eh::Target::Lsda(at) => (except, at),
+            eh::Target::Personality => (personality, 0),
+        };
+        (off as u64, SECTION | sec, R_PC32, addend as i64)
+    });
+    secs.push(Section { name: ".eh_frame".into(), ty: 0x7000_0001, flags: A, align: 8, relocs: relocs.collect(), bytes: t.frame, ..Default::default() });
+    if let Some(p) = m.personality {
+        secs.push(Section { name: ".gcc_except_table".into(), ty: PROGBITS, flags: A, align: 4, bytes: t.lsda, ..Default::default() });
+        // Reached through a pointer, because the function may live in a shared library.
+        secs.push(Section { name: ".data.rel.ro".into(), ty: PROGBITS, flags: A | W, align: 8, bytes: vec![0; 8], relocs: vec![(0, p, R_64, 0)], ..Default::default() });
+    }
     let mut by_name: BTreeMap<(String, u64), usize> = BTreeMap::new();
     for d in &m.data {
         let tls = m.syms[d.sym as usize].tls;
@@ -115,12 +138,18 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
     let mut strtab = vec![0u8];
     let mut symtab = vec![0u8; 24];
     let mut index = vec![0u64; m.syms.len()];
+    let content = secs.len();
+    for i in 1..content {
+        symtab.extend_from_slice(&[0, 0, 0, 0, 3, 0]);
+        symtab.extend_from_slice(&(i as u16).to_le_bytes());
+        symtab.extend_from_slice(&[0; 16]);
+    }
     let is_local = |i: usize| m.syms[i].linkage == Linkage::Local;
     let mut order: Vec<usize> = (0..m.syms.len()).collect();
     order.sort_by_key(|&i| !is_local(i));
-    let first_global = 1 + order.iter().filter(|&&i| is_local(i)).count() as u32;
+    let first_global = content as u32 + order.iter().filter(|&&i| is_local(i)).count() as u32;
     for (n, &i) in order.iter().enumerate() {
-        index[i] = n as u64 + 1;
+        index[i] = (content + n) as u64;
         let (sec, off, size, ty) = defs[i].unwrap_or((0, 0, 0, if m.syms[i].tls { 6 } else { 0 }));
         symtab.extend_from_slice(&(strtab.len() as u32).to_le_bytes());
         symtab.push(if is_local(i) { 0 } else { 0x10 } | ty);
@@ -132,7 +161,6 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
         strtab.push(0);
     }
 
-    let content = secs.len();
     let symtab_at = (content + secs.iter().filter(|s| !s.relocs.is_empty()).count()) as u32;
     for i in 0..content {
         if secs[i].relocs.is_empty() {
@@ -141,7 +169,8 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
         let mut bytes = vec![];
         for &(off, sym, ty, addend) in &secs[i].relocs {
             bytes.extend_from_slice(&off.to_le_bytes());
-            bytes.extend_from_slice(&(index[sym as usize] << 32 | ty).to_le_bytes());
+            let s = if sym & SECTION != 0 { (sym & !SECTION) as u64 } else { index[sym as usize] };
+            bytes.extend_from_slice(&(s << 32 | ty).to_le_bytes());
             bytes.extend_from_slice(&addend.to_le_bytes());
         }
         let name = format!(".rela{}", secs[i].name);

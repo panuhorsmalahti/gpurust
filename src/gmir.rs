@@ -92,6 +92,25 @@ pub struct Symbol {
     pub tls: bool,
 }
 
+/// A call record, and where its caller continues if the callee unwinds.
+#[derive(Copy, Clone)]
+pub struct CallSite {
+    pub op: u32,
+    /// First record of the landing pad, or `u32::MAX` to keep unwinding.
+    pub pad: u32,
+    pub action: PadAction,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum PadAction {
+    /// Runs destructors, then resumes unwinding.
+    Cleanup,
+    /// Stops the unwinding.
+    Catch,
+    /// Unwinding is not allowed here: the landing pad aborts.
+    Terminate,
+}
+
 pub struct Data {
     pub sym: u32,
     /// Other symbols with the same contents.
@@ -116,6 +135,10 @@ pub struct Module {
     pub func_syms: Vec<u32>,
     /// Requested alignment of each function, parallel to `funcs`.
     pub func_align: Vec<u32>,
+    /// Every call that may unwind, in record order. Empty with panic=abort.
+    pub calls: Vec<CallSite>,
+    /// Symbol of the function that interprets the exception tables, if any landing pad exists.
+    pub personality: Option<u32>,
     pub syms: Vec<Symbol>,
     pub data: Vec<Data>,
 }
@@ -126,4 +149,6 @@ pub struct Code {
     pub bytes: Vec<u8>,
     pub relocs: Vec<Reloc>,
     pub func_offsets: Vec<u32>,
+    /// Offset of the code of each record.
+    pub op_offsets: Vec<u32>,
 }
