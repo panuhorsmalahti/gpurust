@@ -9,12 +9,12 @@ pub enum Loc {
     Stack(u32),
 }
 
-const WIN64: [u8; 4] = [1, 2, 8, 9]; // rcx rdx r8 r9
-const SYSV: [u8; 6] = [7, 6, 2, 1, 8, 9]; // rdi rsi rdx rcx r8 r9
+pub const WIN64: [u8; 4] = [1, 2, 8, 9]; // rcx rdx r8 r9
+pub const SYSV: [u8; 6] = [7, 6, 2, 1, 8, 9]; // rdi rsi rdx rcx r8 r9
 
 pub struct Assign {
     sysv: bool,
-    ints: usize,
+    pub ints: usize,
     pub floats: usize,
     stack: u32,
 }

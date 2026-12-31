@@ -22,7 +22,7 @@ use rustc_span::{Span, Spanned};
 use rustc_target::callconv::{ArgAbi, CastTarget, FnAbi, IndirectMode, PassMode};
 use rustc_target::spec::{HasTargetSpec, Os, PanicStrategy, Target};
 
-use crate::abi::{Assign, Loc};
+use crate::abi::{Assign, Loc, SYSV, WIN64};
 use crate::asm::{AsmOperand, RegOperand, symbol_ref};
 use crate::gmir::{self, *};
 
@@ -156,6 +156,12 @@ impl<'tcx> ModCx<'tcx> {
         self.m.syms.push(Symbol { name: name.into(), linkage: Linkage::Import, tls: false });
         self.names.insert(name.into(), id);
         id
+    }
+
+    /// Name for the next function in the assembly object.
+    pub fn asm_name(&mut self) -> String {
+        self.asm_count += 1;
+        format!("gpurust_{}_asm{}", self.unit, self.asm_count)
     }
 
     pub fn lookup(&self, name: &str) -> Option<u32> {
@@ -1140,10 +1146,6 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
     /// Returns false if the function can never be entered.
     fn prologue(&mut self) -> bool {
         let abi = self.abi;
-        if abi.c_variadic {
-            self.unsup("defining C-variadic functions");
-            return false;
-        }
         let mir = self.mir;
         for a in mir.args_iter() {
             let t = self.mono(mir.local_decls[a].ty);
@@ -1159,6 +1161,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             self.op(Op { op: op::SAVE, dst: s, ..Default::default() });
             self.saved = Some(s);
         }
+        let varargs = abi.c_variadic.then(|| self.save_varargs());
         let mut n = self.assign();
         if matches!(abi.ret.mode, PassMode::Indirect { .. }) {
             self.ret_ptr = Some(self.param(&mut n, 8, false));
@@ -1170,6 +1173,10 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         }
         for (d, s, size) in deferred {
             self.copy(d, s, size);
+        }
+        if let Some(area) = varargs {
+            let list = self.layout(self.mono(mir.local_decls[mir.args_iter().last().unwrap()].ty));
+            incoming.push(self.va_list(list, area, &n));
         }
         let ret_layout = self.layout(self.mono(mir.return_ty()));
         let ret = match self.ret_ptr {
@@ -1208,6 +1215,118 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             self.locals.push(p);
         }
         true
+    }
+
+    /// Saves every register that can hold an argument, in the order that `va_arg` expects.
+    fn save_varargs(&mut self) -> u32 {
+        let area = self.slot(176, 16);
+        if self.r.sysv {
+            for (i, r) in SYSV.into_iter().enumerate() {
+                self.param_to((area, 8 * i as u32), 8, Loc::Gpr(r));
+            }
+            for i in 0..8 {
+                self.param_to((area, 48 + 16 * i), 16, Loc::Xmm(i as u8));
+            }
+        } else {
+            for (i, r) in WIN64.into_iter().enumerate() {
+                self.param_to((area, 8 * i as u32), 8, Loc::Gpr(r));
+            }
+        }
+        area
+    }
+
+    /// The `VaList` of a C-variadic function, positioned after its named arguments `n`.
+    fn va_list(&mut self, layout: TyAndLayout<'tcx>, area: u32, n: &Assign) -> Place<'tcx> {
+        let list = self.stack(layout);
+        let Base::Slot(l) = list.base else { unreachable!() };
+        // Address relative to the caller's argument area, above the saved rbp and return address.
+        let above = |fx: &mut Self, at: u32| {
+            let d = fx.tmp(8);
+            fx.op(Op { op: op::LEA, f: F_STACK, c: 16 + at, dst: d.0, ..Default::default() });
+            d
+        };
+        if self.r.sysv {
+            let gp = self.konst(8 * n.ints as u128, 4);
+            self.copy((l, 0), gp, 4);
+            let fp = self.konst(48 + 16 * n.floats as u128, 4);
+            self.copy((l, 4), fp, 4);
+            let rest = above(self, n.area());
+            self.copy((l, 8), rest, 8);
+            let regs = self.lea((area, 0));
+            self.copy((l, 16), regs, 8);
+        } else {
+            // The register arguments go to their reserved places in front of the others.
+            let home = above(self, 0);
+            self.store(home, 0, (area, 0), 32);
+            let first = above(self, if n.ints < 4 { 8 * n.ints as u32 } else { n.area() });
+            self.copy((l, 0), first, 8);
+        }
+        list
+    }
+
+    /// `va_arg(list)`: reads the next argument as the type of `d`.
+    fn va_arg(&mut self, list: S, d: Place<'tcx>) {
+        let sig = self.tcx.mk_fn_sig_safe_rust_abi([d.layout.ty], self.tcx.types.unit);
+        let sig = ty::FnSig { fn_sig_kind: sig.fn_sig_kind.set_abi(ExternAbi::C { unwind: false }), ..sig };
+        let abi = self.r.cx.fn_abi_of_fn_ptr(ty::Binder::dummy(sig), ty::List::empty());
+        let arg = &abi.args[0];
+        let size = d.layout.size.bytes();
+        let from = |p: S| V { k: Kind::Mem(Place { base: Base::Ptr(p), off: 0, meta: None, layout: d.layout }), layout: d.layout };
+        if !self.r.cx.m.linux {
+            let p = self.load(list, 0, 8);
+            let next = self.bin(bin::ADD, 8, false, p, Rhs::I(8));
+            self.store(list, 0, next, 8);
+            let p = if matches!(arg.mode, PassMode::Indirect { .. }) || self.by_ref_vector(arg.layout, false) { self.load(p, 0, 8) } else { p };
+            return self.write(d, from(p));
+        }
+        let parts = if let PassMode::Indirect { .. } = arg.mode { vec![] } else { self.slot_parts(arg).unwrap_or_else(|| self.scalar_parts(d.layout)) };
+        let floats = parts.iter().filter(|p| p.2 & F_FLOAT != 0).count() as i64;
+        let ints = parts.len() as i64 - floats;
+        let out = self.stack(d.layout);
+        let Base::Slot(o) = out.base else { unreachable!() };
+        let (memory, done) = (self.label(), self.label());
+        if parts.is_empty() {
+            self.jmp(memory);
+        }
+        let regs = self.load(list, 16, 8);
+        let mut at = [(0, 0); 2];
+        for (i, (n, limit, step)) in [(ints, 48, 8), (floats, 176, 16)].into_iter().enumerate() {
+            if n > 0 {
+                let pos = self.load(list, 4 * i as i64, 4);
+                let full = self.cmp(cmp::GT, 4, false, pos, Rhs::I(limit - step * n));
+                self.br(op::BRNZ, full, 1, memory);
+                let pos = self.ext(pos, 4, 8, false);
+                at[i] = self.bin(bin::ADD, 8, false, regs, Rhs::S(pos));
+            }
+        }
+        for (i, (n, step)) in [(ints, 8), (floats, 16)].into_iter().enumerate() {
+            if n > 0 {
+                let pos = self.load(list, 4 * i as i64, 4);
+                let pos = self.bin(bin::ADD, 4, false, pos, Rhs::I(step * n));
+                self.store(list, 4 * i as i64, pos, 4);
+            }
+        }
+        let mut used = [0, 0];
+        for (off, w, f) in parts {
+            let i = (f & F_FLOAT != 0) as usize;
+            let w = w.min(size - off);
+            let x = self.load(at[i], used[i], w);
+            used[i] += [8, 16][i];
+            self.copy((o, off as u32), x, w);
+        }
+        self.jmp(done);
+        self.place_label(memory);
+        let mut p = self.load(list, 8, 8);
+        if d.layout.align.bytes() > 8 {
+            p = self.bin(bin::ADD, 8, false, p, Rhs::I(15));
+            p = self.bin(bin::AND, 8, false, p, Rhs::I(-16));
+        }
+        let next = self.bin(bin::ADD, 8, false, p, Rhs::I(size.next_multiple_of(8) as i64));
+        self.store(list, 8, next, 8);
+        self.write(out, from(p));
+        self.place_label(done);
+        let r = self.read(out);
+        self.write(d, r);
     }
 
     /// Whether a function follows the System V rather than the Win64 convention.
@@ -1795,8 +1914,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             });
         }
         let cx = &mut *self.r.cx;
-        let name = format!("gpurust_{}_asm{}", cx.unit, cx.asm_count);
-        cx.asm_count += 1;
+        let name = cx.asm_name();
         let Some(text) = crate::asm::wrapper(self.tcx, self.instance.def_id(), cx.m.linux, &name, template, &ops, options) else {
             return self.unsup("inline assembly that needs this many registers");
         };
@@ -2031,7 +2149,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         }
         if let Some(fw) = float_size(ty) {
             if fw != 4 && fw != 8 {
-                return self.unsup("f16/f128 arithmetic");
+                return self.soft_float(d, o, cc, a, b);
             }
             let (x, y) = (self.scalar(a), self.scalar(b));
             if o == BinOp::Rem {
@@ -2217,6 +2335,98 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         }
     }
 
+    /// Calls a function of `compiler_builtins`, all of which are ordinary `extern "C"` functions.
+    fn builtin(&mut self, name: &str, args: &[V<'tcx>], d: Place<'tcx>) {
+        let sig = self.tcx.mk_fn_sig_safe_rust_abi(args.iter().map(|a| a.layout.ty), d.layout.ty);
+        let sig = ty::FnSig { fn_sig_kind: sig.fn_sig_kind.set_abi(ExternAbi::C { unwind: false }), ..sig };
+        let abi = self.r.cx.fn_abi_of_fn_ptr(ty::Binder::dummy(sig), ty::List::empty());
+        let c = self.r.cx.sym(name);
+        self.call_abi(Callee::Sym(c), abi, args, None, d);
+    }
+
+    /// Converts to another numeric type through a temporary.
+    fn converted(&mut self, v: V<'tcx>, ty: Ty<'tcx>) -> V<'tcx> {
+        let t = self.stack(self.layout(ty));
+        self.num_cast(t, v);
+        self.read(t)
+    }
+
+    /// Arithmetic on the types that x86-64 has no instructions for: `f16` and `f128`.
+    fn soft_float(&mut self, d: Place<'tcx>, o: BinOp, cc: Option<u8>, a: V<'tcx>, b: V<'tcx>) {
+        if a.layout.size.bytes() == 2 {
+            // Exact in f32, whose precision is high enough that rounding twice changes nothing.
+            let f32 = self.tcx.types.f32;
+            let (x, y) = (self.converted(a, f32), self.converted(b, f32));
+            if cc.is_some() {
+                return self.binop(d, o, x, y);
+            }
+            let t = self.stack(self.layout(f32));
+            self.binop(t, o, x, y);
+            let r = self.read(t);
+            return self.num_cast(d, r);
+        }
+        let Some(c) = cc else {
+            let f = match o {
+                BinOp::Add => "__addtf3",
+                BinOp::Sub => "__subtf3",
+                BinOp::Mul => "__multf3",
+                BinOp::Div => "__divtf3",
+                BinOp::Rem => "fmodf128",
+                _ => rustc_span::bug!("float op {o:?}"),
+            };
+            return self.builtin(f, &[a, b], d);
+        };
+        // Each of these returns a number whose comparison with zero is false for NaN (true for `ne`).
+        let f = ["__eqtf2", "__netf2", "__lttf2", "__letf2", "__gttf2", "__getf2"][c as usize];
+        let t = self.stack(self.layout(self.tcx.types.isize));
+        self.builtin(f, &[a, b], t);
+        let t = self.read(t);
+        let t = self.scalar(t);
+        let r = self.cmp(c, 8, true, t, Rhs::I(0));
+        self.write_s(d, r);
+    }
+
+    /// Casts that involve `f16` or `f128`, or a float and a 128-bit integer.
+    fn soft_cast(&mut self, d: Place<'tcx>, v: V<'tcx>) {
+        let types = &self.tcx.types;
+        let (from, to) = (v.layout.ty, d.layout.ty);
+        let name = |w| match w { 2 => "hf", 4 => "sf", 8 => "df", _ => "tf" };
+        let int = |w| match w { 4 => "si", 8 => "di", _ => "ti" };
+        let f = match (float_size(from), float_size(to)) {
+            (Some(a), Some(b)) if a == b => return self.write(d, v),
+            (Some(a), Some(b)) => format!("__{}{}{}f2", if a < b { "extend" } else { "trunc" }, name(a), &name(b)[..1]),
+            // Every integer that f16 can hold at all is exact in f32.
+            (Some(2), None) => {
+                let x = self.converted(v, types.f32);
+                return self.num_cast(d, x);
+            }
+            (None, Some(2)) => {
+                let x = self.converted(v, types.f32);
+                return self.num_cast(d, x);
+            }
+            // The functions exist for integers of at least 32 bits.
+            (None, Some(b)) => {
+                let w = v.layout.size.bytes();
+                if w < 4 {
+                    let x = self.converted(v, types.i32);
+                    return self.num_cast(d, x);
+                }
+                format!("__float{}{}{}", if is_signed(from) { "" } else { "un" }, int(w), name(b))
+            }
+            (Some(a), None) => {
+                let w = d.layout.size.bytes();
+                if w < 4 {
+                    // Saturates at the bounds of the small type, then truncates.
+                    let x = self.converted(v, types.f64);
+                    return self.num_cast(d, x);
+                }
+                format!("__fix{}{}{}", if is_signed(to) { "" } else { "uns" }, name(a), int(w))
+            }
+            _ => unreachable!(),
+        };
+        self.builtin(&f, &[v], d);
+    }
+
     /// `v as T`, where `d` has type `T`.
     fn num_cast(&mut self, d: Place<'tcx>, v: V<'tcx>) {
         let (from, ty) = (v.layout.ty, d.layout.ty);
@@ -2232,7 +2442,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 }
                 let (ff, tf) = (float_size(from), float_size(ty));
                 if [ff, tf].iter().any(|f| matches!(f, Some(2 | 16))) || (ff.is_some() || tf.is_some()) && fw.max(tw) == 16 {
-                    return self.unsup("f16/f128 and 128-bit float casts");
+                    return self.soft_cast(d, v);
                 }
                 let s = self.scalar(v);
                 let code = match (ff, tf) {
@@ -2396,8 +2606,9 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             "assert_inhabited", "assert_zero_valid", "assert_mem_uninitialized_valid", "volatile_load", "volatile_store",
             "unaligned_volatile_load", "unaligned_volatile_store",
             "nontemporal_store", "ptr_offset_from", "ptr_offset_from_unsigned", "caller_location", "catch_unwind",
-            "compare_bytes", "sqrtf32", "sqrtf64", "black_box", "raw_eq", "fadd_fast", "fsub_fast", "fmul_fast",
-            "fdiv_fast", "frem_fast",
+            "compare_bytes", "sqrt", "black_box", "raw_eq", "fadd_fast", "fsub_fast", "fmul_fast",
+            "fdiv_fast", "frem_fast", "fadd_algebraic", "fsub_algebraic", "fmul_algebraic", "fdiv_algebraic",
+            "frem_algebraic", "float_to_int_unchecked", "va_arg",
         ];
         const SIMD: &[&str] = &[
             "simd_eq", "simd_ne", "simd_lt", "simd_le", "simd_gt", "simd_ge", "simd_add", "simd_sub", "simd_mul",
@@ -2414,7 +2625,8 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             "simd_reduce_mul_ordered", "simd_reduce_mul_unordered", "simd_reduce_all", "simd_reduce_any",
             "simd_reduce_and", "simd_reduce_or", "simd_reduce_xor", "simd_reduce_min", "simd_reduce_max",
         ];
-        if !HANDLED.contains(&name) && !SIMD.contains(&name) && !name.starts_with("atomic_") {
+        let fallback = name == "sqrt" && !matches!(float_size(ga.type_at(0)), Some(4 | 8));
+        if fallback || !HANDLED.contains(&name) && !SIMD.contains(&name) && !name.starts_with("atomic_") {
             if info.must_be_overridden {
                 self.unsup(&format!("the `{name}` intrinsic"));
                 return None;
@@ -2546,17 +2758,22 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 self.place_label(done);
                 self.r.pad = outer;
             }
-            "sqrtf32" | "sqrtf64" => {
+            "sqrt" => {
                 let x = self.scalar(v[0]);
                 let t = self.tmp(w);
                 self.op(Op { op: op::FSQRT, w: w as u8, dst: t.0, a: x.0, aoff: x.1, ..Default::default() });
                 self.write_s(d, t);
             }
-            "fadd_fast" => self.binop(d, BinOp::Add, v[0], v[1]),
-            "fsub_fast" => self.binop(d, BinOp::Sub, v[0], v[1]),
-            "fmul_fast" => self.binop(d, BinOp::Mul, v[0], v[1]),
-            "fdiv_fast" => self.binop(d, BinOp::Div, v[0], v[1]),
-            "frem_fast" => self.binop(d, BinOp::Rem, v[0], v[1]),
+            "fadd_fast" | "fadd_algebraic" => self.binop(d, BinOp::Add, v[0], v[1]),
+            "fsub_fast" | "fsub_algebraic" => self.binop(d, BinOp::Sub, v[0], v[1]),
+            "fmul_fast" | "fmul_algebraic" => self.binop(d, BinOp::Mul, v[0], v[1]),
+            "fdiv_fast" | "fdiv_algebraic" => self.binop(d, BinOp::Div, v[0], v[1]),
+            "frem_fast" | "frem_algebraic" => self.binop(d, BinOp::Rem, v[0], v[1]),
+            "float_to_int_unchecked" => self.num_cast(d, v[0]),
+            "va_arg" => {
+                let list = self.scalar(v[0]);
+                self.va_arg(list, d);
+            }
             "simd_shuffle" => {
                 let n = d.layout.ty.simd_size_and_type(self.tcx).0;
                 let idx = self.shuffle_indices(&args[2].node, n);
@@ -2596,7 +2813,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         }
     }
 
-    /// The intrinsics behind `core::arch`, which are declared as `extern "unadjusted"` functions.
+    /// The intrinsics behind `core::arch`, which are declared as `extern "llvm-intrinsic"` functions.
     fn llvm_intrinsic(&mut self, name: &str, args: &[Spanned<Operand<'tcx>>], dest: mir::Place<'tcx>) {
         let v: Vec<V<'tcx>> = args.iter().map(|a| self.operand(&a.node)).collect();
         let d = self.place(dest);
@@ -2683,7 +2900,8 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             let r = self.read(out);
             return self.write(d, r);
         }
-        let Some(insn) = crate::x86::lookup(name) else { return self.unsup(&format!("the LLVM intrinsic `{name}`")) };
+        let wide = v.iter().map(|v| v.layout).chain([d.layout]).any(|l| l.size.bytes() > 32);
+        let Some(insn) = crate::x86::lookup(name).filter(|_| !wide) else { return self.rare_intrinsic(name, args, &v, d) };
         let has = |b: u32| insn.bits >> b & 1 == 1;
         let mut imm = insn.bits;
         if has(vec::HASIMM) {
@@ -2707,9 +2925,6 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         if w == 32 || aw == 32 {
             imm |= 1 << vec::VEX;
         }
-        if w > 32 || aw > 32 {
-            return self.unsup(&format!("the LLVM intrinsic `{name}`"));
-        }
         imm |= (aw.ilog2() as i64) << vec::AW | (bw.max(1).ilog2() as i64) << vec::BW;
         let x = self.part(a, 0, aw);
         let y = b.map_or((0, 0), |b| self.part(b, 0, bw));
@@ -2728,6 +2943,30 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         let t = (self.slot(w, w), 0);
         self.op(Op { op: op::VEC, w: w as u8, cc: insn.opcode, dst: t.0, a: x.0, aoff: x.1, b: y.0, boff: y.1, c, imm, ..Default::default() });
         let r = self.val(t, d.layout);
+        self.write(d, r);
+    }
+
+    /// Calls an LLVM intrinsic through a function that LLVM compiles.
+    fn rare_intrinsic(&mut self, name: &str, args: &[Spanned<Operand<'tcx>>], v: &[V<'tcx>], d: Place<'tcx>) {
+        const SIZE: u32 = 64; // the largest vector
+        let state = self.slot(SIZE as u64 * (v.len() as u64 + 1).max(d.layout.size.bytes().div_ceil(64)), 64);
+        let mut types = vec![];
+        for (i, (v, a)) in v.iter().zip(args).enumerate() {
+            // Some parameters accept only constants.
+            let c = if v.layout.ty.is_integral() { self.immediate(&a.node) } else { None };
+            types.push((v.layout, c));
+            let size = v.layout.size.bytes();
+            let s = self.part(*v, 0, size);
+            self.copy((state, SIZE * (i as u32 + 1)), s, size);
+        }
+        let shim = self.r.cx.asm_name();
+        if self.r.cx.intrinsic_shim(self.instance.def_id(), &shim, name, SIZE, &types, d.layout).is_none() {
+            return self.unsup(&format!("the LLVM intrinsic `{name}`"));
+        }
+        let c = self.r.cx.sym(&shim);
+        let p = self.lea((state, 0));
+        self.call_raw(Callee::Sym(c), &[Arg::Val(p, 8, 0)]);
+        let r = self.val((state, 0), d.layout);
         self.write(d, r);
     }
 

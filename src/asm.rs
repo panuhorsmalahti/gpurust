@@ -12,8 +12,8 @@ use rustc_codegen_ssa::common::asm_const_to_str;
 use rustc_codegen_ssa::traits::{AsmCodegenMethods, GlobalAsmOperandRef};
 use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_middle::mir::interpret::Scalar;
-use rustc_middle::ty::layout::LayoutOf;
-use rustc_middle::ty::{Instance, TyCtxt};
+use rustc_middle::ty::layout::{LayoutOf, TyAndLayout};
+use rustc_middle::ty::{self, Instance, TyCtxt};
 use rustc_span::{DUMMY_SP, Span};
 use rustc_target::asm::{InlineAsmArch, InlineAsmReg, InlineAsmRegOrRegClass, X86InlineAsmReg, allocatable_registers};
 
@@ -240,7 +240,7 @@ pub fn wrapper(
 
 impl<'tcx> ModCx<'tcx> {
     /// Text of a `const` or `sym` operand.
-    pub fn asm_const(&mut self, value: Scalar, layout: rustc_middle::ty::layout::TyAndLayout<'tcx>, span: Span) -> String {
+    pub fn asm_const(&mut self, value: Scalar, layout: TyAndLayout<'tcx>, span: Span) -> String {
         match value {
             Scalar::Int(i) => asm_const_to_str(span, i, layout),
             Scalar::Ptr(p, _) => {
@@ -257,7 +257,7 @@ impl<'tcx> ModCx<'tcx> {
 
     /// Fills in the symbols that the assembly refers to.
     pub fn finish_asm(&mut self) {
-        if self.m.asm.is_empty() {
+        if self.m.asm.is_empty() && self.m.shims.is_empty() {
             return;
         }
         let text = std::mem::take(&mut self.m.asm);
@@ -296,6 +296,49 @@ impl<'tcx> ModCx<'tcx> {
     }
 }
 
+/// Source of a type that an LLVM intrinsic can take or return.
+fn type_name<'tcx>(cx: &ModCx<'tcx>, l: TyAndLayout<'tcx>) -> Option<String> {
+    let ty = l.ty;
+    Some(match ty.kind() {
+        ty::Bool | ty::Int(_) | ty::Uint(_) | ty::Float(_) => ty.to_string(),
+        ty::RawPtr(..) => "*mut u8".into(),
+        ty::Tuple(_) => {
+            let f: Option<Vec<_>> = (0..l.fields.count()).map(|i| type_name(cx, l.field(cx, i))).collect();
+            let f = f?;
+            if f.is_empty() { "()".into() } else { format!("({},)", f.join(", ")) }
+        }
+        ty::Adt(..) if ty.is_simd() => {
+            let (n, t) = ty.simd_size_and_type(cx.tcx);
+            format!("Simd<{}, {n}>", type_name(cx, cx.layout_of(t))?)
+        }
+        _ => return None,
+    })
+}
+
+impl<'tcx> ModCx<'tcx> {
+    /// Writes a function `name(state)` that calls an LLVM intrinsic. The result goes to the start of
+    /// the state block and argument `i` comes from `size * (i + 1)`, unless it is a constant.
+    pub fn intrinsic_shim(
+        &mut self, def: rustc_hir::def_id::DefId, name: &str, intrinsic: &str, size: u32,
+        args: &[(TyAndLayout<'tcx>, Option<i64>)], ret: TyAndLayout<'tcx>,
+    ) -> Option<()> {
+        let types: Option<Vec<_>> = args.iter().map(|a| type_name(self, a.0)).collect();
+        let (types, ret) = (types?, type_name(self, ret)?);
+        let params: Vec<_> = types.iter().enumerate().map(|(i, t)| format!("a{i}: {t}")).collect();
+        let values: Vec<_> = args.iter().zip(&types).enumerate().map(|(i, (a, t))| match a.1 {
+            Some(v) => format!("{v}i64 as {t}"),
+            None => format!("p.add({}).cast::<{t}>().read_unaligned()", size as usize * (i + 1)),
+        }).collect();
+        let features: Vec<_> = self.tcx.codegen_fn_attrs(def).target_features.iter().map(|f| f.name.to_string()).collect();
+        let enable = if features.is_empty() { String::new() } else { format!("#[target_feature(enable = \"{}\")]\n", features.join(",")) };
+        write!(self.m.shims,
+            "#[unsafe(no_mangle)]\n{enable}unsafe extern \"C\" fn {name}(p: *mut u8) {{\n    unsafe extern \"llvm-intrinsic\" {{\n        \
+             #[link_name = \"{intrinsic}\"]\n        fn f({}) -> {ret};\n    }}\n    unsafe {{ p.cast::<{ret}>().write_unaligned(f({})) }}\n}}\n",
+            params.join(", "), values.join(", ")).unwrap();
+        Some(())
+    }
+}
+
 impl<'tcx> AsmCodegenMethods<'tcx> for ModCx<'tcx> {
     fn codegen_global_asm(
         &mut self, template: &[InlineAsmTemplatePiece], operands: &[GlobalAsmOperandRef<'tcx>],
@@ -330,14 +373,21 @@ pub fn assemble(m: &Module, out: &Path) -> Result<(), String> {
     let (rustc, target) = m.assembler.as_ref().ok_or("no assembler")?;
     // More `#`s than the text contains anywhere after a quote.
     let hashes = "#".repeat(1 + m.asm.split('"').skip(1).map(|p| p.len() - p.trim_start_matches('#').len()).max().unwrap_or(0));
-    let source = format!(
+    let asm = format!("global_asm!(r{hashes}\"{}\"{hashes}, options(raw));\n", m.asm);
+    let mut source = format!(
         "#![feature(decl_macro, no_core, rustc_attrs)]\n#![allow(internal_features)]\n#![no_core]\n\
-         #[rustc_builtin_macro]\n#[rustc_macro_transparency = \"semiopaque\"]\nmacro global_asm() {{}}\n\
-         global_asm!(r{hashes}\"{}\"{hashes}, options(raw));\n", m.asm);
+         #[rustc_builtin_macro]\n#[rustc_macro_transparency = \"semiopaque\"]\nmacro global_asm() {{}}\n{asm}");
+    if !m.shims.is_empty() {
+        source = format!(
+            "#![no_std]\n#![feature(link_llvm_intrinsics, repr_simd, f16, f128, simd_ffi)]\n\
+             #![allow(internal_features, improper_ctypes)]\nuse core::arch::global_asm;\n\
+             #[repr(simd)]\nstruct Simd<T, const N: usize>([T; N]);\n{}{asm}", m.shims);
+    }
     let mut child = Command::new(rustc)
         // Avoids a warning about a jobserver that is not passed on.
         .env_remove("CARGO_MAKEFLAGS")
         .env_remove("MAKEFLAGS")
+        .env("RUSTC_ICE", "0")
         .args(["--target", target, "--crate-type", "lib", "--crate-name", "asm", "--emit", "obj", "-Abad_asm_style", "-Ccodegen-units=1", "-o"])
         .arg(out)
         .arg("-")

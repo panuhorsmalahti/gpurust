@@ -160,7 +160,7 @@ impl WriteBackendMethods for GpuDriver {
         if let Err(e) = res {
             dcx.handle().fatal(format!("GPU code generation failed: {e}"));
         }
-        let asm_object = (!m.asm.is_empty()).then(|| cgcx.output_filenames.temp_path_ext_for_cgu("asm.o", &module.name));
+        let asm_object = (!m.asm.is_empty() || !m.shims.is_empty()).then(|| cgcx.output_filenames.temp_path_ext_for_cgu("asm.o", &module.name));
         if let Some(p) = &asm_object && let Err(e) = asm::assemble(m, p) {
             dcx.handle().fatal(e);
         }

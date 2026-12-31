@@ -184,6 +184,16 @@ unsafe fn t_avx2(a: __m256i, b: __m256i, n: __m128i) {
     show("_mm256_cvttpd_epi32", _mm256_castsi128_si256(_mm256_cvttpd_epi32(_mm256_cvtepi32_pd(n))));
 }
 
+// Wider vectors than the backend encodes itself.
+#[target_feature(enable = "avx512f,avx512bw")]
+unsafe fn t_avx512(a: __m512i, b: __m512i) {
+    show("_mm512_madd_epi16", _mm512_madd_epi16(a, b));
+    show("_mm512_permutexvar_epi32", _mm512_permutexvar_epi32(a, b));
+    show("_mm512_ternarylogic_epi32", _mm512_ternarylogic_epi32::<0x96>(a, b, a));
+    show("_mm512_cmpgt_epi8_mask", _mm512_cmpgt_epi8_mask(a, b));
+    show("_mm512_maskz_compress_epi32", _mm512_maskz_compress_epi32(0x5a5a, a));
+}
+
 fn main() {
     let s = &mut 0x9E3779B97F4A7C15;
     for _ in 0..4 {
@@ -198,7 +208,12 @@ fn main() {
         call!(t_bmi1 "bmi1" __m128i, s);
         call!(t_avx2 "avx2" __m256i, s);
     }
+    if is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw") {
+        let v: [u64; 16] = std::array::from_fn(|_| random(s));
+        unsafe { t_avx512(v.as_ptr().cast::<__m512i>().read_unaligned(), v.as_ptr().add(8).cast::<__m512i>().read_unaligned()) }
+    }
     unsafe {
+        println!("{}", _rdtsc() != 0);
         let mut x = 0;
         let c = _addcarry_u64(1, u64::MAX, 5, &mut x);
         let mut y = 0;

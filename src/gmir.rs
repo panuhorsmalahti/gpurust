@@ -168,6 +168,8 @@ pub struct Module {
     pub data: Vec<Data>,
     /// Assembly that goes into an object file of its own.
     pub asm: String,
+    /// Rust source that goes into the same object file: calls to rare LLVM intrinsics.
+    pub shims: String,
     /// The rustc that assembles it, and the target to pass.
     pub assembler: Option<(std::path::PathBuf, String)>,
 }

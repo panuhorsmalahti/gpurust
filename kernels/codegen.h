@@ -77,6 +77,11 @@ struct Enc {
     }
     // SSE scalar op: pfx selects ss/sd
     HD void sse(u32 w, u32 o, u32 x, u32 base, i32 disp) { rm(w == 8 ? 0xF2 : 0xF3, 0, o, x, base, disp); }
+    // Stores a scalar float without touching the memory after it.
+    HD void fst(u32 w, u32 x, u32 base, i32 disp) {
+        if (w == 2) { rr(0x66, 0, 0x0F7E, x, RAX); st(RAX, 2, base, disp); } // movd eax, xmm
+        else sse(w, 0x0F11, x, base, disp);
+    }
 };
 
 HD void copy_bytes(Enc& e, u32 db, i32 dd, u32 sb, i32 sd, u32 n) {
@@ -406,7 +411,7 @@ HD void encode(Enc& e, const Op& o, u32 idx, const Frame& fr) {
     case OP_CALLP: e.rm(0, 0, 0xFF, 2, RSP, SLOT(o.a, o.aoff)); break;
     case OP_RETGET:
         if (w == 16) e.rm(0, 0, 0x0F11, o.cc, RSP, SLOT(o.dst, o.doff)); // movups
-        else if (o.f & F_FLOAT) e.sse(w, 0x0F11, o.cc, RSP, SLOT(o.dst, o.doff));
+        else if (o.f & F_FLOAT) e.fst(w, o.cc, RSP, SLOT(o.dst, o.doff));
         else e.st(o.cc ? RDX : RAX, w, RSP, SLOT(o.dst, o.doff));
         break;
     case OP_RETSET:
@@ -419,7 +424,7 @@ HD void encode(Enc& e, const Op& o, u32 idx, const Frame& fr) {
         if (o.f & F_STACK) {
             for (u32 i = 0; i < w; i += 8) { u32 ww = w > 8 ? 8 : w; e.ld(RAX, ww, false, RBP, (i32)(o.c + i)); e.st(RAX, ww, RSP, D + i); }
         } else if (o.f & F_FLOAT) {
-            if (w == 16) e.rm(0, 0, 0x0F11, o.cc, RSP, D); else e.sse(w, 0x0F11, o.cc, RSP, D);
+            if (w == 16) e.rm(0, 0, 0x0F11, o.cc, RSP, D); else e.fst(w, o.cc, RSP, D);
         } else e.st(o.cc, w, RSP, D);
         break;
     }

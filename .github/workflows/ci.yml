@@ -37,6 +37,9 @@ jobs:
       - name: gpurust and cargo gpurust commands
         if: always()
         run: bash tests/cli.sh
+      - name: A program that uses many popular crates
+        if: always()
+        run: bash tests/crates.sh
       - name: Show failure logs
         if: failure()
         run: tail -n 40 target/run-tests/*/gpu.log target/rt-opt/*/gpu.log || true
