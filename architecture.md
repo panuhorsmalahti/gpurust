@@ -251,17 +251,16 @@ Each milestone ends in a gate. If a gate fails, stop and reconsider rather than 
 ## 11. Testing
 
 **Final acceptance gate:** pass the tests in [`rust-lang/rust/tests`](https://github.com/rust-lang/rust/tree/main/tests). Suites that inspect another backend's internals, such as `codegen-llvm`, cannot apply to any non-LLVM backend. Every exclusion must be listed with a reason, and nothing may be skipped silently. 
-**Status on 2027-01-01, Linux, CPU mode:** 3,931 of 4,176 executable `tests/ui` tests pass (94.1%). Another 130 are skipped with a reason, and 74 cannot be judged because they also fail with LLVM under `tests/ui.py` and `-Cpanic=abort`. Tests that only check compiler errors are not counted: they never reach code generation.
+**Status on 2027-01-01, Linux, CPU mode:** 4,049 of 4,182 executable `tests/ui` tests pass (96.8%). Another 130 are skipped with a reason, and 68 cannot be judged because they also fail with LLVM under `tests/ui.py`. Tests that only check compiler errors are not counted: they never reach code generation.
 
 | Blocked by | Tests affected |
 |---|---:|
-| Unwinding | 134 |
-| SIMD: small vectors, shuffles, reductions and other operations | about 35 |
-| Inline assembly, `global_asm!`, naked functions | about 20 |
-| LTO | 13 |
+| SIMD: small vectors, shuffles, reductions and other operations | 48 |
+| LTO | 24 |
+| Inline assembly, `global_asm!`, naked functions | 19 |
 | Explicit tail calls | 10 |
+| Default implementations of externally implementable items | 9 |
 | Defining C-variadic functions | 7 |
-| Default implementations of externally implementable items | 5 |
 | Large values copied through the stack, causing overflow | 2 |
 
 `tests/ui.py` prints the current list, and `.github/workflows/ui.yml` runs it on eight machines in about two minutes.
@@ -297,7 +296,7 @@ Implementation comes before profiling and benchmarks, by decision. The M0 measur
 
 0. **Top priority: Linux support** (section 16). Next: test on a Linux machine with an NVIDIA GPU.
 1. Work through the `tests/ui` failures listed in section 11.
-2. Unwinding: landing pads with `.eh_frame` on Linux, then `.pdata`/`.xdata` on Windows, then drop the `-Cpanic=abort` requirement.
+2. Unwinding on Windows: `.pdata`/`.xdata` tables and landing pads, then drop the `-Cpanic=abort` requirement there. Linux is done.
 3. Fill the gaps in section 15, and build real crates through cargo.
 4. Register allocation, so values stop round-tripping through the stack.
 5. Move monomorphization to the GPU (M2).
@@ -309,6 +308,7 @@ Implementation comes before profiling and benchmarks, by decision. The M0 measur
 | `src/lower.rs` | CPU: monomorphized MIR to GMIR |
 | `src/gpu.rs` | Loads CUDA and NVRTC, runs the kernels |
 | `src/abi.rs` | CPU: assigns arguments to registers and stack slots, for Win64 and System V |
+| `src/eh.rs` | CPU: Linux unwind and exception tables, from the record offsets the GPU computes |
 | `src/coff.rs`, `src/elf.rs` | CPU: object file writers |
 | `kernels/codegen.h` | x86-64 encoder, shared by the GPU and the CPU reference |
 | `kernels/kernels.cu` | Frame layout, sizing, prefix sums, encoding |
@@ -317,7 +317,7 @@ Implementation comes before profiling and benchmarks, by decision. The M0 measur
 
 **Difference from section 5.3:** each GMIR record loads its inputs from the stack and stores its result, and branches have a fixed size. Records are therefore independent, and the GPU encodes one record **per lane** instead of one function per warp. The cost is slow generated code. Register allocation will bring back per-function work.
 
-**Not supported yet** (each reports a compile error): unwinding, locally defined thread-locals on Windows, general inline assembly, `f16`/`f128`, 128-bit float casts and atomics, defining C-variadic functions, weak linkage, most SIMD intrinsics, LTO, debug info. Unwind tables are not emitted either, so backtraces through generated code do not work.
+**Not supported yet** (each reports a compile error): unwinding on Windows, locally defined thread-locals on Windows, general inline assembly, `f16`/`f128`, 128-bit float casts and atomics, defining C-variadic functions, weak linkage, most SIMD intrinsics, LTO, debug info. Windows unwind tables are not emitted either, so backtraces through generated code do not work there.
 
 **Usage:** see [README.md](README.md). `gpurust` and `cargo gpurust` wrap `rustc` and `cargo` with the backend flags. `GPURUST_BACKEND` selects `gpu` (default), `cpu`, or `verify`, which runs both and requires identical output. `tests/run.sh` compares program behaviour with LLVM builds.
 

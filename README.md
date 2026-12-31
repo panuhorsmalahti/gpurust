@@ -85,7 +85,7 @@ The first compilation takes several seconds longer, because it builds the GPU ke
 | `GPURUST_STATS=1` | Print function, record and byte counts |
 | `GPURUST_NVRTC=<path>` | Use a different NVRTC DLL |
 
-`gpurust` passes `-Cpanic=abort` and the backend path to `rustc`, followed by your own arguments. `cargo gpurust` does the same for your crate and its dependencies, while build scripts and proc macros keep using LLVM.
+`gpurust` passes the backend path to `rustc` (and `-Cpanic=abort` on Windows), followed by your own arguments. `cargo gpurust` does the same for your crate and its dependencies, while build scripts and proc macros keep using LLVM.
 
 ### Tests
 
@@ -125,8 +125,8 @@ flowchart LR
 
 - **Only code generation runs on the GPU.** `rustc` still does the rest of the work on the CPU.
 - **Slow generated code.** There is no register allocation yet, so every value goes through the stack.
-- **No unwinding.** Programs must use `panic=abort`, and `catch_unwind` cannot catch panics.
-- **No debug info or unwind tables.** Debuggers and backtraces cannot follow the generated code.
+- **No unwinding on Windows.** Programs there must use `panic=abort`, and `catch_unwind` cannot catch panics. Linux supports both.
+- **No debug info.** Backtraces have no line numbers for generated code, and on Windows they cannot follow it at all.
 - **Missing language support.** Most inline assembly and SIMD, locally defined thread-locals on Windows, `f16`/`f128`, and LTO. Unsupported code gives a compile error.
 - **Windows and Linux on x86-64, NVIDIA only.** Only one GPU has been tested, on Windows. Linux programs are tested with the same encoder running on the CPU, not yet on a Linux machine with a GPU.
 
@@ -138,8 +138,9 @@ flowchart LR
 - [x] `gpurust` and `cargo gpurust` commands
 - [x] Linux code generation, tested in CI
 - [ ] Linux on a real NVIDIA GPU ([plan](architecture.md#16-platforms)), the current top priority
-- [ ] Rust's own `tests/ui` suite: 94% of the tests that run a program pass on Linux ([details](architecture.md#11-testing))
-- [ ] Unwinding, thread-locals, wider SIMD and inline assembly support
+- [ ] Rust's own `tests/ui` suite: 96% of the tests that run a program pass on Linux ([details](architecture.md#11-testing))
+- [x] Unwinding on Linux
+- [ ] Unwinding and thread-locals on Windows, wider SIMD and inline assembly support
 - [ ] Register allocation
 - [ ] Monomorphization on the GPU, and the first benchmarks against Cranelift
 - [ ] Lexing, parsing, macro expansion and name resolution on the GPU
