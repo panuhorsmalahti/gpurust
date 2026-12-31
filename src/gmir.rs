@@ -8,7 +8,7 @@ macro_rules! consts { ($t:ty; $($n:ident)*) => { consts!(@ $t, 0; $($n)*); };
 pub mod op {
     consts!(u8; NOP FUNC RET CONST COPY LOAD STORE LEA SYMADDR BIN OVF CMP UN EXT SELECT JMP BRZ BRNZ
         BREQ ARG CALL CALLP RETGET RETSET PARAM TRAP FBIN FCMP FSQRT I2F F2I F2F XCHG XADD CAS RMW
-        FENCE PAUSE SETAL COUNT);
+        FENCE PAUSE SETAL VEC COUNT);
 }
 pub mod bin {
     consts!(u8; ADD SUB MUL DIV REM AND OR XOR SHL SHR ROL ROR NAND MIN MAX);
@@ -29,6 +29,27 @@ pub const F_STACK: u8 = 8;
 /// How `SYMADDR` reaches its symbol.
 pub mod access {
     consts!(u8; DIRECT GOT TLS);
+}
+/// Bit positions in the `imm` of `VEC`.
+pub mod vec {
+    pub const PFX: u32 = 8;
+    pub const MAP: u32 = 10;
+    pub const RES: u32 = 12;
+    pub const COND: u32 = 16;
+    pub const AW: u32 = 20;
+    pub const BW: u32 = 23;
+    pub const HASIMM: u32 = 26;
+    pub const VEX: u32 = 27;
+    pub const W: u32 = 28;
+    pub const UNARY: u32 = 29;
+    pub const AGPR: u32 = 30;
+    pub const BGPR: u32 = 31;
+    pub const HASC: u32 = 32;
+    pub const LENS: u32 = 33;
+    pub const RES_GPR: i64 = 1;
+    pub const RES_FLAGS: i64 = 2;
+    pub const RES_ECX: i64 = 3;
+    pub const RES_XMM0: i64 = 4;
 }
 consts!(u32; REL_PC REL_CALL REL_GOT REL_TPOFF);
 

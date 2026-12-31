@@ -27,6 +27,7 @@ mod elf;
 mod gmir;
 mod gpu;
 mod lower;
+mod x86;
 
 use std::any::Any;
 

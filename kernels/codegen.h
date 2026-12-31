@@ -66,6 +66,15 @@ struct Enc {
     }
     HD void setcc(u32 c, u32 r) { rex(0, 0, r, r >= 4); b(0x0F); b(0x90 | c); b(0xC0 | (r & 7)); }
     HD void jcc(u32 c, i32 rel_) { b(0x0F); b(0x80 | c); d((u32)rel_); }
+    // Unaligned load (0F10) or store (0F11) of a whole 16 or 32-byte register, or a scalar.
+    HD void vmov(u32 w, u32 o, u32 x, u32 base, i32 disp) {
+        if (w == 32) {
+            b(0xC5); b(0xFC); b(o & 0xff); b(0x80 | (x << 3) | (base & 7));
+            if ((base & 7) == 4) b(0x24);
+            d((u32)disp);
+        } else if (w == 16) rm(0, 0, o, x, base, disp);
+        else sse(w, o, x, base, disp);
+    }
     // SSE scalar op: pfx selects ss/sd
     HD void sse(u32 w, u32 o, u32 x, u32 base, i32 disp) { rm(w == 8 ? 0xF2 : 0xF3, 0, o, x, base, disp); }
 };
@@ -534,9 +543,51 @@ HD void encode(Enc& e, const Op& o, u32 idx, const Frame& fr) {
         e.st(R11, w, RSP, SLOT(o.dst, o.doff));
         break;
     }
+    case OP_VEC: {
+        u64 v = (u64)o.imm;
+#define BIT(k) ((u32)(v >> (k)) & 1)
+        const u32 pfx = (v >> V_PFX) & 3, map = (v >> V_MAP) & 3, res = (v >> V_RES) & 7;
+        const u32 aw = 1u << ((v >> V_AW) & 7), bw = 1u << ((v >> V_BW) & 7);
+        const u32 ra = BIT(V_AGPR) ? (u32)RAX : 1u, rb = BIT(V_BGPR) ? (u32)RCX : 2u;
+        if (BIT(V_AGPR)) e.ld(RAX, aw, false, RSP, SLOT(o.a, o.aoff));
+        else e.vmov(aw, 0x0F10, 1, RSP, SLOT(o.a, o.aoff));
+        if (!BIT(V_UNARY)) {
+            if (BIT(V_BGPR)) e.ld(RCX, bw, false, RSP, SLOT(o.b, o.boff));
+            else e.vmov(bw, 0x0F10, 2, RSP, SLOT(o.b, o.boff));
+        }
+        if (BIT(V_HASC)) e.vmov(16, 0x0F10, 0, RSP, SLOT(o.c, 0));
+        if (BIT(V_LENS)) { e.ld(RAX, 4, false, RSP, SLOT(o.c, 0)); e.ld(RDX, 4, false, RSP, SLOT(o.c, 4)); }
+        const u32 reg = res == VR_GPR ? (u32)RAX : ra, rm = BIT(V_UNARY) ? ra : rb;
+        const bool ymm = aw == 32 || w == 32;
+        if (BIT(V_VEX)) {
+            // Instructions without a separate destination have no vvvv operand.
+            u32 vvvv = (BIT(V_UNARY) || res == VR_FLAGS) ? 0 : ra;
+            e.b(0xC4); e.b(0xE0 | map);
+            e.b((BIT(V_W) << 7) | ((~vvvv & 15) << 3) | (ymm ? 4 : 0) | pfx);
+        } else {
+            if (pfx) e.b(pfx == 1 ? 0x66 : pfx == 2 ? 0xF3 : 0xF2);
+            if (BIT(V_W)) e.b(0x48);
+            e.b(0x0F);
+            if (map > 1) e.b(map == 2 ? 0x38 : 0x3A);
+        }
+        e.b(o.cc);
+        e.b(0xC0 | (reg << 3) | rm);
+        if (BIT(V_HASIMM)) e.b((u32)v & 0xff);
+        const i32 D = SLOT(o.dst, o.doff);
+        if (res == VR_FLAGS) {
+            e.setcc((v >> V_COND) & 15, RAX);
+            e.ext(RAX, 1, false);
+            e.st(RAX, w, RSP, D);
+        } else if (res == VR_GPR) e.st(RAX, w, RSP, D);
+        else if (res == VR_ECX) e.st(RCX, w, RSP, D);
+        else e.vmov(w, 0x0F11, res == VR_XMM0 ? 0 : 1, RSP, D);
+        if (ymm) { e.b(0xC5); e.b(0xF8); e.b(0x77); } // vzeroupper
+#undef BIT
+        break;
+    }
     case OP_SETAL: e.b(0xB8); e.d(o.c); break;
     case OP_PAUSE: e.b(0xF3); e.b(0x90); break;
-    case OP_FENCE: e.b(0x0F); e.b(0xAE); e.b(0xF0); break;
+    case OP_FENCE: e.b(0x0F); e.b(0xAE); e.b(o.cc ? o.cc : 0xF0); break;
     default: break;
     }
 #undef SLOT

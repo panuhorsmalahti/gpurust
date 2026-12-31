@@ -59,6 +59,7 @@ enum OpCode : u8 {
     OP_FENCE,
     OP_PAUSE,
     OP_SETAL,     // eax = c: xmm registers used by a System V variadic call
+    OP_VEC,       // dst:w = vector instruction with opcode cc on a, b and (c, 0) ; imm = VecBits
     OP__COUNT
 };
 
@@ -70,6 +71,20 @@ enum FBinKind : u8 { FB_ADD, FB_SUB, FB_MUL, FB_DIV };
 enum OpFlags : u8 { F_SIGNED = 1, F_BIMM = 2, F_FLOAT = 4, F_STACK = 8 };
 enum SymAccess : u8 { S_DIRECT, S_GOT, S_TLS };
 enum RelKind : u8 { REL_PC, REL_CALL, REL_GOT, REL_TPOFF };
+
+// Fields of OP_VEC's imm. Operands: a in xmm1 or rax, b in xmm2 or rcx, c in xmm0.
+enum VecBits : u32 {
+    V_IMM = 0,        // 8 bits: immediate operand
+    V_PFX = 8,        // 2 bits: 0, 66, F3, F2
+    V_MAP = 10,       // 2 bits: 1 = 0F, 2 = 0F38, 3 = 0F3A
+    V_RES = 12,       // 3 bits: VecResult
+    V_COND = 16,      // 4 bits: condition code of VR_FLAGS
+    V_AW = 20,        // 3 bits: log2 of the size of a
+    V_BW = 23,        // 3 bits: log2 of the size of b
+    V_HASIMM = 26, V_VEX, V_W, V_UNARY, V_AGPR, V_BGPR, V_HASC,
+    V_LENS            // c holds the two string lengths for eax and edx
+};
+enum VecResult : u8 { VR_A, VR_GPR, VR_FLAGS, VR_ECX, VR_XMM0 };
 
 struct Op {
     u8 op, w, f, cc;

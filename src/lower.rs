@@ -1379,10 +1379,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 },
                 InstanceKind::LlvmIntrinsic(_) => {
                     let name = self.tcx.symbol_name(inst).name;
-                    if name != "llvm.x86.sse2.pause" {
-                        return self.unsup(&format!("the LLVM intrinsic `{name}`"));
-                    }
-                    self.op(Op { op: op::PAUSE, ..Default::default() });
+                    self.llvm_intrinsic(name, args, dest);
                     let l = self.block(target.unwrap());
                     return self.jmp(l);
                 }
@@ -2423,6 +2420,165 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             _ => self.atomic(name, d, &v),
         }
         None
+    }
+
+    /// Value of an operand that LLVM requires to be an immediate. Without optimizations it can come
+    /// from a local that is assigned once, from a cast constant.
+    fn immediate(&mut self, o: &Operand<'tcx>) -> Option<i64> {
+        let ty = self.mono(o.ty(self.mir, self.tcx));
+        match o {
+            Operand::Constant(c) => {
+                let c = self.mono(c.const_).eval(self.tcx, env(), self.span).ok()?;
+                let bits = c.try_to_scalar_int()?.to_bits_unchecked();
+                let sh = 128 - 8 * self.layout(ty).size.bytes() as u32;
+                Some(if is_signed(ty) { ((bits << sh) as i128 >> sh) as i64 } else { bits as i64 })
+            }
+            Operand::Copy(p) | Operand::Move(p) => {
+                let l = p.as_local()?;
+                let mut defs = self.mir.basic_blocks.iter().flat_map(|b| &b.statements).filter_map(|s| match &s.kind {
+                    StatementKind::Assign(a) if a.0.as_local() == Some(l) => Some(&a.1),
+                    _ => None,
+                });
+                let (Some(Rvalue::Use(from, ..) | Rvalue::Cast(CastKind::IntToInt, from, _)), None) = (defs.next(), defs.next()) else { return None };
+                self.immediate(from)
+            }
+            _ => None,
+        }
+    }
+
+    /// The intrinsics behind `core::arch`, which are declared as `extern "unadjusted"` functions.
+    fn llvm_intrinsic(&mut self, name: &str, args: &[Spanned<Operand<'tcx>>], dest: mir::Place<'tcx>) {
+        let v: Vec<V<'tcx>> = args.iter().map(|a| self.operand(&a.node)).collect();
+        let d = self.place(dest);
+        let base = crate::x86::base_name(name);
+        let lane = |fx: &mut Self, v: V<'tcx>, i: u64| {
+            let (_, t) = v.layout.ty.simd_size_and_type(fx.tcx);
+            let w = fx.layout(t).size.bytes();
+            (fx.part(v, i * w, w), w)
+        };
+        match base {
+            "pause" => return self.op(Op { op: op::PAUSE, ..Default::default() }),
+            "lfence" => return self.op(Op { op: op::FENCE, cc: 0xE8, ..Default::default() }),
+            "mfence" => return self.op(Op { op: op::FENCE, cc: 0xF0, ..Default::default() }),
+            "sfence" => return self.op(Op { op: op::FENCE, cc: 0xF8, ..Default::default() }),
+            // Registers never hold vectors between records, and prefetching is only a hint.
+            "vzeroupper" | "vzeroall" | "llvm.prefetch.p0" => return,
+            "ldu.dq" => {
+                let p = self.scalar(v[0]);
+                return self.write(d, V { k: Kind::Mem(Place { base: Base::Ptr(p), off: 0, meta: None, layout: d.layout }), layout: d.layout });
+            }
+            "maskmov.dqu" => {
+                let p = self.scalar(v[2]);
+                for i in 0..16 {
+                    let ((x, _), (m, _)) = (lane(self, v[0], i), lane(self, v[1], i));
+                    let c = self.bin(bin::SHR, 1, false, m, Rhs::I(7));
+                    self.when(c, 1, |fx| fx.store(p, i as i64, x, 1));
+                }
+                return;
+            }
+            "addcarry.32" | "addcarry.64" | "subborrow.32" | "subborrow.64" => {
+                let w = v[1].layout.size.bytes();
+                let k = if base.starts_with("add") { bin::ADD } else { bin::SUB };
+                let c = self.scalar(v[0]);
+                let c = self.cmp(cmp::NE, 1, false, c, Rhs::I(0));
+                let c = self.ext(c, 1, w, false);
+                let cv = self.stack(v[1].layout);
+                self.write_s(cv, c);
+                let cv = self.read(cv);
+                let x = self.scalar(v[1]);
+                let (r, f) = self.overflowing(k, w, false, x, v[2]);
+                let (r, g) = self.overflowing(k, w, false, r, cv);
+                let f = self.bin(bin::OR, 1, false, f, Rhs::S(g));
+                let (carry, sum) = (self.field(d, 0), self.field(d, 1));
+                self.write_s(carry, f);
+                return self.write_s(sum, r);
+            }
+            _ => {}
+        }
+        if let Some((_, k)) = base.split_once("comi") && let Some((k, _)) = k.split_once('.') {
+            let k = match k { "eq" => cmp::EQ, "neq" => cmp::NE, "lt" => cmp::LT, "le" => cmp::LE, "gt" => cmp::GT, _ => cmp::GE };
+            let ((x, w), (y, _)) = (lane(self, v[0], 0), lane(self, v[1], 0));
+            let t = self.tmp(1);
+            self.op(Op { op: op::FCMP, w: w as u8, cc: k, dst: t.0, a: x.0, aoff: x.1, b: y.0, boff: y.1, ..Default::default() });
+            let t = self.ext(t, 1, 4, false);
+            return self.write_s(d, t);
+        }
+        if base.starts_with("gather.") {
+            // Lanes whose mask has the sign bit set are loaded from `slice + offset * scale`.
+            let Some(scale) = self.immediate(&args[4].node) else { return self.unsup("a gather with a variable scale") };
+            let (src, out) = (v[0], self.stack(d.layout));
+            self.write(out, src);
+            let (p, n) = (self.scalar(v[1]), d.layout.ty.simd_size_and_type(self.tcx).0);
+            // `gather.q.d` has only two offsets for four lanes; the rest become zero.
+            let have = n.min(v[2].layout.ty.simd_size_and_type(self.tcx).0);
+            let w = d.layout.size.bytes() / n;
+            let Base::Slot(o) = out.base else { unreachable!() };
+            for i in 0..n {
+                let to = (o, (i * w) as u32);
+                if i >= have {
+                    let z = self.konst(0, w);
+                    self.copy(to, z, w);
+                    continue;
+                }
+                let ((m, _), (x, ow)) = (lane(self, v[3], i), lane(self, v[2], i));
+                let c = self.bin(bin::SHR, w, false, m, Rhs::I(8 * w as i64 - 1));
+                self.when(c, w, |fx| {
+                    let x = fx.ext(x, ow, 8, true);
+                    let x = fx.bin(bin::MUL, 8, false, x, Rhs::I(scale));
+                    let q = fx.bin(bin::ADD, 8, false, p, Rhs::S(x));
+                    let x = fx.load(q, 0, w);
+                    fx.copy(to, x, w);
+                });
+            }
+            let r = self.read(out);
+            return self.write(d, r);
+        }
+        let Some(insn) = crate::x86::lookup(name) else { return self.unsup(&format!("the LLVM intrinsic `{name}`")) };
+        let has = |b: u32| insn.bits >> b & 1 == 1;
+        let mut imm = insn.bits;
+        if has(vec::HASIMM) {
+            let Some(i) = self.immediate(&args.last().unwrap().node) else {
+                return self.unsup(&format!("a variable immediate for `{name}`"));
+            };
+            imm |= i & 0xff;
+            // The comparisons above 7 exist only in AVX.
+            if base.starts_with("cmp.") && i & 0xff > 7 {
+                imm |= 1 << vec::VEX;
+            }
+        }
+        // String instructions take a length after each operand.
+        let lens = has(vec::LENS);
+        let (mut a, mut b) = (v[0], if has(vec::UNARY) { None } else { Some(v[if lens { 2 } else { 1 }]) });
+        if insn.swap {
+            (a, b) = (b.unwrap(), Some(a));
+        }
+        let w = d.layout.size.bytes();
+        let (aw, bw) = (a.layout.size.bytes(), b.map_or(0, |b| b.layout.size.bytes()));
+        if w == 32 || aw == 32 {
+            imm |= 1 << vec::VEX;
+        }
+        if w > 32 || aw > 32 {
+            return self.unsup(&format!("the LLVM intrinsic `{name}`"));
+        }
+        imm |= (aw.ilog2() as i64) << vec::AW | (bw.max(1).ilog2() as i64) << vec::BW;
+        let x = self.part(a, 0, aw);
+        let y = b.map_or((0, 0), |b| self.part(b, 0, bw));
+        let mut c = 0;
+        if has(vec::HASC) {
+            let s = self.part(v[2], 0, 16);
+            c = self.tmp(16).0;
+            self.copy((c, 0), s, 16);
+        } else if lens {
+            c = self.tmp(8).0;
+            for (i, k) in [1, 3].into_iter().enumerate() {
+                let s = self.scalar(v[k]);
+                self.copy((c, 4 * i as u32), s, 4);
+            }
+        }
+        let t = (self.slot(w, w), 0);
+        self.op(Op { op: op::VEC, w: w as u8, cc: insn.opcode, dst: t.0, a: x.0, aoff: x.1, b: y.0, boff: y.1, c, imm, ..Default::default() });
+        let r = self.val(t, d.layout);
+        self.write(d, r);
     }
 
     /// Integer and pointer intrinsics, also used for the lanes of vectors.
