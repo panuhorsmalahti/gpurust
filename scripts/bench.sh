@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Times debug builds of tests/crates: LLVM, Cranelift and this backend, on the GPU and on the CPU.
-# Usage: scripts/bench.sh [rounds]. Cranelift takes part if its rustup component is installed.
+# Times builds of tests/crates: LLVM, Cranelift and this backend, on the GPU and on the CPU.
+# Usage: [FLAGS=--release] scripts/bench.sh [rounds]. Cranelift takes part if its rustup component is installed.
 cd "$(dirname "$0")/.." || exit 1
 cargo build --release 2>/dev/null || exit 1
 export PATH="$PWD/target/release:$PATH" CARGO_INCREMENTAL=0 OUT=$PWD/target/bench
@@ -15,7 +15,7 @@ build() { # backend, log
   local cargo=(cargo); [[ $1 = gpu || $1 = cpu ]] && cargo=(cargo gpurust)
   # An explicit target keeps build scripts and proc macros on LLVM for all backends.
   RUSTUP_TOOLCHAIN=$TOOLCHAIN RUSTFLAGS=$flags GPURUST_BACKEND=$1 CARGO_TARGET_DIR=$OUT/$1 \
-    "${cargo[@]}" build --manifest-path tests/crates/Cargo.toml --locked --target "$TARGET" >"$OUT/$1.log" 2>&1 || { tail "$OUT/$1.log"; exit 1; }
+    "${cargo[@]}" build --manifest-path tests/crates/Cargo.toml --locked --target "$TARGET" $FLAGS >"$OUT/$1.log" 2>&1 || { tail "$OUT/$1.log"; exit 1; }
 }
 ms() { local s=$(date +%s%N); "$@"; echo $((($(date +%s%N) - s) / 1000000)); }
 
