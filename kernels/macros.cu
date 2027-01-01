@@ -42,19 +42,20 @@ extern "C" __global__ void r_macros(const u8* s, const Word* w, u32 n, const u32
     Rounds r; r.w = w; r.n = n; r.s = s;
     out[at[i]] = r.macro(i);
 }
-extern "C" __global__ void r_find(const u8* s, const Word* w, u32 n, const u32* depth, u32 from, const Macro* macros, u32 count, u32* rules, u32* is) {
+extern "C" __global__ void r_find(const u8* s, const Word* w, u32 n, const u32* depth, u32 from, const Crate* crates, u32 crate_count, const Macro* macros, u32 count,
+                                  u32* rules, u32* is) {
     const u32 i = self();
     if (i >= n) return;
-    Rounds r; r.w = w; r.n = n; r.s = s;
+    Rounds r; r.w = w; r.n = n; r.s = s; r.crates = crates; r.crate_count = crate_count;
     const u32 k = !depth[i] && i >= from ? r.call(i) : NONE;
     rules[i] = k != NONE ? r.find(i, k, macros, count) : NONE;
     is[i] = rules[i] != NONE;
 }
-extern "C" __global__ void r_calls(const Word* w, const u32* rules, u32 n, const u32* at, u32 edition, Call* calls) {
+extern "C" __global__ void r_calls(const Word* w, const u32* rules, u32 n, const u32* at, const Crate* crates, u32 crate_count, Call* calls) {
     const u32 i = self();
     if (i >= n || at[i] == at[i + 1]) return;
-    Rounds r; r.w = w; r.n = n; r.s = nullptr;
-    calls[at[i]] = {rules[i], r.call(i) + 2, edition, i};
+    Rounds r; r.w = w; r.n = n; r.s = nullptr; r.crates = crates; r.crate_count = crate_count;
+    calls[at[i]] = {rules[i], r.call(i) + 2, crates[r.crate_of(rules[i])].edition, i};
 }
 extern "C" __global__ void r_rooms(const Word* w, const Call* calls, u32 count, u32* room) {
     const u32 k = self();

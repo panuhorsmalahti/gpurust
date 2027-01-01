@@ -16,7 +16,7 @@ static MACROS: Program = Program {
 unsafe extern "C" {
     fn cpu_desugar(words: *const Word, n: u32, out: *mut Word, room: u32) -> u32;
     fn cpu_cfg(s: *const u8, words: *const Word, n: u32, from: u32, set: *const u8, set_size: u32, out: *mut Word, left: *mut u32) -> u32;
-    fn cpu_round(s: *const u8, words: *const Word, n: u32, from: u32, edition: u32, out: *mut Word, room: u32, calls: *mut Expansion, count: *mut u32) -> u32;
+    fn cpu_round(s: *const u8, words: *const Word, n: u32, from: u32, crates: *const Crate, crate_count: u32, out: *mut Word, room: u32, calls: *mut Expansion, count: *mut u32) -> u32;
     fn cpu_expand(s: *const u8, words: *const Word, n: u32, call: *const Call, out: *mut Word, room: u32, outcome: *mut u32) -> u32;
 }
 
@@ -44,14 +44,21 @@ pub fn cfg_cpu(text: &Text, words: &[Word], from: u32, set: &[u8]) -> (Vec<Word>
 #[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
 pub struct Expansion { pub start: u32, pub args: u32, pub rules: u32, pub outcome: u32, pub size: u32 }
 
+/// The part of the text that is a crate: where it starts, which is with its name, its edition, and the size of its name. The first is the standard library, and the last is the
+/// one that is expanded.
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug)]
+pub struct Crate { pub start: u32, pub edition: u32, pub name_size: u32 }
+
 /// Replaces all calls from word `from` on whose macro is known and that are not inside of others.
-pub fn round_cpu(text: &Text, words: &[Word], from: u32, edition: u32) -> (Vec<Word>, Vec<Expansion>) {
+pub fn round_cpu(text: &Text, words: &[Word], from: u32, crates: &[Crate]) -> (Vec<Word>, Vec<Expansion>) {
     let (mut out, mut calls) = (vec![], vec![Expansion::default(); words.len()]);
     let mut count = 0;
     // Once for the size
     for _ in 0..2 {
         let n = unsafe {
-            cpu_round(text.bytes.as_ptr(), words.as_ptr(), words.len() as u32, from, edition, out.as_mut_ptr(), out.len() as u32, calls.as_mut_ptr(), &mut count)
+            let (c, n) = (crates.as_ptr(), crates.len() as u32);
+            cpu_round(text.bytes.as_ptr(), words.as_ptr(), words.len() as u32, from, c, n, out.as_mut_ptr(), out.len() as u32, calls.as_mut_ptr(), &mut count)
         };
         out.resize(n as usize, Word::default());
     }
@@ -158,7 +165,7 @@ impl GpuMacros {
     }
 
     /// Same as `round_cpu`
-    pub fn round(&self, text: &Text, words: &[Word], from: u32, edition: u32) -> R<(Vec<Word>, Vec<Expansion>)> {
+    pub fn round(&self, text: &Text, words: &[Word], from: u32, crates: &[Crate]) -> R<(Vec<Word>, Vec<Expansion>)> {
         let g = &self.0;
         g.start()?;
         let n = words.len();
@@ -173,12 +180,14 @@ impl GpuMacros {
         let count = total(is, n)?;
         let macros = g.alloc(20 * count.max(1))?;
         g.run("r_macros", n, &[s, w, len, is, macros])?;
+        let crate_list = g.alloc(size_of_val(crates))?;
+        g.upload(crate_list, crates)?;
         let (rules, is) = (g.alloc(4 * n)?, g.zeros(n + 1)?);
-        g.run("r_find", n, &[s, w, len, depth, from as u64, macros, count as u64, rules, is])?;
+        g.run("r_find", n, &[s, w, len, depth, from as u64, crate_list, crates.len() as u64, macros, count as u64, rules, is])?;
         let count = total(is, n)?;
         if count == 0 { return Ok((words.to_vec(), vec![])) }
         let calls = g.alloc(count * size_of::<Call>())?;
-        g.run("r_calls", n, &[w, rules, len, is, edition as u64, calls])?;
+        g.run("r_calls", n, &[w, rules, len, is, crate_list, crates.len() as u64, calls])?;
 
         let found_at = g.zeros(count + 1)?;
         g.run("r_rooms", count, &[w, calls, count as u64, found_at])?;
@@ -223,6 +232,49 @@ impl GpuMacros {
     }
 }
 
+/// Adds a file to the text. Returns where it starts, and its words with their places in the text, but partners in the file.
+pub fn append(text: &mut Text, file: &str, read: impl Fn(&str) -> Vec<Word>) -> (u32, Vec<Word>) {
+    let base = text.bytes.len() as u32;
+    text.starts.push(base);
+    text.bytes.extend(file.as_bytes());
+    text.bytes.push(END_BYTE);
+    (base, read(file).iter().map(|w| Word { start: w.start + base, end: w.end + base, ..*w }).collect())
+}
+
+/// The macros that other crates can use, each like a file of its own, for words that come after `at` others
+pub fn exported(text: &Text, words: &[Word], from: usize, at: usize) -> Vec<Word> {
+    let is = |i: usize, t: &str| words.get(i).is_some_and(|w| &text.bytes[w.start as usize..w.end as usize] == t.as_bytes());
+    let code = |i: usize| words.get(i).map_or(0, |w| w.code);
+    let (mut out, mut i) = (vec![], from);
+    while i < words.len() {
+        let open = match () {
+            _ if is(i, "macro_rules") && code(i + 1) == '!' as u32 => i + 3,
+            _ if code(i) == '!' as u32 && i > from && code(i - 1) != '#' as u32 => i + 1, // a call that is left
+            _ => { i += 1; continue }
+        };
+        let last = words.get(open).map_or(u32::MAX, |w| w.partner);
+        if last == u32::MAX || (last as usize) < open { i += 1; continue } // or the type !, before a closing bracket
+        let (mut start, mut public) = (i, false);
+        while open == i + 3 && start > from + 1 && code(start - 1) == ']' as u32 {
+            let k = words[start - 1].partner as usize;
+            if k <= from || code(k - 1) != '#' as u32 { break }
+            public |= is(k + 1, "macro_export");
+            start = k - 1;
+        }
+        if public {
+            let here = (at + out.len()) as u32;
+            out.extend(words[start..=last as usize].iter().map(|w| Word { partner: if w.partner == u32::MAX { w.partner } else { w.partner - start as u32 + here }, ..*w }));
+            out.push(Word { start: words[last as usize].end, end: words[last as usize].end, code: END, partner: u32::MAX });
+        }
+        i = last as usize + 1;
+    }
+    out
+}
+/// The code of the word at the end of a file
+pub const END: u32 = 255;
+/// The code of the invisible bracket before what a macro became (`G_RESULT`)
+const RESULT: u32 = 424;
+
 /// The files of a program: `mod name;` becomes the contents of its file, in brackets.
 pub struct Modules {
     /// For brackets around files, which have the start of their text: where their modules are, and the file itself
@@ -245,19 +297,32 @@ impl Modules {
         let source = |text: &Text, i: usize| String::from_utf8_lossy(&text.bytes[words[i].start as usize..words[i].end as usize]).into_owned();
         let opens = |c: u32| [b'(', b'[', b'{'].contains(&(c as u8)) && c < 128;
         let mut around = vec![(words.len(), self.files[&u32::MAX].clone())]; // where it ends, and as in `files`
-        let mut new: Vec<(usize, Vec<Word>)> = vec![];
+        let mut new: Vec<(std::ops::Range<usize>, Vec<Word>)> = vec![]; // what replaces these words
         let mut i = from;
         while i < words.len() {
             while around.len() > 1 && around.last().unwrap().0 <= i { around.pop(); }
             let w = words[i];
             // The arguments of calls and the rules of macros are not part of the program yet.
+            let include = i >= 2 && code(i - 1) == '!' as u32 && source(text, i - 2) == "include" && opens(w.code) && w.partner as usize == i + 2;
+            if include && source(text, i + 1).starts_with('"') {
+                let p = around.last().unwrap().1.1.join(source(text, i + 1).trim_matches('"'));
+                match std::fs::read_to_string(&p) {
+                    Ok(t) => {
+                        let parent = p.parent().unwrap().to_path_buf();
+                        let all = self.splice(text, &t, (parent.clone(), parent), [RESULT, RESULT + 1], &read);
+                        new.push((i - 2..i + 3 + (code(i + 3) == ';' as u32) as usize, all));
+                    }
+                    Err(_) if !self.missing.contains(&p) => self.missing.push(p),
+                    Err(_) => (),
+                }
+            }
             if opens(w.code) && w.partner != u32::MAX && i >= 2 && (code(i - 1) == '!' as u32 && code(i - 2) != '#' as u32 || i >= 3 && code(i - 2) == '!' as u32 && source(text, i - 3) == "macro_rules") {
                 i = w.partner as usize + 1;
                 continue;
             }
-            if w.code == '{' as u32 && w.partner != u32::MAX {
+            if (w.code == '{' as u32 || w.code == RESULT) && w.partner != u32::MAX {
                 if let Some(f) = self.files.get(&w.start).filter(|_| w.start == w.end) { around.push((w.partner as usize, f.clone())) }
-                else if i >= 2 && source(text, i - 2) == "mod" {
+                else if w.code != RESULT && i >= 2 && source(text, i - 2) == "mod" {
                     let (dir, file) = around.last().unwrap().1.clone();
                     around.push((w.partner as usize, (dir.join(source(text, i - 1).trim_start_matches("r#")), file)));
                 }
@@ -284,39 +349,41 @@ impl Modules {
                     i += 1;
                     continue;
                 };
-                let t = t.trim_start_matches('\u{feff}').replace("\r\n", "\n");
-                let (base, parent) = (text.bytes.len() as u32, found.parent().unwrap().to_path_buf());
+                let parent = found.parent().unwrap().to_path_buf();
                 let inside = if path.is_some() || found.ends_with("mod.rs") { parent.clone() } else { dir.join(&name) };
-                self.files.insert(base, (inside, parent));
-                text.starts.push(base);
-                text.bytes.extend(t.as_bytes());
-                text.bytes.push(END_BYTE);
-                let mut list = read(&t);
-                list.pop(); // the end of the file
-                let n = list.len() as u32;
-                let mut all = vec![Word { start: base, end: base, code: '{' as u32, partner: n + 1 }];
-                let inner = |p: u32| if p == u32::MAX { p } else { p + 1 };
-                all.extend(list.iter().map(|w| Word { start: w.start + base, end: w.end + base, code: w.code, partner: inner(w.partner) }));
-                let end = text.bytes.len() as u32 - 1;
-                all.push(Word { start: end, end, code: '}' as u32, partner: 0 });
-                new.push((i, all));
+                let all = self.splice(text, &t, (inside, parent), ['{' as u32, '}' as u32], &read);
+                new.push((i..i + 1, all));
             }
             i += 1;
         }
         if new.is_empty() { return 0 }
-        let mut at = Vec::with_capacity(words.len());
-        let (mut shift, mut next) = (0, new.iter().peekable());
+        let (mut at, mut count) = (Vec::with_capacity(words.len()), 0);
+        let (mut next, mut skip) = (new.iter().peekable(), 0);
         for i in 0..words.len() {
-            at.push(i as u32 + shift);
-            if let Some((_, a)) = next.next_if(|n| n.0 == i) { shift += a.len() as u32 - 1 }
+            at.push(count);
+            if let Some((r, a)) = next.next_if(|n| n.0.start == i) { count += a.len() as u32; skip = r.end }
+            count += (i >= skip) as u32;
         }
-        let (mut out, mut next) = (Vec::with_capacity(words.len() + shift as usize), new.iter().peekable());
+        let (mut out, mut next, mut skip) = (Vec::with_capacity(count as usize), new.iter().peekable(), 0);
         let moved = |w: &Word, by: &dyn Fn(u32) -> u32| Word { partner: if w.partner == u32::MAX { w.partner } else { by(w.partner) }, ..*w };
         for (i, w) in words.iter().enumerate() {
-            if let Some((_, a)) = next.next_if(|n| n.0 == i) { out.extend(a.iter().map(|w| moved(w, &|p| p + at[i]))) }
-            else { out.push(moved(w, &|p| at[p as usize])) }
+            if let Some((r, a)) = next.next_if(|n| n.0.start == i) { out.extend(a.iter().map(|w| moved(w, &|p| p + at[i]))); skip = r.end }
+            if i >= skip { out.push(moved(w, &|p| at[p as usize])) }
         }
         *words = out;
         new.len()
+    }
+
+    /// The words of a file, in brackets. dirs: as in `files`
+    fn splice(&mut self, text: &mut Text, t: &str, dirs: (PathBuf, PathBuf), brackets: [u32; 2], read: impl Fn(&str) -> Vec<Word>) -> Vec<Word> {
+        let t = t.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+        let (base, mut list) = append(text, &t, read);
+        self.files.insert(base, dirs);
+        list.pop(); // the end of the file
+        let mut all = vec![Word { start: base, end: base, code: brackets[0], partner: list.len() as u32 + 1 }];
+        all.extend(list.iter().map(|w| Word { partner: if w.partner == u32::MAX { w.partner } else { w.partner + 1 }, ..*w }));
+        let end = text.bytes.len() as u32 - 1;
+        all.push(Word { start: end, end, code: brackets[1], partner: 0 });
+        all
     }
 }

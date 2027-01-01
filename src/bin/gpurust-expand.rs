@@ -1,13 +1,16 @@
 //! `gpurust-expand [--cpu] [--all-known] [--rounds] <trace> <files and folders>`: expands macro calls and compares the results with those of rustc.
 //! With `--all-known`, it fails if it leaves any of them to rustc.
 //! With `--rounds`, the first file is a program. Everything that rustc expanded in it has to be expanded here, and nothing else.
+//! `MISSING` is how many calls it may miss.
+//! `gpurust-expand [--cpu] --crate <folder>/<name> <standard library>` does the same for a crate, with the macros of those that it needs.
+//! The folder has the output, arguments and `cfg` of every rustc as .json, .args and .cfg files.
 //! The environment variable `CFG` has the lines of `rustc --print cfg`.
 //! The trace is the output of `rustc -Ztrace-macros --error-format=json`. The files have the definitions of the macros.
 #![feature(rustc_private)]
 // The library and this program must share one copy of the compiler.
 extern crate rustc_driver;
 use rustc_codegen_gpu::{lexer::*, macros::*};
-use std::path::{Path, PathBuf};
+use std::{collections::HashMap, path::{Path, PathBuf}};
 
 fn find(p: &Path, list: &mut Vec<PathBuf>) {
     if p.is_dir() {
@@ -58,18 +61,87 @@ fn words(text: &Text) -> Vec<Word> {
     desugar_cpu(&items_cpu(text, &tokens, &brackets_cpu(&tokens, text.starts.len())).0)
 }
 
-/// Expands all calls of a program, and those in the results, and compares them with everything that rustc expanded.
-fn rounds(trace: &str, mut files: Vec<PathBuf>, cpu: bool, edition: u32) -> ! {
-    // The program goes last, so that it can use the macros of the others.
-    files.rotate_left(1);
-    let mut modules = Modules::new(files.last().unwrap());
-    let texts: Vec<String> = files.iter().filter_map(|p| read(p)).collect();
-    let mut text = Text::new(&texts.iter().map(|t| &t[..]).collect::<Vec<_>>());
-    let mut now = words(&text);
-    let begin = *text.starts.last().unwrap();
-    let gpu = (!cpu).then(|| GpuMacros::new().unwrap_or_else(|e| { eprintln!("gpurust-expand: {e}"); std::process::exit(1) }));
-    let concat = |text: &Text, w: &[Word]| w.iter().filter(|w| w.code < 400).map(|w| token_text(text, w)).collect::<String>();
+fn fail(e: impl std::fmt::Display) -> ! { eprintln!("gpurust-expand: {e}"); std::process::exit(1) }
 
+fn concat(text: &Text, w: &[Word]) -> String { w.iter().filter(|w| w.code < 400).map(|w| token_text(text, w)).collect() }
+
+/// A crate to expand
+struct Source { name: String, root: PathBuf, edition: u32, set: Vec<u8> }
+
+#[derive(Default)]
+struct Counts { files: usize, calls: usize, rounds: usize, left: usize }
+
+/// The macros of other crates, and then the crate that is expanded
+struct World { text: Text, words: Vec<Word>, crates: Vec<Crate>, gpu: Option<GpuMacros> }
+
+impl World {
+    fn new(library: &[PathBuf], cpu: bool) -> World {
+        let texts: Vec<String> = library.iter().filter_map(|p| read(p)).collect();
+        let text = Text::new(&texts.iter().map(|t| &t[..]).collect::<Vec<_>>());
+        let words = if texts.is_empty() { vec![] } else { words(&text) };
+        World { text, words, crates: vec![Crate { start: 0, edition: 2024, name_size: 0 }], gpu: (!cpu).then(|| GpuMacros::new().unwrap_or_else(|e| fail(e))) }
+    }
+
+    /// Expands all calls of a crate, and those in the results. Returns where its words start. `expanded` gets every call and its result.
+    fn expand(&mut self, source: &Source, mut expanded: impl FnMut(String, String)) -> (usize, Counts) {
+        let show = std::env::var_os("SHOW_LEFT").is_some();
+        let mut modules = Modules::new(&source.root);
+        let from = self.words.len();
+        let (start, _) = append(&mut self.text, &source.name, |_| vec![]);
+        let (_, file) = append(&mut self.text, &read(&source.root).unwrap_or_else(|| fail(format!("{} is missing", source.root.display()))), |t| words(&Text::new(&[t])));
+        self.words.extend(file.iter().map(|w| Word { partner: if w.partner == u32::MAX { w.partner } else { w.partner + from as u32 }, ..*w }));
+        self.crates.push(Crate { start, edition: source.edition, name_size: source.name.len() as u32 });
+        let mut n = Counts { files: 1, ..Default::default() };
+        let mut conditions = 0;
+        while n.rounds < 128 {
+            // Calls wait until all files are there.
+            let (kept, unclear) = cfg_cpu(&self.text, &self.words, from as u32, &source.set);
+            if let Some(g) = &self.gpu {
+                if g.cfg(&self.text, &self.words, from as u32, &source.set).unwrap_or_else(|e| fail(e)) != (kept.clone(), unclear) { fail("DIFFERENT conditions on the GPU") }
+            }
+            self.words = kept;
+            conditions = conditions.max(unclear);
+            let loaded = modules.load(&mut self.text, &mut self.words, from, |t| words(&Text::new(&[t])));
+            n.files += loaded;
+            if loaded > 0 { continue }
+            let (next, calls) = round_cpu(&self.text, &self.words, from as u32, &self.crates);
+            if let Some(g) = &self.gpu {
+                if g.round(&self.text, &self.words, from as u32, &self.crates).unwrap_or_else(|e| fail(e)) != (next.clone(), calls.clone()) { fail("DIFFERENT on the GPU") }
+            }
+            if calls.is_empty() { break }
+            let mut shift = 0;
+            for c in &calls {
+                let (args, last) = (c.args as usize, self.words[c.args as usize].partner as usize);
+                if c.outcome != 0 {
+                    n.left += 1;
+                    if show { println!("left, {}: {}", c.outcome, concat(&self.text, &self.words[c.start as usize..=last]).chars().take(200).collect::<String>()) }
+                    continue;
+                }
+                let at = (c.start as i64 + shift) as usize + 1;
+                shift += c.size as i64 + 2 - (last as i64 - c.start as i64 + 1);
+                let key = format!("{}!{{{}}}", token_text(&self.text, &self.words[args - 2]), concat(&self.text, &self.words[args + 1..last]));
+                expanded(key, concat(&self.text, &next[at..at + c.size as usize]));
+                n.calls += 1;
+            }
+            self.words = next;
+            n.rounds += 1;
+        }
+        n.left += conditions as usize;
+        modules.missing.iter().for_each(|m| println!("not found: {}", m.display()));
+        (from, n)
+    }
+
+    /// Expands a crate that others use, and keeps only the macros that it exports.
+    fn depend(&mut self, source: &Source) {
+        let (from, _) = self.expand(source, |_, _| ());
+        let macros = exported(&self.text, &self.words, from, from);
+        self.words.truncate(from);
+        self.words.extend(macros);
+    }
+}
+
+/// Expands a program and compares it with everything that rustc expanded.
+fn rounds(trace: &str, mut world: World, source: &Source) -> ! {
     // Every call with its result, and how often it is there: rustc's minus ours
     let mut all: std::collections::BTreeMap<(String, String), i32> = Default::default();
     let mut pairs = vec![];
@@ -83,7 +155,7 @@ fn rounds(trace: &str, mut files: Vec<PathBuf>, cpu: bool, edition: u32) -> ! {
     let flat: Vec<&str> = pairs.iter().flat_map(|p| [&p.0[..], &p.1[..]]).collect();
     let (theirs, mut k) = (Text::new(&flat), 0);
     let listed = words(&theirs);
-    let parts: Vec<Vec<&Word>> = listed.split(|w| w.code == 255).map(|w| w.iter().collect()).collect();
+    let parts: Vec<Vec<&Word>> = listed.split(|w| w.code == rustc_codegen_gpu::macros::END).map(|w| w.iter().collect()).collect();
     let join = |w: &[&Word]| w.iter().map(|w| token_text(&theirs, w)).collect::<String>();
     while k + 1 < flat.len() {
         // Only the last part of the path: name!{ .. }
@@ -91,66 +163,53 @@ fn rounds(trace: &str, mut files: Vec<PathBuf>, cpu: bool, edition: u32) -> ! {
         *all.entry((join(&parts[k][bang - 1..]), join(&parts[k + 1]))).or_default() += 1;
         k += 2;
     }
-    let show = std::env::var_os("SHOW_LEFT").is_some();
-    let set = cfg_set(std::env::var("CFG").unwrap_or_default().lines());
-    let (mut count, mut failed, mut round, mut conditions, mut files_read) = (0, 0, 0, 0, 1);
-    let from = now.partition_point(|w| w.start < begin); // the files before stay as they are
-    while round < 128 {
-        // Calls wait until all files are there.
-        let (kept, unclear) = cfg_cpu(&text, &now, from as u32, &set);
-        if let Some(g) = &gpu {
-            let same = g.cfg(&text, &now, from as u32, &set).unwrap_or_else(|e| { eprintln!("gpurust-expand: {e}"); std::process::exit(1) });
-            if same != (kept.clone(), unclear) { println!("DIFFERENT conditions on the GPU"); std::process::exit(1) }
-        }
-        now = kept;
-        conditions = conditions.max(unclear);
-        let loaded = modules.load(&mut text, &mut now, from, |t| words(&Text::new(&[t])));
-        files_read += loaded;
-        if loaded > 0 { continue }
-        let (next, calls) = round_cpu(&text, &now, from as u32, edition);
-        if let Some(g) = &gpu {
-            let same = g.round(&text, &now, from as u32, edition).unwrap_or_else(|e| { eprintln!("gpurust-expand: {e}"); std::process::exit(1) });
-            if same != (next.clone(), calls.clone()) { println!("DIFFERENT on the GPU"); std::process::exit(1) }
-        }
-        if calls.is_empty() { break }
-        let (mut moved, mut shift) = (vec![], 0i64);
-        for c in &calls {
-            let last = now[c.args as usize].partner;
-            if c.outcome == 0 {
-                moved.push((c, (c.start as i64 + shift) as usize + 1));
-                shift += c.size as i64 + 2 - (last - c.start + 1) as i64;
-            } else {
-                failed += 1;
-                let a = &now[c.start as usize..=last as usize];
-                if show { println!("left, {}: {}", c.outcome, concat(&text, a).chars().take(200).collect::<String>()) }
-            }
-        }
-        for (c, at) in moved {
-            let a = &now[c.args as usize..=now[c.args as usize].partner as usize];
-            let key = format!("{}!{{{}}}", token_text(&text, &now[c.args as usize - 2]), concat(&text, &a[1..a.len() - 1]));
-            *all.entry((key, concat(&text, &next[at..at + c.size as usize]))).or_default() -= 1;
-            count += 1;
-        }
-        now = next;
-        round += 1;
-    }
-    // Those of the standard library need name resolution and the macros that are built into rustc.
-    let own: std::collections::HashSet<_> = text.starts.iter().filter(|s| **s >= begin).flat_map(|s| {
-        let file = text.bytes[*s as usize..].split(|b| *b == 255).next().unwrap();
-        let file = Text::new(&[std::str::from_utf8(file).unwrap()]);
-        words(&file).windows(3).filter(|w| w[1].code == '!' as u32 && token_text(&file, &w[0]) == "macro_rules").map(|w| token_text(&file, &w[2]).to_string()).collect::<Vec<_>>()
-    }).collect();
-    let (mut missing, mut extra, mut others) = (0, 0, 0);
+    let (_, n) = world.expand(source, |from, to| *all.entry((from, to)).or_default() -= 1);
+    let (mut missing, mut extra) = (0, 0);
     for ((from, to), n) in &all {
         if *n == 0 { continue }
-        if *n > 0 && !own.contains(from.split('!').next().unwrap()) { others += n; continue }
         if *n > 0 { missing += n } else { extra -= n }
         let cut = |t: &str| t.chars().take(150).collect::<String>().replace('\n', " ");
         println!("{} {}: {}\n    to {}", n.abs(), if *n > 0 { "only by rustc" } else { "only here" }, cut(from), cut(to));
     }
-    modules.missing.iter().for_each(|m| println!("not found: {}", m.display()));
-    println!("{files_read} files, {count} calls expanded in {round} rounds: {extra} only here, {missing} only by rustc, and {others} of other crates; {} are left to rustc", failed + conditions);
-    std::process::exit((extra + missing + (failed + conditions) as i32 > 0 || count + others == 0 && !pairs.is_empty()) as i32);
+    println!("{} files, {} calls expanded in {} rounds: {extra} only here, {missing} only by rustc; {} are left to rustc", n.files, n.calls, n.rounds, n.left);
+    std::process::exit((extra > 0 || n.left > 0 || n.calls == 0 && missing > 0 || missing > std::env::var("MISSING").ok().and_then(|m| m.parse().ok()).unwrap_or(0)) as i32);
+}
+
+/// The crates that were compiled, from files with the arguments of rustc, after the folder where it ran
+struct Compiled { args: HashMap<String, Vec<String>>, folder: PathBuf }
+
+impl Compiled {
+    /// The names of all crates are name-hash.
+    fn read(folder: &Path) -> Compiled {
+        let mut args = HashMap::new();
+        for f in std::fs::read_dir(folder).unwrap_or_else(|e| fail(e)).flatten().map(|f| f.path()).filter(|f| f.extension().is_some_and(|e| e == "args")) {
+            args.insert(f.file_stem().unwrap().to_string_lossy().into_owned(), read(&f).unwrap().lines().map(String::from).collect::<Vec<_>>());
+        }
+        Compiled { args, folder: folder.into() }
+    }
+    /// What was compiled to a library of this name
+    fn find(&self, file: &str) -> Option<&String> {
+        self.args.iter().find(|(_, a)| {
+            let value = |p: &str| a.iter().find_map(|a| a.strip_prefix(p)).unwrap_or("").to_string();
+            let name = a.iter().position(|a| a == "--crate-name").map_or("", |i| &a[i + 1]);
+            file == format!("lib{name}{}.rmeta", value("extra-filename="))
+        }).map(|a| a.0)
+    }
+    fn source(&self, name: &str) -> Source {
+        let args = &self.args[name];
+        let edition = args.iter().find_map(|a| a.strip_prefix("--edition=")).map_or(2015, |e| e.parse().unwrap());
+        let root = args[1..].iter().find(|a| a.ends_with(".rs")).cloned().unwrap_or_else(|| "missing.rs".into());
+        let set = read(&self.folder.join(format!("{name}.cfg"))).unwrap_or_default();
+        Source { name: args[args.iter().position(|a| a == "--crate-name").unwrap() + 1].clone(), root: Path::new(&args[0]).join(root), edition, set: cfg_set(set.lines()) }
+    }
+    /// Adds all crates that this one needs before it, but no proc macros.
+    fn needs(&self, name: &str, list: &mut Vec<String>) {
+        for a in self.args[name].iter().filter(|a| a.ends_with(".rmeta")) {
+            let Some(file) = Path::new(a).file_name() else { continue };
+            let Some(n) = self.find(&file.to_string_lossy()) else { continue };
+            if !list.contains(n) { self.needs(n, list); list.push(n.clone()) }
+        }
+    }
 }
 
 trait Encode { fn encode(self) -> Vec<u16>; }
@@ -160,12 +219,25 @@ fn main() {
     let mut args = std::env::args().skip(1).peekable();
     let cpu = args.next_if(|a| a == "--cpu").is_some();
     let all_known = args.next_if(|a| a == "--all-known").is_some();
+    if args.next_if(|a| a == "--crate").is_some() {
+        let base = PathBuf::from(args.next().expect("crate"));
+        let mut library = vec![];
+        args.for_each(|a| find(Path::new(&a), &mut library));
+        let (crates, name) = (Compiled::read(base.parent().unwrap()), base.file_name().unwrap().to_string_lossy());
+        let (mut world, mut needed) = (World::new(&library, cpu), vec![]);
+        crates.needs(&name, &mut needed);
+        for n in &needed { world.depend(&crates.source(n)) }
+        rounds(&read(&base.with_extension("json")).unwrap_or_default(), world, &crates.source(&name))
+    }
     let all_rounds = args.next_if(|a| a == "--rounds").is_some();
     let trace = std::fs::read(args.next().expect("trace")).expect("trace");
     let edition = std::env::var("EDITION").ok().and_then(|e| e.parse().ok()).unwrap_or(2021);
     let mut list = vec![];
     args.for_each(|a| find(Path::new(&a), &mut list));
-    if all_rounds { rounds(&String::from_utf8_lossy(&trace), list, cpu, edition) }
+    if all_rounds {
+        let root = list.remove(0);
+        rounds(&String::from_utf8_lossy(&trace), World::new(&list, cpu), &Source { name: root.file_stem().unwrap().to_string_lossy().into(), root, edition, set: cfg_set(std::env::var("CFG").unwrap_or_default().lines()) })
+    }
     let mut texts: Vec<String> = list.iter().filter_map(|p| read(p)).collect();
     let first = texts.len();
     // Only the first expansion of every call is certain to have arguments that are in the source like that. The
@@ -186,7 +258,7 @@ fn main() {
     let source = |w: &Word| token_text(&text, w);
     let start_of = |file: usize| text.starts.get(file).map_or(words.len(), |s| words.partition_point(|w| w.start < *s));
 
-    let mut macros: std::collections::HashMap<String, Vec<u32>> = Default::default();
+    let mut macros: HashMap<String, Vec<u32>> = Default::default();
     for (i, w) in words[..start_of(first)].windows(4).enumerate() {
         if source(&w[0]) == "macro_rules" && w[1].code == '!' as u32 && w[3].partner != u32::MAX { macros.entry(source(&w[2]).into()).or_default().push(i as u32 + 3) }
     }

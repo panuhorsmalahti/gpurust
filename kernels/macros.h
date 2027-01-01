@@ -408,11 +408,12 @@ struct Expander {
         p.w = w; p.n = n; p.s = s; p.nodes = nullptr; p.groups = nullptr;
         out_count = 0;
         left = false;
-        const u32 last = w[c.rules].partner;
-        for (u32 k = c.rules + 1; k < last;) {
+        const bool only = at(c.rules) == '(' && c.rules >= 2 && at(c.rules - 2) == K_MACRO; // macro name(..) {..}
+        const u32 last = only ? c.rules + 1 : w[c.rules].partner;
+        for (u32 k = only ? c.rules : c.rules + 1; k < last;) {
             matcher = k;
-            if (!opens(at(k)) || !(at(w[k].partner + 1) == '=' && at(w[k].partner + 2) == '>')) return X_LEFT;
-            body = w[k].partner + 3;
+            if (!opens(at(k)) || !(only || (at(w[k].partner + 1) == '=' && at(w[k].partner + 2) == '>'))) return X_LEFT;
+            body = w[k].partner + (only ? 1 : 3);
             if (!opens(at(body))) return X_LEFT;
             used = 0;
             now[0] = {matcher + 1, NONE};
@@ -427,7 +428,7 @@ struct Expander {
                 return left ? X_LEFT : X_GOOD;
             }
             k = w[body].partner + 1;
-            if (at(k) == ';') k++;
+            if (at(k) == ';' || at(k) == ',') k++;
         }
         return X_NO_RULE;
     }
@@ -441,17 +442,26 @@ struct Expander {
 struct Macro { u32 rules, name, from, to, exported; }; // the brackets with the rules, its name, and where it is known
 struct Expansion { u32 start, args, rules, outcome, size; };
 
+// Where its text starts, which is with its name
+struct Crate { u32 start, edition, name_size; };
+
 struct Rounds : Outline {
     const u8* s;
+    const Crate* crates; u32 crate_count; // the last is the one that is expanded
 
     LX static bool bracket(u32 c) { return c == '(' || c == '[' || c == '{'; }
-    // If a call starts at i: where the name of the macro is, or NONE. Of those with a path, only $crate::name!.
+    // If a call starts at i: where the name of the macro is, which is the last part of a path, or NONE.
     LX u32 call(u32 i) const {
-        if (i >= 2 && path_sep(i - 2)) return NONE;
-        const u32 k = at(i) == K_CRATE && path_sep(i + 1) ? i + 3 : i;
+        if ((i >= 2 && path_sep(i - 2)) || (i && path_sep(i) && Parser::path_name(at(i - 1)))) return NONE;
+        u32 k = path_sep(i) ? i + 2 : i;
+        while (Parser::path_name(at(k)) && path_sep(k + 1)) k += 3;
         return name(at(k)) && at(k + 1) == '!' && bracket(at(k + 2)) && w[k + 2].partner != NONE ? k : NONE;
     }
-    LX bool definition(u32 i) const { return at(i) == K_MACRO_RULES && at(i + 1) == '!' && name(at(i + 2)) && bracket(at(i + 3)) && w[i + 3].partner != NONE; }
+    // macro_rules! name {..}, or macro name {..}, or macro name(..) {..}
+    LX bool definition(u32 i) const {
+        const u32 k = i + 2 + (at(i) == K_MACRO_RULES);
+        return ((at(i) == K_MACRO_RULES && at(i + 1) == '!') || at(i) == K_MACRO) && name(at(k - 1)) && bracket(at(k)) && w[k].partner != NONE;
+    }
     // Whether the calls in the brackets at k have to wait: those in arguments, and in macros.
     LX bool waits(u32 k) const {
         if (k < 2 || !bracket(at(k))) return false;
@@ -497,8 +507,14 @@ struct Rounds : Outline {
         }
     }
     LX Macro macro(u32 i) const {
+        if (at(i) == K_MACRO) { // has no scope, but is an item like a function
+            u32 k = i; // before pub
+            if (k && at(k - 1) == ')' && w[k - 1].partner != NONE) k = w[k - 1].partner;
+            const bool pub = k && at(k - 1) == K_PUB;
+            return {attribute(pub ? k - 1 : i, "rustc_builtin_macro") ? NONE : i + 2, i + 1, 0, 0, pub};
+        }
         const u32 last = w[i + 3].partner;
-        if (attribute(i, "rustc_builtin_macro")) return {NONE, i + 2, 0, 0, 0};
+        if (attribute(i, "rustc_builtin_macro")) return {NONE, i + 2, 0, 0, attribute(i, "macro_export")};
         return {i + 3, i + 2, last, scope(last + 1), attribute(i, "macro_export")};
     }
     LX bool same(u32 a, u32 b) const {
@@ -507,18 +523,42 @@ struct Rounds : Outline {
         for (u32 k = 0; k < size; k++) if (s[w[a].start + k] != s[w[b].start + k]) return false;
         return true;
     }
-    // The rules for the call at i, whose name is at k, or NONE. Macros of the same scope hide earlier ones. Without any, one that
-    // is exported: that is not name resolution yet, but right for the macros of the standard library.
+    // The crate that word k comes from. $crate means this one.
+    LX u32 crate_of(u32 k) const {
+        u32 lo = 0, hi = crate_count;
+        while (hi - lo > 1) { const u32 m = (lo + hi) / 2; if (crates[m].start <= w[k].start) lo = m; else hi = m; }
+        return lo;
+    }
+    // The crate that a path starts with whose first word is k, or NONE if that is something else
+    LX u32 crate_named(u32 k) const {
+        if (at(k) == K_CRATE) return crate_of(k);
+        if (text(k, "std") || text(k, "core") || text(k, "alloc")) return 0;
+        const u32 size = w[k].end - w[k].start;
+        for (u32 c = crate_count; --c;) {
+            if (crates[c].name_size != size) continue;
+            u32 j = 0;
+            while (j < size && s[crates[c].start + j] == s[w[k].start + j]) j++;
+            if (j == size) return c;
+        }
+        return NONE;
+    }
+    // The rules for the call at i, whose name is at k, or NONE. Macros of the same scope hide earlier ones. Without any, this
+    // should follow paths and imports. Instead, it takes the macro of that name that the crate itself has, or else the one of
+    // the standard library, which are crate 0, or else of another crate. None if there are several.
     LX u32 find(u32 i, u32 k, const Macro* macros, u32 count) const {
-        u32 exported = NONE;
+        const u32 own = crate_count - 1, want = k == i ? NONE : crate_named(path_sep(i) ? i + 2 : i);
+        u32 best = 0, best_rules = NONE;
         for (u32 j = count; j--;) {
             const Macro& m = macros[j];
-            const bool known = k == i && m.from < i && i < m.to;
-            if ((!known && (!m.exported || exported != NONE)) || !same(m.name, k)) continue;
-            if (known) return m.rules;
-            exported = m.rules;
+            if (!same(m.name, k)) continue;
+            if (k == i && m.from < i && i < m.to) return m.rules;
+            const u32 c = crate_of(m.name);
+            if (c == own ? want != NONE && want != own : !m.exported) continue;
+            const u32 rank = c == want ? 4 : c == own ? 3 : c == 0 ? 2 : 1;
+            if (rank > best) { best = rank; best_rules = m.rules; }
+            else if (rank == best && c != 0) best_rules = NONE;
         }
-        return exported;
+        return best_rules;
     }
 };
 

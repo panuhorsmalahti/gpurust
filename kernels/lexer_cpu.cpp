@@ -108,9 +108,9 @@ extern "C" u32 cpu_expand(const u8* s, const Word* words, u32 n, const Call* cal
 }
 
 // Replaces the calls from word `from` on, once. Returns the number of words after that, and the calls.
-extern "C" u32 cpu_round(const u8* s, const Word* words, u32 n, u32 from, u32 edition, Word* out, u32 room, Expansion* calls, u32* call_count) {
+extern "C" u32 cpu_round(const u8* s, const Word* words, u32 n, u32 from, const Crate* crates, u32 crate_count, Word* out, u32 room, Expansion* calls, u32* call_count) {
     Rounds r;
-    r.w = words; r.n = n; r.s = s;
+    r.w = words; r.n = n; r.s = s; r.crates = crates; r.crate_count = crate_count;
     std::vector<Macro> macros;
     std::vector<Expansion> list;
     u32 depth = 0;
@@ -133,7 +133,7 @@ extern "C" u32 cpu_round(const u8* s, const Word* words, u32 n, u32 from, u32 ed
         at[i] = total;
         if (k == list.size() || list[k].start != i) { total += i < n; i++; continue; }
         Expansion& e = list[k++];
-        const Call c = {e.rules, e.args, edition, e.start};
+        const Call c = {e.rules, e.args, crates[r.crate_of(e.rules)].edition, e.start};
         e.size = cpu_expand(s, words, n, &c, nullptr, 0, &e.outcome);
         if (e.outcome != X_GOOD) { e.size = 0; total++; i++; continue; }
         total += e.size + 2;
@@ -150,7 +150,7 @@ extern "C" u32 cpu_round(const u8* s, const Word* words, u32 n, u32 from, u32 ed
         Expander x;
         x.w = words; x.n = n; x.s = s; x.found = found.data(); x.room = (u32)found.size();
         x.out = out + at[i] + 1; x.base = at[i] + 1;
-        x.run({e.rules, e.args, edition, e.start});
+        x.run({e.rules, e.args, crates[r.crate_of(e.rules)].edition, e.start});
         const u32 a = words[i].start, last = words[e.args].partner, b = words[last].end;
         out[at[i]] = {a, a, G_RESULT, at[i] + e.size + 1};
         out[at[i] + e.size + 1] = {b, b, G_RESULT + 1, at[i]};
