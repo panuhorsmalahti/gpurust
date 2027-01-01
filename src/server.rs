@@ -6,7 +6,7 @@ use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::sync::{Mutex, OnceLock};
 
 use crate::batch;
-use crate::cuda::{R, kernel_hash};
+use crate::cuda::{CODEGEN, R};
 use crate::gmir::*;
 
 /// Address of the server: port, and a secret that keeps out other users of the computer.
@@ -50,7 +50,7 @@ fn connect() -> Option<TcpStream> {
     }).as_ref()?;
     let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).ok()?;
     s.set_nodelay(true).ok()?;
-    let hello = [secret, kernel_hash()].map(u64::to_le_bytes);
+    let hello = [secret, CODEGEN.hash()].map(u64::to_le_bytes);
     s.write_all(hello.as_flattened()).ok()?;
     let mut ok = [0];
     s.read_exact(&mut ok).ok()?;
@@ -108,7 +108,7 @@ fn serve(mut s: TcpStream, secret: u64) -> Io<()> {
     s.set_nodelay(true)?;
     let mut hello = [0; 16];
     s.read_exact(&mut hello)?;
-    if hello != *[secret, kernel_hash()].map(u64::to_le_bytes).as_flattened() {
+    if hello != *[secret, CODEGEN.hash()].map(u64::to_le_bytes).as_flattened() {
         return Ok(()); // the client then uses a context of its own
     }
     s.write_all(&[1])?;

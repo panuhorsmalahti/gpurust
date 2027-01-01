@@ -11,12 +11,14 @@ extern crate rustc_const_eval;
 extern crate rustc_data_structures;
 extern crate rustc_errors;
 extern crate rustc_hir;
+extern crate rustc_lexer;
 extern crate rustc_middle;
 extern crate rustc_session;
 extern crate rustc_span;
 extern crate rustc_structures;
 extern crate rustc_symbol_mangling;
 extern crate rustc_target;
+extern crate rustc_unicode;
 extern crate smallvec;
 // Prevents duplicating statics that already live in the host rustc process.
 #[allow(unused_extern_crates)]
@@ -36,6 +38,7 @@ mod eh;
 mod elf;
 mod gmir;
 mod gpu;
+pub mod lexer;
 mod lower;
 mod module;
 mod opt;

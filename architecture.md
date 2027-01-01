@@ -165,13 +165,22 @@ A unit has about 170 functions, and its largest one alone determines the time. S
 
 ### 6.1 Lexing
 
-Rust tokens are not a regular language: block comments nest, and raw strings must match their number of `#`.
+**Implemented** in `kernels/lexer.h`, `kernels/lexer.cu` and `src/lexer.rs`, but nothing uses the tokens yet, as the parser comes next.
 
-- **Fast path:** a finite-state scan like gpucc's, covering non-nested comments and ordinary strings.
-- **Slow path:** files containing nested comments or hashed raw strings go to a sequential lexer, one file per warp. Detection must be conservative.
-- `'a` versus `'a'` is resolved with bounded lookahead.
+Rust tokens are not a regular language: block comments nest, and raw strings must match their number of `#`. A finite-state scan like gpucc's would need a slow path for such files. This design has none:
 
-Rust files are usually small, so file-level parallelism may be enough alone. **Build the slow path first** and add the fast path only if profiling justifies it.
+1. For every byte, find the end of the token that would start there. This is ordinary code that follows `rustc_lexer` exactly, and the CPU reference shares it.
+2. From the first byte of a file, these ends form a chain that visits exactly the real starts. Within blocks of 256 bytes, pointer doubling finds where each chain leaves the block. Nearly all chains meet, so there is little more than one such place per block.
+3. Pointer doubling over these places marks the real ones, and then each block marks the starts in it.
+4. A prefix sum numbers the tokens, and each start writes its token.
+
+A thread would take long to step through a long token: one test of Rust's suite has a token of 8 MB, which took 4.5 seconds. So bit masks tell for every 64 bytes where a scan could stop, like at quotes or line ends, and where the next 64 bytes with such a stop are.
+
+**Checked** with `tests/lexer.sh`: the tokens are identical to those of `rustc_lexer` for 35,794 files (332 MB, 86 million tokens: Rust's test suite, compiler and standard library, and popular crates), and for random files made of pieces that are hard to tell apart.
+
+**Speed** for 36 MB of the compiler's source, on a GTX 1060: 54 ms for the kernels, and about 120 ms with copying the source to the GPU and the tokens back. `rustc_lexer` also takes 120 ms, on one core. So the lexer pays off only once the parser on the GPU reads the tokens there, and even then lexing and parsing are 0.2% of a build (section 8).
+
+Shebangs and frontmatter are not handled: whoever calls the lexer has to skip them.
 
 ### 6.2 Parsing
 
@@ -433,7 +442,9 @@ The measurements in section 8 fail the gate for debug builds: the stages planned
 | `src/eh.rs` | CPU: Linux unwind and exception tables, from the record offsets the GPU computes |
 | `src/coff.rs`, `src/elf.rs` | CPU: object file writers; the first also makes the Windows unwind tables |
 | `kernels/codegen.h` | x86-64 encoder, shared by the GPU and the CPU reference |
-| `kernels/kernels.cu` | Registers, frame layout, sizing, prefix sums, encoding |
+| `kernels/kernels.cu` | Registers, frame layout, sizing, encoding |
+| `kernels/scan.h` | Prefix sums |
+| `kernels/lexer.h`, `kernels/lexer.cu`, `src/lexer.rs` | The lexer (section 6.1), not used by builds yet |
 
 **What runs on the GPU:** register allocation, stack frame layout, instruction selection, encoding, branch resolution and relocation generation. **What does not yet:** everything up to and including MIR lowering, and object file writing.
 

@@ -3,7 +3,7 @@
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Condvar, Mutex, Once};
 
-use crate::cuda::{Gpu, R};
+use crate::cuda::{CODEGEN, Gpu, R};
 use crate::gmir::*;
 use crate::timer::Timer;
 
@@ -42,7 +42,7 @@ fn work(started: Sender<()>) {
     let _ = started.send(());
     let gpu = {
         let _t = Timer::new("starting the GPU");
-        Gpu::new()
+        Gpu::new(&CODEGEN)
     };
     loop {
         drop(busy);

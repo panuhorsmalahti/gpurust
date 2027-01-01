@@ -98,6 +98,7 @@ The first compilation takes several seconds longer, because it builds the GPU ke
 bash tests/run.sh    # compares program behaviour with LLVM builds
 bash tests/interop.sh    # checks calls between LLVM and gpurust code
 bash tests/cli.sh    # checks the gpurust and cargo gpurust commands
+bash tests/lexer.sh    # compares the GPU lexer with rustc's
 
 # Rust's own tests (a few thousand programs; add --shard 1/40 for a quick sample)
 bash scripts/fetch-rust-tests.sh && python tests/ui.py
@@ -155,7 +156,8 @@ flowchart LR
 - [x] Basic optimizations for release builds, on the CPU
 - [ ] The same optimizations on the GPU ([a prototype](architecture.md#52-simplification) was slower than the CPU)
 - [ ] Monomorphization on the GPU
-- [ ] Lexing, parsing, macro expansion and name resolution on the GPU
+- [x] [Lexing on the GPU](architecture.md#61-lexing), with the same tokens as rustc; builds do not use it until the parser follows
+- [ ] Parsing, macro expansion and name resolution on the GPU
 - [ ] Type checking and borrow checking on the GPU
 - [ ] macOS on Apple Silicon, using Metal
 

@@ -7,12 +7,26 @@ use std::cell::{Cell, RefCell};
 
 use crate::gmir::*;
 
-const GMIR_H: &str = include_str!("../kernels/gmir.h");
-const CODEGEN_H: &str = include_str!("../kernels/codegen.h");
-const KERNELS: &str = include_str!("../kernels/kernels.cu");
+/// Kernels that are compiled together.
+pub struct Program {
+    pub name: &'static str,
+    pub source: &'static str,
+    pub headers: &'static [(&'static str, &'static str)],
+    pub kernels: &'static [&'static str],
+}
+
+pub const SCAN: (&str, &str) = ("scan.h", include_str!("../kernels/scan.h"));
+
+pub static CODEGEN: Program = Program {
+    name: "kernels",
+    source: include_str!("../kernels/kernels.cu"),
+    headers: &[("gmir.h", include_str!("../kernels/gmir.h")), ("codegen.h", include_str!("../kernels/codegen.h")), SCAN],
+    kernels: &["k_loops", "k_runs", "k_spans", "k_uses", "k_candidates", "k_list", "k_registers", "k_space", "k_largest",
+        "k_frame", "k_offsets", "k_size", "k_emit", "k_scan_reduce", "k_scan_totals", "k_scan_apply", "k_rebase_ops", "k_rebase_locals"],
+};
 
 pub type R<T> = Result<T, String>;
-type DevPtr = u64;
+pub type DevPtr = u64;
 
 struct Lib(*mut c_void, String);
 impl Lib {
@@ -162,18 +176,20 @@ fn find_nvrtc() -> R<PathBuf> {
     Err(format!("{} not found under {}; run scripts/fetch-nvrtc.sh", sys::NVRTC, dir.display()))
 }
 
-/// Identifies this version of the kernels.
-pub fn kernel_hash() -> u64 {
-    let mut h = 0xcbf29ce484222325u64;
-    for b in [GMIR_H, CODEGEN_H, KERNELS].iter().flat_map(|s| s.bytes()) {
-        h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+impl Program {
+    /// Identifies this version of the kernels.
+    pub fn hash(&self) -> u64 {
+        let mut h = 0xcbf29ce484222325u64;
+        for b in self.headers.iter().map(|h| h.1).chain([self.source]).flat_map(|s| s.bytes()) {
+            h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+        }
+        h
     }
-    h
 }
 
 /// Compiles the kernels for `arch`, reusing a cached binary when the sources are unchanged.
-fn kernel_binary(arch: &str) -> R<Vec<u8>> {
-    let cache = root().join(".cache").join(format!("kernels-{arch}-{:016x}.cubin", kernel_hash()));
+fn kernel_binary(program: &Program, arch: &str) -> R<Vec<u8>> {
+    let cache = root().join(".cache").join(format!("{}-{arch}-{:016x}.cubin", program.name, program.hash()));
     if let Ok(b) = std::fs::read(&cache) {
         return Ok(b);
     }
@@ -187,15 +203,15 @@ fn kernel_binary(arch: &str) -> R<Vec<u8>> {
     }
     let rtc = Nvrtc::load(&Lib::open(path.to_str().ok_or("non-UTF-8 NVRTC path")?)?)?;
     let c = |s: &str| CString::new(s).unwrap();
-    let (src, name) = (c(KERNELS), c("kernels.cu"));
-    let hdrs = [c(GMIR_H), c(CODEGEN_H)];
-    let names = [c("gmir.h"), c("codegen.h")];
+    let (src, name) = (c(program.source), c(&format!("{}.cu", program.name)));
+    let hdrs: Vec<_> = program.headers.iter().map(|h| c(h.1)).collect();
+    let names: Vec<_> = program.headers.iter().map(|h| c(h.0)).collect();
     let opts = [c(&format!("--gpu-architecture={arch}")), c("--std=c++17")];
     let ptrs = |v: &[CString]| v.iter().map(|s| s.as_ptr()).collect::<Vec<_>>();
     unsafe {
         let mut prog = null_mut();
         let (hp, np, op) = (ptrs(&hdrs), ptrs(&names), ptrs(&opts));
-        chk("nvrtcCreateProgram", (rtc.create)(&mut prog, src.as_ptr(), name.as_ptr(), 2, hp.as_ptr(), np.as_ptr()))?;
+        chk("nvrtcCreateProgram", (rtc.create)(&mut prog, src.as_ptr(), name.as_ptr(), hdrs.len() as c_int, hp.as_ptr(), np.as_ptr()))?;
         let rc = (rtc.compile)(prog, op.len() as c_int, op.as_ptr());
         if rc != 0 {
             let mut n = 0;
@@ -223,7 +239,8 @@ fn kernel_binary(arch: &str) -> R<Vec<u8>> {
 pub struct Gpu {
     cu: Cuda,
     ctx: *mut c_void,
-    f: [*mut c_void; 18],
+    f: Vec<*mut c_void>,
+    program: &'static Program,
     /// Memory that units take turns to use: buffers, of which only the last has room left.
     arena: RefCell<Vec<(DevPtr, usize)>>,
     used: Cell<usize>,
@@ -231,12 +248,8 @@ pub struct Gpu {
 // All use goes through the mutex below, and the context is made current on each use.
 unsafe impl Send for Gpu {}
 
-const NAMES: [&str; 18] = ["k_loops", "k_runs", "k_spans", "k_uses", "k_candidates", "k_list", "k_registers", "k_space",
-    "k_largest", "k_frame", "k_offsets", "k_size", "k_emit", "k_scan_reduce", "k_scan_totals", "k_scan_apply",
-    "k_rebase_ops", "k_rebase_locals"];
-
 impl Gpu {
-    pub fn new() -> R<Gpu> {
+    pub fn new(program: &'static Program) -> R<Gpu> {
         let cu = Cuda::load(&Lib::open(sys::CUDA)?)?;
         unsafe {
             chk("cuInit", (cu.init)(0))?;
@@ -244,22 +257,22 @@ impl Gpu {
             chk("cuDeviceGet", (cu.device_get)(&mut dev, 0))?;
             chk("cuDeviceGetAttribute", (cu.device_attr)(&mut maj, 75, dev))?;
             chk("cuDeviceGetAttribute", (cu.device_attr)(&mut min, 76, dev))?;
-            let bin = kernel_binary(&format!("sm_{maj}{min}"))?;
+            let bin = kernel_binary(program, &format!("sm_{maj}{min}"))?;
             let mut ctx = null_mut();
             chk("cuCtxCreate", (cu.ctx_create)(&mut ctx, 0, dev))?;
             let mut m = null_mut();
             chk("cuModuleLoadData", (cu.module_load)(&mut m, bin.as_ptr().cast()))?;
-            let mut f = [null_mut(); 18];
-            for (f, n) in f.iter_mut().zip(NAMES) {
-                let n = CString::new(n).unwrap();
+            let mut f = vec![null_mut(); program.kernels.len()];
+            for (f, n) in f.iter_mut().zip(program.kernels) {
+                let n = CString::new(*n).unwrap();
                 chk("cuModuleGetFunction", (cu.get_function)(f, m, n.as_ptr()))?;
             }
-            Ok(Gpu { cu, ctx, f, arena: RefCell::default(), used: Cell::new(0) })
+            Ok(Gpu { cu, ctx, f, program, arena: RefCell::default(), used: Cell::new(0) })
         }
     }
 
     /// Takes memory that the next `compile` reuses.
-    fn alloc(&self, bytes: usize) -> R<DevPtr> {
+    pub fn alloc(&self, bytes: usize) -> R<DevPtr> {
         let mut arena = self.arena.borrow_mut();
         let at = self.used.get().next_multiple_of(256);
         if let Some(&(p, size)) = arena.last() && at + bytes <= size {
@@ -273,20 +286,20 @@ impl Gpu {
         self.used.set(bytes);
         Ok(p)
     }
-    fn zeros(&self, words: usize) -> R<DevPtr> {
+    pub fn zeros(&self, words: usize) -> R<DevPtr> {
         let p = self.alloc(4 * words)?;
         if words > 0 {
             chk("cuMemsetD32", unsafe { (self.cu.memset)(p, 0, words) })?;
         }
         Ok(p)
     }
-    fn upload<T: Copy>(&self, p: DevPtr, v: &[T]) -> R<()> {
+    pub fn upload<T: Copy>(&self, p: DevPtr, v: &[T]) -> R<()> {
         if v.is_empty() {
             return Ok(());
         }
         chk("cuMemcpyHtoD", unsafe { (self.cu.h2d)(p, v.as_ptr().cast(), size_of_val(v)) })
     }
-    fn download<T: Copy + Default>(&self, p: DevPtr, n: usize) -> R<Vec<T>> {
+    pub fn download<T: Copy + Default>(&self, p: DevPtr, n: usize) -> R<Vec<T>> {
         let mut v = vec![T::default(); n];
         if n > 0 {
             chk("cuMemcpyDtoH", unsafe { (self.cu.d2h)(v.as_mut_ptr().cast(), p, n * size_of::<T>()) })?;
@@ -296,14 +309,14 @@ impl Gpu {
 
     /// Launches kernel `k` with one thread per item. Every argument is passed as 8 bytes; the
     /// driver reads only as many as the kernel's parameter declares.
-    fn run(&self, name: &str, items: usize, args: &[u64]) -> R<()> {
+    pub fn run(&self, name: &str, items: usize, args: &[u64]) -> R<()> {
         let block = match name {
-            "k_scan_reduce" | "k_scan_apply" => 256,
+            "k_scan_reduce" | "k_scan_apply" | "l_exits" | "l_starts" => 256,
             "k_size" | "k_emit" => 512,
             "k_scan_totals" => 1,
             _ => 128,
         };
-        let k = NAMES.iter().position(|n| *n == name).unwrap();
+        let k = self.program.kernels.iter().position(|n| *n == name).unwrap();
         if items == 0 {
             return Ok(());
         }
@@ -315,16 +328,16 @@ impl Gpu {
     }
 
     /// Replaces `n` values by the sums of those before each. Stores the total at `sum`.
-    fn scan(&self, v: DevPtr, n: usize, sum: DevPtr) -> R<()> {
+    pub fn scan(&self, v: DevPtr, n: usize, sum: DevPtr) -> R<()> {
         let blocks = n.div_ceil(256);
         let t = self.alloc(blocks * 4)?;
         self.run("k_scan_reduce", n, &[v, n as u64, t])?;
-        self.run("k_scan_totals", 1, &[t, blocks as u64, sum])?;
+        if blocks > 4096 { self.scan(t, blocks, sum)? } else { self.run("k_scan_totals", 1, &[t, blocks as u64, sum])? }
         self.run("k_scan_apply", n, &[v, n as u64, t])
     }
 
-    /// Compiles several units at once.
-    pub fn compile(&self, units: &[Input]) -> R<Vec<Code>> {
+    /// Makes this the GPU of the current thread, with all of its memory free.
+    pub fn start(&self) -> R<()> {
         chk("cuCtxSetCurrent", unsafe { (self.cu.ctx_set)(self.ctx) })?;
         // Memory for a large unit replaces what was there.
         let mut arena = self.arena.borrow_mut();
@@ -332,8 +345,13 @@ impl Gpu {
         for (p, _) in arena.drain(..keep) {
             chk("cuMemFree", unsafe { (self.cu.free)(p) })?;
         }
-        drop(arena);
         self.used.set(0);
+        Ok(())
+    }
+
+    /// Compiles several units at once.
+    pub fn compile(&self, units: &[Input]) -> R<Vec<Code>> {
+        self.start()?;
 
         let mut bases = vec![Base::default()];
         let mut all_funcs = vec![];

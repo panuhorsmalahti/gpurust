@@ -34,6 +34,9 @@ jobs:
       - name: Calls between LLVM and gpurust code
         if: always()
         run: bash tests/interop.sh
+      - name: Tokens, compared with rustc's lexer
+        if: always()
+        run: bash tests/lexer.sh
       - name: gpurust and cargo gpurust commands
         if: always()
         run: bash tests/cli.sh

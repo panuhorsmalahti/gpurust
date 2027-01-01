@@ -1,0 +1,131 @@
+// Finds the tokens of many files at once. Every byte gets the end of the token that would start there.
+// From the first byte of a file those ends form a chain, which visits exactly the real starts:
+//
+// 1. Blocks of 256 bytes: where a chain that is at some byte leaves the block. Most chains meet, so there
+//    are only a few such places per block.
+// 2. Those places point to each other. Following the pointers in steps of 1, 2, 4, ... from the start of
+//    every file marks the ones that are real.
+// 3. From these, every block marks the starts in it.
+#include "lexer.h"
+#include "scan.h"
+#define SPAN 256u
+
+static __device__ u32 self() { return blockIdx.x * blockDim.x + threadIdx.x; }
+
+// The same as `stops`, for eight bytes at once: each result is the top bit of its byte.
+#define EACH 0x0101010101010101ull
+#define TOP (0x80 * EACH)
+static __device__ u64 is(u64 w, u8 c) { const u64 x = w ^ c * EACH; return ~(((x & ~TOP) + ~TOP) | x) & TOP; }
+static __device__ u64 within(u64 w, u8 from, u8 to) { // only ASCII
+    const u64 x = w & ~TOP;
+    return (x + (0x80 - from) * EACH) & ~(x + (0x7F - to) * EACH) & ~w & TOP;
+}
+static __device__ u64 stop_bytes(u32 which, u64 w) {
+    switch (which) {
+    case AT_LINE_END: return is(w, '\n');
+    case AT_QUOTE: return is(w, '"');
+    case AT_QUOTE_OR_ESCAPE: return is(w, '"') | is(w, '\\');
+    case AT_STAR_OR_SLASH: return is(w, '*') | is(w, '/');
+    case NOT_IN_NAME: return TOP & ~(within(w | 0x20 * EACH, 'a', 'z') | within(w, '0', '9') | is(w, '_'));
+    default: return TOP & ~(within(w, 9, 13) | is(w, ' '));
+    }
+}
+
+// has: whether there are any, for the prefix sum that leads to `next` of Skips. The text has room for
+// whole groups.
+extern "C" __global__ void l_masks(const u64* s, u32 n, u32 groups, u64* mask, u32* has) {
+    const u32 g = self();
+    if (g >= groups) return;
+    const u64 valid = n - g * 64 < 64 ? (1ull << (n - g * 64)) - 1 : ~0ull;
+    u64 m[STOPS] = {};
+    for (u32 k = 0; k < 8; k++) {
+        const u64 w = s[g * 8 + k], end = is(w, END_BYTE);
+        // Multiplying moves the eight bits together.
+        for (u32 c = 0; c < STOPS; c++) m[c] |= (((stop_bytes(c, w) | end) >> 7) * 0x0102040810204080ull >> 56) << (8 * k);
+    }
+    for (u32 c = 0; c < STOPS; c++) { mask[c * groups + g] = m[c] & valid; has[c * groups + g] = (m[c] & valid) != 0; }
+}
+extern "C" __global__ void l_next(const u32* at, const u32* list, u32 total, u32 found, u32* next) {
+    const u32 i = self();
+    if (i < total) next[i] = at[i + 1] < found ? list[at[i + 1]] : total - 1;
+}
+
+extern "C" __global__ void l_ends(const u8* s, u32 n, const u16* page, const u8* flags, u32* next, const u64* mask, const u32* skip, u32 groups) {
+    const u32 i = self();
+    if (i >= n) return;
+    // Not within a character
+    if ((s[i] & 0xC0) == 0x80) { next[i] = i + 1; return; }
+    Lexer l = {s, i, {page, flags}, {mask, skip, groups}};
+    u32 suffix;
+    l.lex(suffix);
+    next[i] = l.p;
+}
+
+// Where the chain from each byte leaves its block: at a byte of a later one.
+extern "C" __global__ void l_exits(const u32* next, u32 n, u32* exit, u32* used) {
+    __shared__ u32 to[2][SPAN];
+    const u32 t = threadIdx.x, base = blockIdx.x * SPAN, i = base + t;
+    to[0][t] = i < n ? next[i] : i;
+    __syncthreads();
+    u32 k = 0;
+    for (u32 step = 1; step < SPAN; step *= 2, k ^= 1) {
+        const u32 x = to[k][t] - base;
+        to[k ^ 1][t] = x < SPAN ? to[k][x] : to[k][t];
+        __syncthreads();
+    }
+    if (i >= n) return;
+    exit[i] = to[k][t];
+    if (t == 0 || to[k][t] != to[k][t - 1]) used[to[k][t]] = 1;
+}
+
+extern "C" __global__ void l_files(const u32* files, u32 n, u32* used) { const u32 i = self(); if (i < n) used[files[i]] = 1; }
+extern "C" __global__ void l_roots(const u32* files, u32 n, const u32* at, u32* real) { const u32 i = self(); if (i < n) real[at[files[i]]] = 1; }
+
+// at: the prefix sum of used. The end of the text, n, is the last place and points to itself.
+extern "C" __global__ void l_places(const u32* at, const u32* exit, u32 n, u32* place, u32* to) {
+    const u32 i = self();
+    if (i > n || (i < n && at[i] == at[i + 1])) return;
+    place[at[i]] = i;
+    to[at[i]] = at[i < n ? exit[i] : n];
+}
+
+extern "C" __global__ void l_follow(const u32* to, u32 n, u32* real, u32* further) {
+    const u32 i = self();
+    if (i >= n) return;
+    if (real[i]) real[to[i]] = 1;
+    further[i] = to[to[i]];
+}
+
+extern "C" __global__ void l_entries(const u32* place, const u32* real, u32 places, u32 n, u32* start) {
+    const u32 k = self();
+    if (k < places && real[k] && place[k] < n) start[place[k]] = 1;
+}
+
+// Follows the chains from the entries of a block.
+extern "C" __global__ void l_starts(const u32* next, u32 n, u32* start) {
+    __shared__ u32 to[2][SPAN], is[SPAN];
+    const u32 t = threadIdx.x, base = blockIdx.x * SPAN, i = base + t;
+    to[0][t] = i < n ? next[i] - base : SPAN;
+    is[t] = i < n && start[i];
+    __syncthreads();
+    u32 k = 0;
+    for (u32 step = 1; step < SPAN; step *= 2, k ^= 1) {
+        const u32 x = to[k][t];
+        if (x < SPAN && is[t]) is[x] = 1;
+        to[k ^ 1][t] = x < SPAN ? to[k][x] : x;
+        __syncthreads();
+    }
+    if (i < n) start[i] = is[t];
+}
+
+extern "C" __global__ void l_list(const u32* at, u32 n, u32* list) { const u32 i = self(); if (i < n && at[i] != at[i + 1]) list[at[i]] = i; }
+
+extern "C" __global__ void l_tokens(const u8* s, const u16* page, const u8* flags, const u32* list, u32 tokens, Token* out, const u64* mask, const u32* skip, u32 groups) {
+    const u32 k = self();
+    if (k >= tokens) return;
+    Lexer l = {s, list[k], {page, flags}, {mask, skip, groups}};
+    Token t;
+    t.start = l.p;
+    t.kind = l.lex(t.suffix);
+    out[k] = t;
+}
