@@ -92,6 +92,22 @@ pub struct Module {
 }
 
 impl Module {
+    /// Windows looks at the code after a call to find out whether a function is at its end already, in
+    /// which case it ignores the function's landing pads. So a call that has one needs something else
+    /// before the end.
+    pub fn separate_epilogues(&mut self) {
+        if self.linux {
+            return;
+        }
+        for c in self.calls.iter().filter(|c| c.pad != u32::MAX) {
+            // Records in between may not need any code.
+            let (call, after) = self.ops[c.op as usize..].split_first_mut().unwrap();
+            if after.iter().take(8).any(|o| matches!(o.op, op::RET | op::FUNCRET | op::TAIL)) {
+                call.w = 1;
+            }
+        }
+    }
+
     /// A function that the optimizer needs.
     pub fn symbol(&mut self, name: &str) -> u32 {
         let found = self.syms.iter().position(|s| s.name == name);

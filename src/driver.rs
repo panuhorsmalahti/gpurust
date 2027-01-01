@@ -109,6 +109,7 @@ fn lower_cgu(tcx: TyCtxt<'_>, name: Symbol) -> Module {
         let _t = Timer::new("optimizing");
         opt::run(&mut m);
     }
+    m.separate_epilogues();
     m
 }
 

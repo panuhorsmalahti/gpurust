@@ -816,6 +816,7 @@ HD void encode(Enc& e, const Op* ops, u32 n, u32 idx, const Frame& fr) {
     }
     case OP_CALL:
         e.b(0xE8); e.rel(REL_CALL, o.c, 0);
+        if (w) e.b(0x90); // nop
         if (o.imm) e.alui(5, 1, RSP, (i32)o.imm);
         break;
     case OP_TAIL:
@@ -839,6 +840,7 @@ HD void encode(Enc& e, const Op* ops, u32 n, u32 idx, const Frame& fr) {
     case OP_CALLP: {
         const u32 in = fa ? (u32)RAX : slot_reg(fr, o, o.a);
         if (fa || in) e.rr(0, 0, 0xFF, 2, in); else e.rm(0, 0, 0xFF, 2, SB, SLOT(o.a, o.aoff));
+        if (w) e.b(0x90);
         if (o.imm) e.alui(5, 1, RSP, (i32)o.imm);
         break;
     }

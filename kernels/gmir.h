@@ -44,7 +44,8 @@ enum OpCode : u8 {
     OP_BREQ,      // if a:w == imm goto c
     OP_ARG,       // register cc = a:w ; F_FLOAT for xmm ; F_STACK: [rsp + c] = a:w, or [rbp + c] if cc == 1
                   // F_BIMM: imm instead of a
-    OP_CALL,      // call symbol c ; imm = bytes of arguments that the callee removes, also for OP_CALLP
+    OP_CALL,      // call symbol c ; imm = bytes of arguments that the callee removes, w = 1 to add a nop.
+                  // Both also for OP_CALLP
     OP_CALLP,     // call *(ptr in a)
     OP_RETGET,    // dst:w = return register cc ; F_FLOAT
     OP_RETSET,    // return register cc = a:w ; F_FLOAT
