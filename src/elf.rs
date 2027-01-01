@@ -149,7 +149,7 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
         for t in debug::dwarf(m, code, &places) {
             let relocs = t.relocs.iter().map(|&(at, to)| match to {
                 debug::Target::Code(p) => (at as u64, SECTION | p.section, R_64, p.offset as i64),
-                debug::Target::Table(i) => (at as u64, SECTION | (first + i as u32), R_32, 0),
+                debug::Target::Table(i, v) => (at as u64, SECTION | (first + i as u32), R_32, v as i64),
             });
             secs.push(Section { name: t.name.into(), ty: PROGBITS, align: 1, relocs: relocs.collect(), bytes: t.bytes, ..Default::default() });
         }

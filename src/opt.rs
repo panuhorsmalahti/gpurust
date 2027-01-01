@@ -3,7 +3,7 @@
 //! callees, so that this can move to the GPU.
 use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 
-use crate::{gmir::*, module::*};
+use crate::{debug::Debug, gmir::*, module::*};
 
 /// Functions with more records than this are not inlined.
 fn limit(how: Inline) -> usize {
@@ -134,6 +134,7 @@ fn extend(v: i64, w: u32, signed: bool) -> i64 {
 
 pub fn run(m: &mut Module) {
     let mut bodies = take_apart(m);
+    let mut debug = m.debug.take();
     let by_sym: FxHashMap<u32, usize> = m.func_syms.iter().enumerate()
         .filter(|&(_, s)| matches!(m.syms[*s as usize].linkage, Linkage::Local | Linkage::Export)).map(|(i, s)| (*s, i)).collect();
     let copies = m.syms.iter().enumerate().filter(|(_, s)| matches!(&*s.name, "memcpy" | "memmove")).map(|(i, _)| i as u32).collect();
@@ -153,9 +154,9 @@ pub fn run(m: &mut Module) {
             stack.pop();
             if state[f] == 1 {
                 let mut b = std::mem::replace(&mut bodies[f], Body { recs: vec![], slots: vec![], out_area: 0, funclet: u32::MAX });
-                inline(&mut b, |sym| {
+                inline(&mut b, &mut debug, |sym| {
                     let g = *by_sym.get(&sym)?;
-                    (state[g] == 2).then(|| &bodies[g])
+                    (state[g] == 2).then(|| (g as u32, &bodies[g]))
                 });
                 optimize(&mut b, &copies);
                 bodies[f] = b;
@@ -164,6 +165,7 @@ pub fn run(m: &mut Module) {
             }
         }
     }
+    m.debug = debug;
     put_together(m, bodies);
 }
 
@@ -296,7 +298,7 @@ fn inlinable(b: &Body, limit: usize) -> bool {
             && !(r.o.op == op::LEA && r.o.f & F_STACK != 0))
 }
 
-fn inline<'a>(b: &mut Body, callee: impl Fn(u32) -> Option<&'a Body>) {
+fn inline<'a>(b: &mut Body, debug: &mut Option<Debug>, callee: impl Fn(u32) -> Option<(u32, &'a Body)>) {
     let old = std::mem::take(&mut b.recs);
     let mut out: Vec<Rec> = Vec::with_capacity(old.len());
     let mut at = vec![0u32; old.len() + 1];
@@ -308,7 +310,8 @@ fn inline<'a>(b: &mut Body, callee: impl Fn(u32) -> Option<&'a Body>) {
         let r = old[k];
         let site = (r.o.op == op::CALL && k < b.funclet as usize && out.len() < LARGE && !matches!(r.call, Some((_, PadAction::Catch))))
             .then(|| callee(r.o.c)).flatten();
-        if let Some(c) = site && let Some((next, start)) = expand(b, &old, k, c, &mut out) {
+        if let Some((f, c)) = site && let Some((next, start)) = expand(b, &old, k, c, &mut out) {
+            if let Some(d) = debug { nest_lines(d, &mut out[start..], r.line, f) }
             // Keep the targets of pads that came along.
             for (j, x) in out.iter().enumerate().skip(start) {
                 if x.call.is_some_and(|c| c.0 != u32::MAX) { pending.push(j) }
@@ -329,6 +332,24 @@ fn inline<'a>(b: &mut Body, callee: impl Fn(u32) -> Option<&'a Body>) {
     }
     if b.funclet != u32::MAX { b.funclet = at[b.funclet as usize] }
     b.recs = out;
+}
+
+/// Marks the lines of records that come from the inlined function.
+const INNER: u32 = 1 << 31;
+
+/// Lines of the inlined function `f` become lines in a call at `call`.
+fn nest_lines(d: &mut Debug, recs: &mut [Rec], call: u32, f: u32) {
+    let mut done: FxHashMap<u32, u32> = FxHashMap::default();
+    for r in recs {
+        if r.line & INNER == 0 || r.line == u32::MAX && call == u32::MAX { continue }
+        r.line = *done.entry(r.line).or_insert_with(|| {
+            let at = |k: u32| d.lines.get(k as usize).copied();
+            let (Some(from), Some(c)) = (at(r.line & !INNER), at(call)) else { return call };
+            let Some(new) = d.nest(from, c, f) else { return call };
+            d.lines.push(new);
+            d.lines.len() as u32 - 1
+        });
+    }
 }
 
 /// Replaces the call at `old[k]`, whose arguments are at the end of `out`. Returns where to continue
@@ -403,7 +424,7 @@ fn expand(b: &mut Body, old: &[Rec], k: usize, c: &Body, out: &mut Vec<Rec>) -> 
             _ => {
                 if is_branch(&o) { jumps.push(out.len()) }
                 let call = r.call.and(site.call);
-                out.push(Rec { call, ..with(o) });
+                out.push(Rec { call, line: r.line | INNER, ..with(o) });
             }
         }
     }

@@ -67,7 +67,10 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
     debug_assert!(relocs.next().is_none());
     unwind_tables(m, code, &text, split, &mut secs);
     if m.debug.as_ref().is_some_and(|d| !d.lines.is_empty()) {
-        let (shared, functions) = debug::codeview(m, code);
+        let debug::CodeView { shared, functions, types } = debug::codeview(m, code);
+        if !types.is_empty() {
+            secs.push(Section { name: ".debug$T".into(), flags: DEBUG, align: 1, bytes: types, ..Default::default() });
+        }
         let mut last = secs.len();
         secs.push(Section { name: ".debug$S".into(), flags: DEBUG, align: 1, bytes: shared, ..Default::default() });
         for (i, bytes, places) in functions {

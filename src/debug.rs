@@ -21,6 +21,29 @@ pub struct Line {
     pub file: u32,
     pub line: u32,
     pub column: u32,
+    /// The inlined call that the code belongs to, an index into `sites`.
+    pub site: u32,
+}
+
+/// An inlined call. Entry 0 of the list stands for code that was not inlined.
+#[derive(Copy, Clone, PartialEq, Eq, Hash)]
+pub struct Site {
+    /// Index of the inlined function in `subjects`.
+    callee: u32,
+    /// Where the call is.
+    file: u32,
+    line: u32,
+    column: u32,
+    /// The inlined call that contains the call.
+    parent: u32,
+}
+
+/// A function as debuggers describe it.
+pub struct Subject {
+    linkage: String,
+    name: String,
+    file: u32,
+    line: u32,
 }
 
 #[derive(Default)]
@@ -29,23 +52,28 @@ pub struct Debug {
     pub files: Vec<File>,
     /// In record order. Each applies until the next one or the end of the function.
     pub lines: Vec<Line>,
-    /// Readable names of functions, by index.
-    pub names: FxHashMap<u32, String>,
+    /// Which of the subjects a function is.
+    pub names: FxHashMap<u32, u32>,
+    pub subjects: Vec<Subject>,
+    sites: Vec<Site>,
+    site_ids: FxHashMap<Site, u32>,
+    subject_ids: FxHashMap<String, u32>,
     ids: FxHashMap<StableSourceFileId, u32>,
 }
 
 impl Debug {
     pub fn new(tcx: TyCtxt<'_>) -> Self {
         let directory = tcx.sess.source_map().working_dir().path(RemapPathScopeComponents::DEBUGINFO);
-        Debug { directory: directory.to_string_lossy().into_owned(), ..Default::default() }
+        let none = Site { callee: 0, file: 0, line: 0, column: 0, parent: 0 };
+        Debug { directory: directory.to_string_lossy().into_owned(), sites: vec![none], ..Default::default() }
     }
 
-    /// Says that the code from record `op` on comes from `span`.
-    pub fn mark(&mut self, tcx: TyCtxt<'_>, op: u32, span: Span) {
+    /// File, line and column.
+    fn locate(&mut self, tcx: TyCtxt<'_>, span: Span) -> Option<(u32, u32, u32)> {
         if span.is_dummy() {
-            return;
+            return None;
         }
-        let Ok(SourceFileAndLine { sf, line }) = tcx.sess.source_map().lookup_line(span.lo()) else { return };
+        let SourceFileAndLine { sf, line } = tcx.sess.source_map().lookup_line(span.lo()).ok()?;
         let column = (sf.relative_position(span.lo()) - sf.lines()[line]).to_u32() + 1;
         let directory = &self.directory;
         let files = &mut self.files;
@@ -62,13 +90,95 @@ impl Debug {
             files.push(File { path, hash: sf.src_hash.kind, hash_bytes: sf.src_hash.hash_bytes().to_vec() });
             files.len() as u32 - 1
         });
-        let new = Line { op, file, line: line as u32 + 1, column };
+        Some((file, line as u32 + 1, column))
+    }
+
+    /// Says that the code from record `op` on comes from `span`, in an inlined call or not.
+    pub fn mark(&mut self, tcx: TyCtxt<'_>, op: u32, span: Span, site: u32) {
+        let Some((file, line, column)) = self.locate(tcx, span) else { return };
+        let new = Line { op, file, line, column, site };
         match self.lines.last_mut() {
             Some(l) if l.op == op => *l = new,
             Some(l) if Line { op, ..*l } == new => {}
             _ => self.lines.push(new),
         }
     }
+
+    pub fn subject<'tcx>(&mut self, tcx: TyCtxt<'tcx>, i: Instance<'tcx>) -> u32 {
+        let linkage = tcx.symbol_name(i).name;
+        if let Some(&s) = self.subject_ids.get(linkage) {
+            return s;
+        }
+        let (file, line, _) = self.locate(tcx, tcx.def_span(i.def_id())).unwrap_or((u32::MAX, 0, 0));
+        self.subjects.push(Subject { linkage: linkage.into(), name: function_name(tcx, i), file, line });
+        let s = self.subjects.len() as u32 - 1;
+        self.subject_ids.insert(linkage.into(), s);
+        s
+    }
+
+    fn add_site(&mut self, s: Site) -> u32 {
+        let sites = &mut self.sites;
+        *self.site_ids.entry(s).or_insert_with(|| {
+            sites.push(s);
+            sites.len() as u32 - 1
+        })
+    }
+
+    /// A call to `callee` at `span`, which is itself in the inlined call `parent` or not.
+    pub fn inlined(&mut self, tcx: TyCtxt<'_>, callee: u32, span: Span, parent: u32) -> u32 {
+        match self.locate(tcx, span) {
+            Some((file, line, column)) => self.add_site(Site { callee, file, line, column, parent }),
+            None => parent,
+        }
+    }
+
+    /// The position `l` of a function after a call to it at `call` was inlined. None if the function
+    /// has no name to show.
+    pub fn nest(&mut self, l: Line, call: Line, callee: u32) -> Option<Line> {
+        let callee = *self.names.get(&callee)?;
+        let mut site = self.add_site(Site { callee, file: call.file, line: call.line, column: call.column, parent: call.site });
+        let chain: Vec<_> = self.chain(l.site).collect();
+        for &s in chain.iter().rev() {
+            site = self.add_site(Site { parent: site, ..self.sites[s as usize] });
+        }
+        Some(Line { site, ..l })
+    }
+
+    /// The inlined call `site` and those around it, innermost first.
+    fn chain(&self, site: u32) -> impl Iterator<Item = u32> + '_ {
+        std::iter::successors(Some(site), |s| Some(self.sites[*s as usize].parent)).take_while(|s| *s != 0)
+    }
+}
+
+/// Inlined calls in a function.
+#[derive(Default)]
+struct Inlined {
+    /// Calls in each call, or in the function itself (0).
+    calls: FxHashMap<u32, Vec<u32>>,
+    /// The code of each call: start, end, file, line. Ranges do not overlap and are in order.
+    code: FxHashMap<u32, Vec<[u32; 4]>>,
+}
+
+fn inlined(d: &Debug, size: u32, rows: &[(u32, Line)]) -> Inlined {
+    let mut all = Inlined::default();
+    for (k, &(start, l)) in rows.iter().enumerate() {
+        let end = rows.get(k + 1).map_or(size, |r| r.0);
+        if start == end { continue }
+        let (mut file, mut line) = (l.file, l.line);
+        for s in d.chain(l.site) {
+            let site = d.sites[s as usize];
+            let code = all.code.entry(s).or_insert_with(|| {
+                all.calls.entry(site.parent).or_default().push(s);
+                vec![]
+            });
+            match code.last_mut() {
+                Some(c) if c[1..] == [start, file, line] => c[1] = end,
+                _ => code.push([start, end, file, line]),
+            }
+            (file, line) = (site.file, site.line);
+        }
+    }
+    all
 }
 
 /// The name that debuggers show. On Windows it includes the path, like in C++ there.
@@ -105,7 +215,7 @@ fn rows<'a>(m: &'a Module, d: &'a Debug, code: &'a Code) -> impl Iterator<Item =
 }
 
 fn name(m: &Module, d: &Debug, func: usize) -> String {
-    d.names.get(&(func as u32)).cloned().unwrap_or_else(|| m.syms[m.func_syms[func] as usize].name.clone())
+    d.names.get(&(func as u32)).map(|s| d.subjects[*s as usize].name.clone()).unwrap_or_else(|| m.syms[m.func_syms[func] as usize].name.clone())
 }
 
 fn cstr(out: &mut Vec<u8>, s: &str) {
@@ -130,8 +240,8 @@ fn patch_len(out: &mut [u8], at: usize) {
 pub enum Target {
     /// 64-bit address of code.
     Code(Place),
-    /// 32-bit offset into the section with this index among the returned ones.
-    Table(usize),
+    /// 32-bit offset into the section with this index among the returned ones, and the value.
+    Table(usize, u32),
 }
 
 pub struct Table {
@@ -172,13 +282,17 @@ pub fn dwarf(m: &Module, code: &Code, places: &[Place]) -> Vec<Table> {
         t.bytes.extend_from_slice(&[0; 8]);
     };
     let reference = |t: &mut Table, to: usize| {
-        t.relocs.push((t.bytes.len() as u32, Target::Table(to)));
+        t.relocs.push((t.bytes.len() as u32, Target::Table(to, 0)));
         t.bytes.extend_from_slice(&[0; 4]);
     };
 
     // (attribute, form) pairs of a compile unit and of a function
     abbrev.bytes.extend_from_slice(&[1, 0x11, 1, 0x25, 8, 0x13, 5, 0x03, 8, 0x10, 0x17, 0x1b, 8, 0x11, 1, 0x55, 0x17, 0, 0]);
     abbrev.bytes.extend_from_slice(&[2, 0x2e, 0, 0x6e, 8, 0x03, 8, 0x11, 1, 0x12, 6, 0x3a, 0x0f, 0x3b, 0x0f, 0x40, 0x18, 0, 0]);
+    abbrev.bytes.extend_from_slice(&[3, 0x2e, 1, 0x6e, 8, 0x03, 8, 0x11, 1, 0x12, 6, 0x3a, 0x0f, 0x3b, 0x0f, 0x40, 0x18, 0, 0]); // has inlined calls
+    abbrev.bytes.extend_from_slice(&[4, 0x2e, 0, 0x6e, 8, 0x03, 8, 0x3a, 0x0f, 0x3b, 0x0f, 0x20, 0x0b, 0, 0]); // what was inlined
+    abbrev.bytes.extend_from_slice(&[5, 0x1d, 1, 0x31, 0x13, 0x55, 0x17, 0x58, 0x0f, 0x59, 0x0f, 0x57, 0x0f, 0, 0]); // an inlined call
+    abbrev.bytes.extend_from_slice(&[6, 0x1d, 0, 0x31, 0x13, 0x55, 0x17, 0x58, 0x0f, 0x59, 0x0f, 0x57, 0x0f, 0, 0]); // without more in it
     abbrev.bytes.push(0);
 
     info.bytes.extend_from_slice(&[0, 0, 0, 0, 4, 0]); // length, version
@@ -213,12 +327,31 @@ pub fn dwarf(m: &Module, code: &Code, places: &[Place]) -> Vec<Table> {
     let header = (line.bytes.len() - 10) as u32;
     line.bytes[6..10].copy_from_slice(&header.to_le_bytes());
 
+    // The list of ranges of the unit ends at the first pair of zeros, so others go to the end.
+    let mut more_ranges = table("");
+    let mut pending = vec![];
+    let mut origins: FxHashMap<u32, u32> = FxHashMap::default();
     for (i, size, rows) in rows(m, d, code) {
         let Some(first) = rows.first().map(|r| r.1) else { continue };
+        let inner = inlined(d, size, &rows);
+        for s in inner.code.keys() {
+            let callee = d.sites[*s as usize].callee;
+            origins.entry(callee).or_insert_with(|| {
+                let (b, x) = (&mut info.bytes, &d.subjects[callee as usize]);
+                let at = b.len() as u32;
+                b.push(4);
+                cstr(b, &x.linkage);
+                cstr(b, &x.name);
+                uleb(b, x.file.wrapping_add(1));
+                uleb(b, x.line);
+                b.push(1); // DW_INL_inlined
+                at
+            });
+        }
         let place = places[i];
         let end = Place { offset: place.offset + size, ..place };
 
-        info.bytes.push(2);
+        info.bytes.push(if inner.calls.is_empty() { 2 } else { 3 });
         cstr(&mut info.bytes, &m.syms[m.func_syms[i] as usize].name);
         cstr(&mut info.bytes, &name(m, d, i));
         address(&mut info, place);
@@ -228,6 +361,35 @@ pub fn dwarf(m: &Module, code: &Code, places: &[Place]) -> Vec<Table> {
         info.bytes.extend_from_slice(&[1, 0x56]); // the frame is relative to rbp
         address(&mut ranges, place);
         address(&mut ranges, end);
+        let mut todo: Vec<Option<u32>> = vec![];
+        let enter = |todo: &mut Vec<Option<u32>>, s: u32| {
+            let calls = inner.calls.get(&s);
+            if let Some(calls) = calls {
+                todo.push(None);
+                todo.extend(calls.iter().rev().map(|c| Some(*c)));
+            }
+            calls.is_some()
+        };
+        enter(&mut todo, 0);
+        while let Some(next) = todo.pop() {
+            let Some(s) = next else { info.bytes.push(0); continue };
+            let site = d.sites[s as usize];
+            info.bytes.push(if enter(&mut todo, s) { 5 } else { 6 });
+            u32le(&mut info.bytes, origins[&site.callee]);
+            pending.push((info.bytes.len() as u32, more_ranges.bytes.len() as u32));
+            info.bytes.extend_from_slice(&[0; 4]);
+            for v in [site.file + 1, site.line, site.column] {
+                uleb(&mut info.bytes, v);
+            }
+            // Ranges are relative to the start of the function.
+            more_ranges.bytes.extend_from_slice(&[0xFF; 8]);
+            address(&mut more_ranges, place);
+            for part in inner.code[&s].chunk_by(|a, b| a[1] == b[0]) {
+                more_ranges.bytes.extend_from_slice(&(part[0][0] as u64).to_le_bytes());
+                more_ranges.bytes.extend_from_slice(&(part.last().unwrap()[1] as u64).to_le_bytes());
+            }
+            more_ranges.bytes.extend_from_slice(&[0; 16]);
+        }
 
         line.bytes.extend_from_slice(&[0, 9, 2]);
         address(&mut line, place);
@@ -263,6 +425,10 @@ pub fn dwarf(m: &Module, code: &Code, places: &[Place]) -> Vec<Table> {
     }
     info.bytes.push(0);
     ranges.bytes.extend_from_slice(&[0; 16]);
+    let base = ranges.bytes.len() as u32;
+    ranges.bytes.extend(more_ranges.bytes);
+    ranges.relocs.extend(more_ranges.relocs.into_iter().map(|(at, to)| (at + base, to)));
+    info.relocs.extend(pending.into_iter().map(|(at, to)| (at, Target::Table(RANGES, base + to))));
     patch_len(&mut info.bytes, 0);
     patch_len(&mut line.bytes, 0);
     vec![abbrev, info, line, ranges]
@@ -301,9 +467,52 @@ fn name_field(out: &mut Vec<u8>, s: &str) {
     cstr(out, &s[..end]);
 }
 
-/// The part that all functions share, and for each function its index, contents, and the places that
-/// need a section offset (4 bytes) followed by a section number (2 bytes).
-pub fn codeview(m: &Module, code: &Code) -> (Vec<u8>, Vec<(usize, Vec<u8>, Vec<u32>)>) {
+/// Numbers in the description of an inlined call.
+fn compressed(out: &mut Vec<u8>, v: u32) {
+    match v {
+        0..0x80 => out.push(v as u8),
+        0x80..0x4000 => out.extend_from_slice(&(v as u16 | 0x8000).to_be_bytes()),
+        _ => out.extend_from_slice(&(v & 0x1FFF_FFFF | 0xC000_0000).to_be_bytes()),
+    }
+}
+
+/// Code and lines of an inlined call whose function starts at `file` and `line`.
+fn annotations(out: &mut Vec<u8>, code: &[[u32; 4]], mut file: u32, mut line: u32, checksums: &[u32]) {
+    let mut at = 0;
+    for (k, &[start, end, f, l]) in code.iter().enumerate() {
+        // Longer records do not exist.
+        if out.len() > 50_000 { return }
+        if f != file {
+            out.push(5);
+            compressed(out, checksums[f as usize]);
+        }
+        let by = l as i32 - line as i32;
+        if by != 0 {
+            out.push(6);
+            compressed(out, by.unsigned_abs() << 1 | (by < 0) as u32);
+        }
+        out.push(3);
+        compressed(out, start - at);
+        (at, file, line) = (start, f, l);
+        if code.get(k + 1).is_none_or(|n| n[0] != end) {
+            out.push(4);
+            compressed(out, end - start);
+            at = end;
+        }
+    }
+}
+
+pub struct CodeView {
+    /// The part that all functions share.
+    pub shared: Vec<u8>,
+    /// For each function its index, contents, and the places that need a section offset (4 bytes)
+    /// followed by a section number (2 bytes).
+    pub functions: Vec<(usize, Vec<u8>, Vec<u32>)>,
+    /// The type section, which names the inlined functions.
+    pub types: Vec<u8>,
+}
+
+pub fn codeview(m: &Module, code: &Code) -> CodeView {
     let d = m.debug.as_ref().unwrap();
     let mut shared = vec![];
     u32le(&mut shared, 4);
@@ -343,7 +552,20 @@ pub fn codeview(m: &Module, code: &Code) -> (Vec<u8>, Vec<(usize, Vec<u8>, Vec<u
     });
     subsection(&mut shared, 0xF3, |b| b.extend_from_slice(&strings));
 
-    let functions = rows(m, d, code).filter(|(_, _, rows)| !rows.is_empty()).map(|(i, size, rows)| {
+    const FIRST: u32 = 0x1002;
+    let mut ids: FxHashMap<u32, u32> = FxHashMap::default();
+    let mut callees = vec![];
+
+    let functions = rows(m, d, code).filter(|(_, _, rows)| !rows.is_empty()).map(|(i, size, mut rows)| {
+        let inner = inlined(d, size, &rows);
+        // These lines are those of the function itself. Inlined code counts as the call.
+        for (_, l) in &mut rows {
+            if let Some(s) = d.chain(l.site).last() {
+                let s = d.sites[s as usize];
+                *l = Line { file: s.file, line: s.line, column: s.column, site: 0, op: l.op };
+            }
+        }
+        rows.dedup_by(|b, a| (b.1.file, b.1.line, b.1.column) == (a.1.file, a.1.line, a.1.column));
         let (mut out, mut places) = (vec![], vec![]);
         let mut place = |b: &mut Vec<u8>| {
             places.push(b.len() as u32);
@@ -360,6 +582,25 @@ pub fn codeview(m: &Module, code: &Code) -> (Vec<u8>, Vec<(usize, Vec<u8>, Vec<u
                 b.push(0);
                 name_field(b, &name(m, d, i));
             });
+            let mut todo: Vec<Option<u32>> = inner.calls.get(&0).into_iter().flatten().rev().map(|s| Some(*s)).collect();
+            while let Some(next) = todo.pop() {
+                let Some(s) = next else { record(b, 0x114E, |_| {}); continue };
+                let callee = d.sites[s as usize].callee;
+                let id = *ids.entry(callee).or_insert_with(|| {
+                    callees.push(callee);
+                    FIRST + callees.len() as u32 - 1
+                });
+                record(b, 0x114D, |b| {
+                    b.extend_from_slice(&[0; 8]); // parent and end, for the linker
+                    u32le(b, id);
+                    let x = &d.subjects[callee as usize];
+                    let mut text = vec![];
+                    annotations(&mut text, &inner.code[&s], if x.file == u32::MAX { 0 } else { x.file }, x.line, &checksums);
+                    b.extend(text);
+                });
+                todo.push(None);
+                todo.extend(inner.calls.get(&s).into_iter().flatten().rev().map(|s| Some(*s)));
+            }
             record(b, 0x0006, |_| {});
         });
         subsection(&mut out, 0xF2, |b| {
@@ -383,5 +624,31 @@ pub fn codeview(m: &Module, code: &Code) -> (Vec<u8>, Vec<(usize, Vec<u8>, Vec<u
         (i, out, places)
     });
     let functions = functions.collect();
-    (shared, functions)
+    let mut types = vec![];
+    if !callees.is_empty() {
+        subsection(&mut shared, 0xF6, |b| {
+            u32le(b, 0);
+            for (k, c) in callees.iter().enumerate() {
+                let x = &d.subjects[*c as usize];
+                u32le(b, FIRST + k as u32);
+                u32le(b, checksums[if x.file == u32::MAX { 0 } else { x.file as usize }]);
+                u32le(b, x.line);
+            }
+        });
+        u32le(&mut types, 4);
+        record(&mut types, 0x1201, |b| u32le(b, 0)); // no arguments
+        record(&mut types, 0x1008, |b| { // returns nothing
+            u32le(b, 3);
+            u32le(b, 0);
+            u32le(b, 0x1000);
+        });
+        for c in callees {
+            record(&mut types, 0x1601, |b| {
+                u32le(b, 0);
+                u32le(b, 0x1001);
+                name_field(b, &d.subjects[c as usize].name);
+            });
+        }
+    }
+    CodeView { shared, functions, types }
 }
