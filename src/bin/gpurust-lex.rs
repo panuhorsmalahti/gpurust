@@ -1,5 +1,5 @@
 //! `gpurust-lex [--cpu] [--random <files>] <files and folders>`: splits all Rust files into tokens,
-//! compares them with those of rustc's lexer, and prints how long both took. Random files consist of
+//! compares them with those of rustc's lexer, matches brackets, and prints how long both took. Random files consist of
 //! pieces that are hard to tell apart.
 #![feature(rustc_private)]
 // The library and this program must share one copy of the compiler.
@@ -59,7 +59,7 @@ fn main() {
     files.extend(made);
     let tables = Tables::new();
     let gpu = (!cpu).then(|| GpuLexer::new(Tables::new()).unwrap_or_else(|e| { eprintln!("gpurust-lex: {e}"); std::process::exit(1) }));
-    let (mut bytes, mut tokens, mut bad) = (0, 0, 0);
+    let (mut bytes, mut tokens, mut bad, mut unmatched) = (0, 0, 0, 0);
     let mut times = [0.0; 3];
     let mut rest = &files[..];
     while !rest.is_empty() {
@@ -69,14 +69,20 @@ fn main() {
         let (now, later) = rest.split_at(n);
         rest = later;
         let texts: Vec<&str> = now.iter().map(|f| &f.1[..]).collect();
-        let time = |k: usize, times: &mut [f64; 3], f: &dyn Fn() -> Vec<Token>| { let t = Instant::now(); let r = f(); times[k] += t.elapsed().as_secs_f64(); r };
-        let right = time(0, &mut times, &|| lex_rustc(&texts));
-        let mut all = vec![("CPU", time(1, &mut times, &|| lex_cpu(&Text::new(&texts), &tables)))];
+        let time = |k: usize, times: &mut [f64; 3], f: &dyn Fn() -> (Vec<Token>, Option<Brackets>)| { let t = Instant::now(); let r = f(); times[k] += t.elapsed().as_secs_f64(); r };
+        let right = time(0, &mut times, &|| (lex_rustc(&texts), None)).0;
+        let brackets = brackets_cpu(&right, now.len());
+        unmatched += brackets.bad.iter().filter(|b| **b != 0).count();
+        let mut all = vec![("CPU", time(1, &mut times, &|| (lex_cpu(&Text::new(&texts), &tables), None)))];
         if let Some(g) = &gpu {
             g.lex(&Text::new(&texts[..1])).ok();
-            all.push(("GPU", time(2, &mut times, &|| g.lex(&Text::new(&texts)).unwrap_or_else(|e| { eprintln!("gpurust-lex: {e}"); std::process::exit(1) }))));
+            all.push(("GPU", time(2, &mut times, &|| g.lex(&Text::new(&texts)).map(|(t, b)| (t, Some(b))).unwrap_or_else(|e| { eprintln!("gpurust-lex: {e}"); std::process::exit(1) }))));
         }
-        for (name, tokens) in &all {
+        for (name, (tokens, found)) in &all {
+            if *tokens == right && let Some(b) = found && *b != brackets {
+                bad += 1;
+                println!("{name}: different brackets, first at token {:?}, bad files {}", b.partner.iter().zip(&brackets.partner).position(|(x, y)| x != y), b.bad == brackets.bad);
+            }
             if *tokens == right { continue }
             bad += 1;
             let i = (0..).find(|i| tokens.get(*i) != right.get(*i)).unwrap();
@@ -89,7 +95,7 @@ fn main() {
         tokens += right.len();
     }
     let speed = |t: f64| if t > 0.0 { format!("{:.0} ms ({:.0} MB/s)", t * 1e3, bytes as f64 / 1e6 / t) } else { "-".into() };
-    println!("{} files, {:.1} MB, {tokens} tokens: {}", files.len(), bytes as f64 / 1e6, if bad == 0 { "the same as rustc's" } else { "DIFFERENT" });
+    println!("{} files, {:.1} MB, {tokens} tokens, {unmatched} files with unmatched brackets: {}", files.len(), bytes as f64 / 1e6, if bad == 0 { "the same as rustc's" } else { "DIFFERENT" });
     println!("rustc_lexer {}, CPU {}, GPU {}", speed(times[0]), speed(times[1]), speed(times[2]));
     std::process::exit((bad > 0) as i32);
 }

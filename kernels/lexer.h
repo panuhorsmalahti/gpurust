@@ -7,7 +7,7 @@
 #else
 #define LX inline
 #endif
-typedef unsigned char u8; typedef unsigned short u16; typedef unsigned int u32; typedef unsigned long long u64;
+typedef unsigned char u8; typedef unsigned short u16; typedef unsigned int u32; typedef int i32; typedef unsigned long long u64;
 
 // One-symbol tokens have the symbol as their kind.
 enum Kind : u32 {
@@ -49,6 +49,12 @@ LX bool stops(u32 which, u8 c) {
 struct Skips { const u64* mask; const u32* next; u32 groups; };
 
 struct Token { u32 start, kind, suffix; }; // where the suffix of a literal starts in it
+
+// Brackets. Each has a partner, or NONE. Files are bad if a bracket in them has none, or one of another shape.
+#define NONE ~0u
+LX bool opens(u32 kind) { return kind == '(' || kind == '[' || kind == '{'; }
+LX bool closes(u32 kind) { return kind == ')' || kind == ']' || kind == '}'; }
+LX bool fits(u32 open, u32 close) { return close == (open == '(' ? ')' : open + 2); }
 
 struct Lexer {
     const u8* s;

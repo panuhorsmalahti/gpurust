@@ -184,7 +184,9 @@ Shebangs and frontmatter are not handled: whoever calls the lexer has to skip th
 
 ### 6.2 Parsing
 
-Build the delimiter match table with a prefix sum and sort. Parse item outlines per file, then parse function bodies independently, one per warp, into a flat AST.
+**Implemented so far:** matching the brackets, in `kernels/lexer.cu`. The nesting depth of every token is a prefix sum. The partner of an opening bracket is the first later token after which the depth is back to what it was, which a tree of minimums over groups of 16 finds in a few steps. Files where a bracket has no partner or the wrong one are marked, so that they can go to rustc for its error messages. `tests/lexer.sh` compares all of this with a stack on the CPU.
+
+**Next:** parse item outlines per file, then parse function bodies independently, one per warp, into a flat AST.
 
 ### 6.3 Macro expansion and name resolution
 
@@ -444,7 +446,7 @@ The measurements in section 8 fail the gate for debug builds: the stages planned
 | `kernels/codegen.h` | x86-64 encoder, shared by the GPU and the CPU reference |
 | `kernels/kernels.cu` | Registers, frame layout, sizing, encoding |
 | `kernels/scan.h` | Prefix sums |
-| `kernels/lexer.h`, `kernels/lexer.cu`, `src/lexer.rs` | The lexer (section 6.1), not used by builds yet |
+| `kernels/lexer.h`, `kernels/lexer.cu`, `src/lexer.rs` | The lexer and the matching of brackets (sections 6.1 and 6.2), not used by builds yet |
 
 **What runs on the GPU:** register allocation, stack frame layout, instruction selection, encoding, branch resolution and relocation generation. **What does not yet:** everything up to and including MIR lowering, and object file writing.
 

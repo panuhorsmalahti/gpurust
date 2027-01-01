@@ -288,10 +288,11 @@ impl Gpu {
     }
     pub fn zeros(&self, words: usize) -> R<DevPtr> {
         let p = self.alloc(4 * words)?;
-        if words > 0 {
-            chk("cuMemsetD32", unsafe { (self.cu.memset)(p, 0, words) })?;
-        }
+        self.fill(p, 0, words)?;
         Ok(p)
+    }
+    pub fn fill(&self, p: DevPtr, value: u32, words: usize) -> R<()> {
+        if words == 0 { Ok(()) } else { chk("cuMemsetD32", unsafe { (self.cu.memset)(p, value, words) }) }
     }
     pub fn upload<T: Copy>(&self, p: DevPtr, v: &[T]) -> R<()> {
         if v.is_empty() {

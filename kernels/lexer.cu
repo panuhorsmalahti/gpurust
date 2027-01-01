@@ -129,3 +129,57 @@ extern "C" __global__ void l_tokens(const u8* s, const u16* page, const u8* flag
     t.kind = l.lex(t.suffix);
     out[k] = t;
 }
+
+// --- brackets ---
+// An opening bracket belongs to the first later token after which the depth is what it was before. To find
+// it, a tree has the smallest depth of every 16 tokens, of every 16 of those, and so on.
+#define FAN 16u
+
+// step: what a token adds to the depth. file: whether it ends a file.
+extern "C" __global__ void b_steps(const Token* tokens, u32 n, u32* step, u32* file) {
+    const u32 i = self();
+    if (i >= n) return;
+    step[i] = opens(tokens[i].kind) ? 1u : closes(tokens[i].kind) ? ~0u : 0u;
+    file[i] = tokens[i].kind == T_END;
+}
+
+// Writes n / 16 values for the n below.
+extern "C" __global__ void b_smallest(const i32* below, u32 n, i32* level) {
+    const u32 i = self();
+    if (i * FAN >= n) return;
+    i32 m = below[i * FAN];
+    for (u32 k = i * FAN + 1; k < n && k < (i + 1) * FAN; k++) if (below[k] < m) m = below[k];
+    level[i] = m;
+}
+
+// depth: before every token, and after the last one. Level 0 of the tree is depth + 1, so has n values.
+extern "C" __global__ void b_partners(const Token* tokens, const i32* depth, const u32* file, u32 n, const u32* level, const i32* tree, u32 levels,
+                                      u32* partner, u32* bad) {
+    const u32 i = self();
+    if (i >= n || !opens(tokens[i].kind)) return;
+    const i32 want = depth[i];
+    u32 l = 0, k = i + 1;
+    const auto size = [&](u32 l) { return level[l + 1] - level[l]; };
+    const auto low = [&](u32 l, u32 k) { return l ? tree[level[l] + k] : depth[k + 1]; };
+    for (;;) {
+        while (k < size(l) && k % FAN && low(l, k) > want) k++;
+        if (k >= size(l)) { bad[file[i]] = 1; return; }
+        if (low(l, k) <= want) break;
+        // All of this group are larger.
+        if (l + 1 == levels) { bad[file[i]] = 1; return; }
+        k /= FAN; l++;
+        if (k >= size(l)) { bad[file[i]] = 1; return; }
+        if (low(l, k) <= want) break;
+        k++;
+    }
+    while (l) { l--; k *= FAN; while (low(l, k) > want) k++; }
+    if (file[k] != file[i]) { bad[file[i]] = 1; return; }
+    partner[i] = k;
+    partner[k] = i;
+    if (!fits(tokens[i].kind, tokens[k].kind)) bad[file[i]] = 1;
+}
+
+extern "C" __global__ void b_closing(const Token* tokens, const u32* file, const u32* partner, u32 n, u32* bad) {
+    const u32 i = self();
+    if (i < n && closes(tokens[i].kind) && partner[i] == NONE) bad[file[i]] = 1;
+}

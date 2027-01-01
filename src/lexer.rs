@@ -7,17 +7,22 @@ static LEXER: Program = Program {
     source: include_str!("../kernels/lexer.cu"),
     headers: &[("lexer.h", include_str!("../kernels/lexer.h")), SCAN],
     kernels: &["l_masks", "l_next", "l_ends", "l_exits", "l_files", "l_roots", "l_places", "l_follow", "l_entries", "l_starts", "l_list", "l_tokens",
-        "k_scan_reduce", "k_scan_totals", "k_scan_apply"],
+        "b_steps", "b_smallest", "b_partners", "b_closing", "k_scan_reduce", "k_scan_totals", "k_scan_apply"],
 };
 
 unsafe extern "C" {
     fn cpu_lex(s: *const u8, n: u32, page: *const u16, flags: *const u8, out: *mut Token) -> u32;
+    fn cpu_brackets(tokens: *const Token, n: u32, partner: *mut u32, bad: *mut u32);
 }
 
 /// Same as in `lexer.h`, which also lists the kinds.
 #[repr(C)]
 #[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
 pub struct Token { pub start: u32, pub kind: u32, pub suffix: u32 }
+
+/// For every token the other bracket, or `u32::MAX`. `bad` is not 0 for files with brackets that do not match.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Brackets { pub partner: Vec<u32>, pub bad: Vec<u32> }
 
 const END_BYTE: u8 = 0xFF;
 pub const END: u32 = 255;
@@ -67,17 +72,23 @@ pub fn lex_cpu(text: &Text, tables: &Tables) -> Vec<Token> {
     out
 }
 
+pub fn brackets_cpu(tokens: &[Token], files: usize) -> Brackets {
+    let mut b = Brackets { partner: vec![0; tokens.len()], bad: vec![0; files] };
+    unsafe { cpu_brackets(tokens.as_ptr(), tokens.len() as u32, b.partner.as_mut_ptr(), b.bad.as_mut_ptr()) }
+    b
+}
+
 pub struct GpuLexer { gpu: Gpu, tables: Tables }
 
 impl GpuLexer {
     pub fn new(tables: Tables) -> R<GpuLexer> { Ok(GpuLexer { gpu: Gpu::new(&LEXER)?, tables }) }
 
-    /// Same as `lex_cpu`.
-    pub fn lex(&self, text: &Text) -> R<Vec<Token>> {
+    /// Same as `lex_cpu` and `brackets_cpu`.
+    pub fn lex(&self, text: &Text) -> R<(Vec<Token>, Brackets)> {
         let g = &self.gpu;
         g.start()?;
         let n = text.bytes.len();
-        if n == 0 { return Ok(vec![]) }
+        if n == 0 { return Ok((vec![], Brackets { partner: vec![], bad: vec![] })) }
         let (len, files) = (n as u64, text.starts.len() as u64);
         let put = |bytes: &[u8]| -> R<DevPtr> { let p = g.alloc(bytes.len())?; g.upload(p, bytes)?; Ok(p) };
         let (s, flags) = (g.alloc(n.next_multiple_of(64))?, put(&self.tables.flags)?);
@@ -120,7 +131,27 @@ impl GpuLexer {
         let (list, out) = (g.alloc(4 * tokens)?, g.alloc(size_of::<Token>() * tokens)?);
         g.run("l_list", n, &[start, len, list])?;
         g.run("l_tokens", tokens, &[s, page, flags, list, tokens as u64, out, mask, skip, groups as u64])?;
-        g.download(out, tokens)
+
+        // Brackets
+        let (depth, file) = (g.alloc(4 * (tokens + 1))?, g.alloc(4 * (tokens + 1))?);
+        let (partner, bad) = (g.alloc(4 * tokens)?, g.zeros(text.starts.len())?);
+        g.fill(partner, u32::MAX, tokens)?;
+        g.run("b_steps", tokens, &[out, tokens as u64, depth, file])?;
+        g.scan(depth, tokens + 1, sum)?;
+        g.scan(file, tokens + 1, sum)?;
+        // Where each level starts in the tree. The first is the depths themselves.
+        let (mut level, mut size) = (vec![0u32, tokens as u32], tokens as u32);
+        while size > 16 { size = size.div_ceil(16); level.push(level.last().unwrap() + size) }
+        let tree = g.alloc(4 * *level.last().unwrap() as usize)?;
+        for w in level.windows(3) {
+            let below = if w[0] == 0 { depth + 4 } else { tree + 4 * w[0] as u64 };
+            g.run("b_smallest", (w[2] - w[1]) as usize, &[below, (w[1] - w[0]) as u64, tree + 4 * w[1] as u64])?;
+        }
+        let levels = g.alloc(4 * level.len())?;
+        g.upload(levels, &level)?;
+        g.run("b_partners", tokens, &[out, depth, file, tokens as u64, levels, tree, level.len() as u64 - 1, partner, bad])?;
+        g.run("b_closing", tokens, &[out, file, partner, tokens as u64, bad])?;
+        Ok((g.download(out, tokens)?, Brackets { partner: g.download(partner, tokens)?, bad: g.download(bad, text.starts.len())? }))
     }
 }
 

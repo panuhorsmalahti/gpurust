@@ -98,7 +98,7 @@ The first compilation takes several seconds longer, because it builds the GPU ke
 bash tests/run.sh    # compares program behaviour with LLVM builds
 bash tests/interop.sh    # checks calls between LLVM and gpurust code
 bash tests/cli.sh    # checks the gpurust and cargo gpurust commands
-bash tests/lexer.sh    # compares the GPU lexer with rustc's
+bash tests/lexer.sh    # compares the GPU lexer with rustc's, and checks matching brackets
 
 # Rust's own tests (a few thousand programs; add --shard 1/40 for a quick sample)
 bash scripts/fetch-rust-tests.sh && python tests/ui.py
