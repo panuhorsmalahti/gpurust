@@ -336,7 +336,9 @@ The one that fails, `codegen/issue-28950.rs`, creates an array in a `vec!` that 
 
 `tests/incremental` rebuilds changed programs with a shared cache, and checks which codegen units were reused. `tests/incremental.py` runs it: on Windows, 171 of 171 pass. Four more expect LLVM's separate step for link-time optimization, three are for other platforms, and two cannot be judged because they also fail with LLVM under this runner.
 
-Not run yet: `codegen-units`, `run-make`, `debuginfo` and `ui-fulldeps`.
+`tests/run-make` uses the compiler like a build system does, and checks the files it makes. `tests/run_make.py` runs it: on Windows, 331 of 331 pass. Another 49 do not apply: 31 ask for LLVM IR or bitcode, 13 for code for another target, and 5 for LLVM's profiling or its list of passes. For 73 there is no baseline, mostly because rustc's distribution lacks what they need, such as Enzyme, clang and FileCheck. The rest are for other platforms.
+
+Not run yet: `codegen-units`, `debuginfo` and `ui-fulldeps`.
 
 - **Differential, per stage:** compare every GPU stage with `cpu-ref` or rustc.
 - **End to end:** run rustc's run-pass UI tests, then the test suites of popular crates.
@@ -367,7 +369,7 @@ Not run yet: `codegen-units`, `run-make`, `debuginfo` and `ui-fulldeps`.
 
 The measurements in section 8 fail the gate for debug builds: the stages planned next (M2, M4) cover 5% and 0.2% of the time. Release builds gain the most. The order of what follows:
 
-1. **The other suites of `rust-lang/rust/tests`** that reach code generation, such as `codegen-units`, `run-make` and `debuginfo`. The latter needs debug info for variables and types.
+1. **The other suites of `rust-lang/rust/tests`** that reach code generation, such as `codegen-units` and `debuginfo`. The latter needs debug info for variables and types.
 2. **Better release builds** (section 5.2): loads of values that do not change, and a data-parallel design for the passes.
 3. **Type checking** (M5), which is where most of the time goes. High risk.
 4. **Linux support** (section 16): test on a Linux machine with an NVIDIA GPU. This needs hardware.

@@ -1,7 +1,8 @@
 //! Glue between rustc's codegen-unit scheduling and the GPU backend.
 use std::convert::Infallible;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use rustc_ast::expand::allocator::{
@@ -38,6 +39,20 @@ use crate::{asm, coff, elf, gpu, opt};
 
 #[derive(Copy, Clone)]
 pub struct GpuDriver;
+
+/// The disassembler that comes with rustc, for `--emit=asm`.
+pub static OBJDUMP: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+fn disassemble(objects: &[&PathBuf], to: &Path) -> Result<(), String> {
+    let tool = OBJDUMP.get().and_then(|o| o.as_ref())
+        .ok_or("`--emit=asm` needs llvm-objdump: run `rustup component add llvm-tools`")?;
+    let r = Command::new(tool).args(["-d", "-r", "--no-show-raw-insn", "--no-addresses"]).args(objects).output()
+        .map_err(|e| format!("cannot run {}: {e}", tool.display()))?;
+    if !r.status.success() {
+        return Err(format!("llvm-objdump failed: {}", String::from_utf8_lossy(&r.stderr)));
+    }
+    std::fs::write(to, r.stdout).map_err(|e| format!("{}: {e}", to.display()))
+}
 
 /// Name of a codegen unit as part of a symbol.
 fn symbol_part(name: &str) -> String {
@@ -175,7 +190,7 @@ impl WriteBackendMethods for GpuDriver {
     }
 
     fn codegen(cgcx: &CodegenContext, prof: &SelfProfilerRef, emitter: &SharedEmitter,
-        module: ModuleCodegen<Module>, _: &ModuleConfig) -> CompiledModule {
+        module: ModuleCodegen<Module>, config: &ModuleConfig) -> CompiledModule {
         let _t = prof.generic_activity_with_arg("gpu codegen", &*module.name);
         let dcx = DiagCtxt::new(Box::new(emitter.clone()));
         let m = &module.module_llvm;
@@ -193,6 +208,13 @@ impl WriteBackendMethods for GpuDriver {
         if let Some(p) = &asm_object && let Err(e) = asm::assemble(m, p) {
             dcx.handle().fatal(e);
         }
+        let assembly = config.emit_asm.then(|| cgcx.output_filenames.temp_path_for_cgu(OutputType::Assembly, &module.name));
+        if let Some(to) = &assembly {
+            let objects: Vec<_> = std::iter::once(&path).chain(&asm_object).collect();
+            if let Err(e) = disassemble(&objects, to) {
+                dcx.handle().fatal(e);
+            }
+        }
         CompiledModule {
             name: module.name,
             kind: module.kind,
@@ -200,7 +222,7 @@ impl WriteBackendMethods for GpuDriver {
             global_asm_object: asm_object,
             dwarf_object: None,
             bytecode: None,
-            assembly: None,
+            assembly,
             llvm_ir: None,
         }
     }

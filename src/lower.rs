@@ -17,6 +17,8 @@ use rustc_middle::ty::layout::{
 use rustc_middle::ty::{
     self, ExistentialTraitRef, FloatTy, Instance, InstanceKind, ShimKind, Ty, TyCtxt, TypeFoldable,
 };
+use rustc_codegen_ssa::common::windows_calling_convention_name;
+use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
 use rustc_session::config::DebugInfo;
 use rustc_span::{Span, Spanned};
@@ -210,6 +212,16 @@ impl<'tcx> ModCx<'tcx> {
 
     fn instance_sym(&mut self, i: Instance<'tcx>) -> u32 {
         let n = self.tcx.symbol_name(i).name;
+        let def = i.def_id();
+        if matches!(self.tcx.def_kind(def), DefKind::Fn | DefKind::AssocFn)
+            && matches!(self.tcx.fn_sig(def).skip_binder().abi(), ExternAbi::Vectorcall { .. })
+        {
+            // The name ends with the size of the arguments.
+            let abi = self.fn_abi_of_instance(i, ty::List::empty());
+            if let Some(n) = windows_calling_convention_name(&self.tcx.sess.target, abi.conv, n, &abi.args) {
+                return self.sym(&n);
+            }
+        }
         self.sym(n)
     }
 

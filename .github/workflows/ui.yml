@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
   push:
     branches: [master]
-    paths: [tests/ui.py, tests/incremental.py, .github/workflows/ui.yml, scripts/fetch-rust-tests.sh]
+    paths: [tests/ui.py, tests/incremental.py, tests/run_make.py, .github/workflows/ui.yml, scripts/fetch-rust-tests.sh]
 permissions:
   contents: read
 concurrency:
@@ -35,7 +35,11 @@ jobs:
         with:
           name: results-${{ matrix.mode }}-${{ matrix.shard }}
           path: results-*.json
-  incremental:
+  other:
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [incremental, run_make]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -44,7 +48,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup toolchain install
       - run: bash scripts/fetch-rust-tests.sh & cargo build && wait $!
-      - run: python3 tests/incremental.py --jobs 4
+      - run: python3 tests/${{ matrix.suite }}.py --jobs 4
   report:
     needs: run
     runs-on: ubuntu-24.04

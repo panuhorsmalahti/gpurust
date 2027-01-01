@@ -5,6 +5,7 @@
 extern crate rustc_abi;
 extern crate rustc_ast;
 extern crate rustc_attr_ir;
+extern crate rustc_codegen_llvm;
 extern crate rustc_codegen_ssa;
 extern crate rustc_const_eval;
 extern crate rustc_data_structures;
@@ -48,13 +49,22 @@ use rustc_data_structures::unord::UnordSet;
 use rustc_middle::dep_graph::IncrCompSession;
 use rustc_middle::ty::TyCtxt;
 use rustc_session::{CodegenBackendInit, EarlySession, Session};
-use rustc_session::config::LtoCli;
+use rustc_session::config::{CFGuard, CFProtection, InstrumentMcount, LtoCli, PrintRequest};
+use rustc_session::output::OutputType;
 use rustc_span::{Symbol, sym};
-use rustc_target::spec::{Arch, Os};
+use rustc_target::spec::{Arch, Os, Target};
 
 use driver::GpuDriver;
 
-struct GpuBackend;
+/// rustc's own backend answers questions about targets: which processors and features they have, and
+/// everything about those that this backend generates no code for.
+struct GpuBackend {
+    llvm: Box<dyn CodegenBackend>,
+}
+
+fn supported(target: &Target) -> bool {
+    target.arch == Arch::X86_64 && matches!(target.os, Os::Windows | Os::Linux)
+}
 
 impl CodegenBackend for GpuBackend {
     fn name(&self) -> &'static str {
@@ -62,9 +72,16 @@ impl CodegenBackend for GpuBackend {
     }
 
     fn init(&mut self, sess: &EarlySession) -> (CodegenBackendInit, TargetConfig) {
-        if sess.target.arch != Arch::X86_64 || !matches!(sess.target.os, Os::Windows | Os::Linux) {
-            sess.dcx().fatal("rustc_codegen_gpu only supports x86_64 Windows and Linux targets for now");
+        if !supported(&sess.target) {
+            return self.llvm.init(sess);
         }
+        if !sess.opts.prints.is_empty() {
+            self.llvm.init(sess);
+        }
+        driver::OBJDUMP.get_or_init(|| {
+            let tool = format!("lib/rustlib/{}/bin/llvm-objdump{}", rustc_session::config::host_tuple(), std::env::consts::EXE_SUFFIX);
+            sess.opts.sysroot.all_paths().map(|p| p.join(&tool)).find(|p| p.exists())
+        });
         if !matches!(sess.opts.cg.lto, LtoCli::No | LtoCli::Unspecified) {
             sess.dcx().warn("rustc_codegen_gpu does not optimize across crates yet, so LTO has no effect");
             // The linker step would otherwise leave out every library that LTO is supposed to have
@@ -101,7 +118,33 @@ impl CodegenBackend for GpuBackend {
         sess.opts.cg.target_cpu.clone().unwrap_or_else(|| sess.target.cpu.to_string())
     }
 
+    fn print(&self, req: &PrintRequest, out: &mut String, sess: &Session) {
+        self.llvm.print(req, out, sess);
+    }
+
     fn codegen_crate(&self, tcx: TyCtxt<'_>) -> Box<dyn Any> {
+        if !supported(&tcx.sess.target) {
+            tcx.dcx().fatal("rustc_codegen_gpu only generates code for x86_64 Windows and Linux for now");
+        }
+        for (kind, what) in [(OutputType::LlvmAssembly, "llvm-ir"), (OutputType::Bitcode, "llvm-bc")] {
+            if tcx.sess.opts.output_types.contains_key(&kind) {
+                tcx.dcx().fatal(format!("rustc_codegen_gpu does not use LLVM, so `--emit={what}` is not available"));
+            }
+        }
+        let (cg, unstable) = (&tcx.sess.opts.cg, &tcx.sess.opts.unstable_opts);
+        for (on, option) in [
+            (cg.control_flow_guard != CFGuard::Disabled, "-Ccontrol-flow-guard"),
+            (cg.profile_generate.enabled(), "-Cprofile-generate"),
+            (cg.profile_use.is_some(), "-Cprofile-use"),
+            (tcx.sess.instrument_coverage(), "-Cinstrument-coverage"),
+            (unstable.cf_protection != CFProtection::None, "-Zcf-protection"),
+            (unstable.instrument_mcount != InstrumentMcount::Disabled, "-Zinstrument-mcount"),
+            (!tcx.sess.sanitizers().is_empty(), "-Zsanitizer"),
+        ] {
+            if on {
+                tcx.dcx().warn(format!("rustc_codegen_gpu does not support `{option}` yet, so it has no effect"));
+            }
+        }
         gpu::prepare();
         Box::new(rustc_codegen_ssa::base::codegen_crate(GpuDriver, tcx))
     }
@@ -117,5 +160,5 @@ impl CodegenBackend for GpuBackend {
 
 #[unsafe(no_mangle)]
 pub fn __rustc_codegen_backend() -> Box<dyn CodegenBackend> {
-    Box::new(GpuBackend)
+    Box::new(GpuBackend { llvm: rustc_codegen_llvm::LlvmCodegenBackend::new() })
 }

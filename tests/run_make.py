@@ -14,6 +14,19 @@ TESTS = RUST / "tests/run-make"
 WORK = ui.ROOT / "target/run-make"
 EXE = ".exe" if os.name == "nt" else ""
 PATH = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
+PGO = "profile-guided optimization, which LLVM does"
+EXCLUDED = {
+    "optimization-remarks-dir-pgo": PGO,
+    "pgo-gen": PGO,
+    "pgo-gen-lto": PGO,
+    "track-pgo-dep-info": PGO,
+    "rustdoc/flag-namespaces-from-rustc": "compares the list of LLVM's passes with rustdoc's, which uses LLVM",
+}
+# What the backend says when a test asks for something that only LLVM has.
+NOT_APPLICABLE = {
+    "does not use LLVM, so `--emit=": "asks for LLVM IR or bitcode",
+    "only generates code for x86_64": "generates code for another target",
+}
 
 
 def command(*args):
@@ -89,7 +102,7 @@ def attempt(src, work, backend):
 def one(src):
     name = src.relative_to(TESTS).as_posix()
     d = ui.directives(src / "rmake.rs")
-    if s := ui.skip_reason(name, d):
+    if s := EXCLUDED.get(name) or ui.skip_reason(name, d):
         return name, "skipped", s, ""
     work = WORK / "t" / name
     shutil.rmtree(work, ignore_errors=True)
@@ -101,6 +114,10 @@ def one(src):
     code, log = attempt(src, work, True)
     (work / "gpu.log").write_text(log, encoding="utf-8")
     status = "pass"
+    for message, why in NOT_APPLICABLE.items():
+        if code != 0 and message in log:
+            shutil.rmtree(work / "out", ignore_errors=True)
+            return name, "skipped", why, log
     if code != 0:
         theirs, text = attempt(src, work, False)
         status = "fail" if theirs == 0 else "no baseline"
