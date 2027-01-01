@@ -389,10 +389,10 @@ The shares above are illustrative. The real split [varies by crate](https://kobz
 
 | Backend | All crates | Last crate and linking |
 |---|---:|---:|
-| LLVM | 13.9 | 1.31 |
-| Cranelift | 13.4 | 1.37 |
-| gpurust, GPU | 13.0 | 1.19 |
-| gpurust, CPU encoder | **12.8** | **1.15** |
+| LLVM | 14.6 | 1.33 |
+| Cranelift | 13.5 | 1.42 |
+| gpurust, GPU | 13.5 | 1.26 |
+| gpurust, CPU encoder | **13.4** | **1.22** |
 
 Where the 55 CPU-seconds of such a build go (the build scripts and proc macros, built with LLVM, are included):
 
@@ -417,10 +417,10 @@ Where the 55 CPU-seconds of such a build go (the build scripts and proc macros, 
 
 | Backend | All crates | Last crate and linking |
 |---|---:|---:|
-| LLVM | 20.8 | 1.61 |
-| Cranelift | **13.9** | **1.22** |
-| gpurust, GPU | 14.7 | 1.44 |
-| gpurust, CPU encoder | 14.7 | 1.39 |
+| LLVM | 21.4 | 1.63 |
+| Cranelift | **14.3** | **1.23** |
+| gpurust, GPU | 15.7 | 1.51 |
+| gpurust, CPU encoder | 15.5 | 1.54 |
 
 What the generated code then achieves, in milliseconds (`-O`):
 

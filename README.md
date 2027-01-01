@@ -39,9 +39,9 @@ Building that program and its dependencies took this long on 8 hardware threads 
 
 | Backend | Debug build | Release build |
 |---|---:|---:|
-| LLVM | 14.3 s | 20.8 s |
-| Cranelift | 13.1 s | **13.9 s** |
-| gpurust | **12.9 s** | 14.7 s |
+| LLVM | 14.6 s | 21.4 s |
+| Cranelift | **13.5 s** | **14.3 s** |
+| gpurust | **13.5 s** | 15.7 s |
 
 > [!WARNING]
 > **`gpurust` is an early experiment.** Many crates will not compile, and the generated code is slow. Do not use it for production builds.
