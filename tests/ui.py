@@ -97,7 +97,7 @@ def build(src, rev, d, dest, gpu, env, test_dir, aux_name=None):
         if name is not None:
             m = re.search(r'#!\[crate_name\s*=\s*"([^"]+)"', text)
             externs += ["--extern", f"{name or crate}={dest / ((DYLIB[0] if pm else 'lib') + (m[1] if m else crate) + (DYLIB[1] if pm else '.rlib'))}"]
-    cmd = ["rustc", src, "-L", dest, "-L", OUT / "native", "-L", f"dependency={LIBC.parent / 'deps'}", "-Cdebuginfo=0", "-Zunstable-options", "-Ainternal_features", "-Aunused", "-Aincomplete_features"]
+    cmd = ["rustc", src, "-L", dest, "-L", OUT / "native", "-L", f"dependency={LIBC.parent}", "-Cdebuginfo=0", "-Zunstable-options", "-Ainternal_features", "-Aunused", "-Aincomplete_features"]
     if rev:
         cfg = rev.replace("-", "_")
         cmd += ["--cfg", cfg, f"--check-cfg=cfg(test,FALSE,{cfg})"]
@@ -155,6 +155,8 @@ def one(job):
     src, rev = job
     name = src.relative_to(UI).as_posix() + (f"#{rev}" if rev else "")
     d = directives(src, rev)
+    if "main" not in src.read_text(encoding="utf-8", errors="replace"):
+        return name, "skipped", ["module of another test, not a program"]
     if s := skip_reason(name, d):
         return name, "skipped", [s]
     env = {k: v for k, v in os.environ.items() if not k.startswith("RUST_")}
@@ -231,7 +233,7 @@ def main():
     helpers = (ROOT / ".toolchain/rust/tests/auxiliary/rust_test_helpers.c").as_posix()
     (proj / "build.rs").write_text('fn main() { cc::Build::new().file("%s").opt_level(1).warnings(false).out_dir("%s").compile("rust_test_helpers"); }' % (helpers, (OUT / "native").as_posix()))
     subprocess.run(["cargo", "build", "-q", "--manifest-path", proj / "Cargo.toml", "--target-dir", proj / "target"], check=True)
-    LIBC = proj / "target/debug/liblibc.rlib"
+    LIBC = max((proj / "target").rglob("liblibc-*.rlib"), key=lambda p: p.stat().st_mtime)
     results = []
     with cf.ThreadPoolExecutor(a.jobs) as pool:
         for k, r in enumerate(pool.map(one, jobs), 1):

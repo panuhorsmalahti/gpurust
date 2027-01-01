@@ -14,4 +14,5 @@ git remote get-url origin >/dev/null 2>&1 || git remote add origin https://githu
 git config remote.origin.promisor true
 git config remote.origin.partialclonefilter blob:none
 git checkout -q --detach "$commit"
+mkdir -p src && git show HEAD:src/version > src/version # a test reads it
 echo "Fetched the tests for $commit"

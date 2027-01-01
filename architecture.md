@@ -251,17 +251,15 @@ Each milestone ends in a gate. If a gate fails, stop and reconsider rather than 
 ## 11. Testing
 
 **Final acceptance gate:** pass the tests in [`rust-lang/rust/tests`](https://github.com/rust-lang/rust/tree/main/tests). Suites that inspect another backend's internals, such as `codegen-llvm`, cannot apply to any non-LLVM backend. Every exclusion must be listed with a reason, and nothing may be skipped silently. 
-**Status on 2027-01-01, Linux, CPU mode:** 4,049 of 4,182 executable `tests/ui` tests pass (96.8%). Another 130 are skipped with a reason, and 68 cannot be judged because they also fail with LLVM under `tests/ui.py`. Tests that only check compiler errors are not counted: they never reach code generation.
+**Status on 2027-01-01, CPU mode:** 4,173 of 4,182 executable `tests/ui` tests pass on Linux, and 4,154 of 4,162 on Windows (both 99.8%). About 170 more on each are skipped with a reason, and 9 cannot be judged because they also fail with LLVM under `tests/ui.py`. Tests that only check compiler errors are not counted: they never reach code generation.
 
 | Blocked by | Tests affected |
 |---|---:|
-| SIMD: small vectors, shuffles, reductions and other operations | 48 |
-| LTO | 24 |
-| Inline assembly, `global_asm!`, naked functions | 19 |
-| Explicit tail calls | 10 |
-| Default implementations of externally implementable items | 9 |
-| Defining C-variadic functions | 7 |
-| Large values copied through the stack, causing overflow | 2 |
+| No debug info, so backtraces lack line numbers | 3 |
+| Stack frames that are too large, causing overflow | 3 |
+| Stack frames larger than 2 GiB | 2 |
+| Stack protectors (`-Zstack-protector`) | 1 |
+| Tail calls that need more argument space than the caller has | 1 |
 
 `tests/ui.py` prints the current list, and `.github/workflows/ui.yml` runs it on eight machines in about two minutes.
 
@@ -295,11 +293,10 @@ Each milestone ends in a gate. If a gate fails, stop and reconsider rather than 
 Implementation comes before profiling and benchmarks, by decision. The M0 measurements move to before the M2 gate.
 
 0. **Top priority: Linux support** (section 16). Next: test on a Linux machine with an NVIDIA GPU.
-1. Work through the `tests/ui` failures listed in section 11.
-2. Unwinding on Windows: `.pdata`/`.xdata` tables and landing pads, then drop the `-Cpanic=abort` requirement there. Linux is done.
-3. Fill the gaps in section 15, and build real crates through cargo.
-4. Register allocation, so values stop round-tripping through the stack.
-5. Move monomorphization to the GPU (M2).
+1. Debug info, and the other `tests/ui` failures listed in section 11.
+2. Share stack space between values that are not in use at the same time.
+3. Register allocation, so values stop round-tripping through the stack.
+4. Move monomorphization to the GPU (M2).
 
 ## 15. Current implementation
 
@@ -308,8 +305,10 @@ Implementation comes before profiling and benchmarks, by decision. The M0 measur
 | `src/lower.rs` | CPU: monomorphized MIR to GMIR |
 | `src/gpu.rs` | Loads CUDA and NVRTC, runs the kernels |
 | `src/abi.rs` | CPU: assigns arguments to registers and stack slots, for Win64 and System V |
+| `src/x86.rs` | CPU: table of vector instructions |
+| `src/asm.rs` | CPU: inline and global assembly, and rare LLVM intrinsics |
 | `src/eh.rs` | CPU: Linux unwind and exception tables, from the record offsets the GPU computes |
-| `src/coff.rs`, `src/elf.rs` | CPU: object file writers |
+| `src/coff.rs`, `src/elf.rs` | CPU: object file writers; the first also makes the Windows unwind tables |
 | `kernels/codegen.h` | x86-64 encoder, shared by the GPU and the CPU reference |
 | `kernels/kernels.cu` | Frame layout, sizing, prefix sums, encoding |
 
@@ -317,7 +316,11 @@ Implementation comes before profiling and benchmarks, by decision. The M0 measur
 
 **Difference from section 5.3:** each GMIR record loads its inputs from the stack and stores its result, and branches have a fixed size. Records are therefore independent, and the GPU encodes one record **per lane** instead of one function per warp. The cost is slow generated code. Register allocation will bring back per-function work.
 
-**Not supported yet** (each reports a compile error): unwinding on Windows, locally defined thread-locals on Windows, general inline assembly, `f16`/`f128`, 128-bit float casts and atomics, defining C-variadic functions, weak linkage, most SIMD intrinsics, LTO, debug info. Windows unwind tables are not emitted either, so backtraces through generated code do not work there.
+**Unwinding.** Linux uses the usual `.eh_frame` and exception tables; cleanup code continues in the frame of its function. Windows runs cleanup code on top of the stack of the code that panicked, so there it is a separate function (`FUNCLET`) that reaches its parent's slots through `rbp`. Its tables are for `__C_specific_handler` rather than the C++ handler that LLVM uses. That handler destroys the exception when a `catch_unwind` stops it, so a filter function moves the panic payload to the catching frame first.
+
+**LLVM's remaining roles.** The installed `rustc` assembles inline assembly, and compiles calls to LLVM intrinsics that `src/x86.rs` has no instruction for.
+
+**Not supported yet:** debug info, 128-bit atomics, LTO (ignored with a warning), stack protectors, sanitizers, and the calling conventions of interrupts and of other languages' runtimes.
 
 **Usage:** see [README.md](README.md). `gpurust` and `cargo gpurust` wrap `rustc` and `cargo` with the backend flags. `GPURUST_BACKEND` selects `gpu` (default), `cpu`, or `verify`, which runs both and requires identical output. `tests/run.sh` compares program behaviour with LLVM builds.
 
