@@ -1,7 +1,7 @@
 //! Minimal x86-64 COFF object writer.
 use std::collections::BTreeMap;
 
-use crate::{debug, gmir::*, module::*};
+use crate::{codeview, gmir::*, module::*};
 
 const TEXT: u32 = 0x6050_0020; // code, execute, read, align 16
 const RDATA: u32 = 0x4000_0040;
@@ -74,12 +74,12 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
     debug_assert!(relocs.next().is_none());
     unwind_tables(m, code, &text, split, &mut secs);
     if m.debug.as_ref().is_some_and(|d| !d.lines.is_empty()) {
-        let debug::CodeView { shared, functions, types } = debug::codeview(m, code);
+        let codeview::CodeView { shared, symbols, functions, types } = codeview::codeview(m, code);
         if !types.is_empty() {
             secs.push(Section { name: ".debug$T".into(), flags: DEBUG, align: 1, bytes: types, ..Default::default() });
         }
         let mut last = secs.len();
-        secs.push(Section { name: ".debug$S".into(), flags: DEBUG, align: 1, bytes: shared, ..Default::default() });
+        secs.push(Section { name: ".debug$S".into(), flags: DEBUG, align: 1, bytes: shared, relocs: symbols.iter().flat_map(|&(p, s)| [(p, Symbol(s), SECREL), (p + 4, Symbol(s), SECTION)]).collect(), ..Default::default() });
         for (i, bytes, places) in functions {
             let (sec, at) = text[i];
             if split {
@@ -90,7 +90,7 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
             let start = s.bytes.len() as u32;
             s.bytes.extend(bytes);
             for p in places {
-                let p = start + p;
+                let (p, at) = (start + p.at, at + p.by);
                 s.bytes[p as usize..p as usize + 4].copy_from_slice(&at.to_le_bytes());
                 s.relocs.extend([(p, Start(sec), SECREL), (p + 4, Start(sec), SECTION)]);
             }

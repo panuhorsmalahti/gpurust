@@ -1105,6 +1105,7 @@ pub fn lower_fn<'tcx>(cx: &mut ModCx<'tcx>, instance: Instance<'tcx>, linkage: L
     let mut r = Raw::begin(cx, sym);
     let blocks = mir.basic_blocks.iter().map(|_| r.label()).collect();
     let returns = abi.ret.layout.ty;
+    let args: Vec<_> = abi.args.iter().map(|a| a.layout.ty).collect();
     let mut fx = Fx {
         guard: false, r, tcx, instance, mir, abi, blocks, locals: vec![], ret_ptr: None, exc: None, pads: vec![], saved: None, arg_ptrs: vec![], arg_area: 0, tail: false, moved: vec![], in_cleanup: false, caller_loc: None, span: mir.span, sites: vec![],
     };
@@ -1122,8 +1123,22 @@ pub fn lower_fn<'tcx>(cx: &mut ModCx<'tcx>, instance: Instance<'tcx>, linkage: L
         let name = cx.subject(instance);
         let full = cx.m.debug.as_ref().unwrap().full;
         let ret = (full && !returns.is_unit()).then(|| cx.type_id(returns));
+        // Debuggers on Windows crash if arrays of bytes or of empty values are in this list (see
+        // rust-lang/rust#40477).
+        let args = if full && !cx.m.linux {
+            args.into_iter().map(|t| {
+                let t = match t.kind() {
+                    ty::Array(e, _) if e == tcx.types.u8 || cx.layout_of(e).is_zst() => Ty::new_imm_ptr(tcx, e),
+                    _ => t,
+                };
+                cx.type_id(t)
+            }).collect()
+        } else {
+            vec![]
+        };
         let d = cx.m.debug.as_mut().unwrap();
         d.subjects[name as usize].ret = ret;
+        d.subjects[name as usize].args = args;
         d.names.insert(f, name);
     }
 }
@@ -2385,7 +2400,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
 
     /// Whether to tell debuggers where variables are. The optimizer does not keep track of them.
     fn has_variables(&self) -> bool {
-        self.r.cx.m.linux && self.tcx.sess.opts.optimize == rustc_session::config::OptLevel::No && self.r.cx.m.debug.as_ref().is_some_and(|d| d.full)
+        self.tcx.sess.opts.optimize == rustc_session::config::OptLevel::No && self.r.cx.m.debug.as_ref().is_some_and(|d| d.full)
     }
 
     /// Finds the inlined call, or the block with variables, that each scope belongs to.
@@ -2489,6 +2504,21 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                     }
                     _ => unreachable!("{p:?} in debug info"),
                 }
+            }
+            let mut slot = slot;
+            if offsets.len() > 2 && !self.r.cx.m.linux {
+                // CodeView follows just one pointer. Others are followed here, which is possible for
+                // what the function gets from its caller.
+                let mir::VarDebugInfoContents::Place(p) = &v.value else { unreachable!() };
+                if p.local.index() == 0 || p.local.index() > mir.arg_count {
+                    continue;
+                }
+                let p = self.place(*p);
+                let at = self.addr(p);
+                let to = self.stack(self.layout(Ty::new_mut_ptr(self.tcx, self.tcx.types.u8)));
+                let Base::Slot(s) = to.base else { unreachable!() };
+                self.copy((s, 0), at, 8);
+                (slot, offsets) = (s, vec![0, 0]);
             }
             self.keep_in_memory(slot);
             self.debug_variable(v, l, Value::Slot(slot, offsets), &mut known);

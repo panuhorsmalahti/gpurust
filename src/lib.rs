@@ -25,6 +25,7 @@ extern crate rustc_driver;
 mod abi;
 mod asm;
 mod batch;
+mod codeview;
 mod coff;
 mod cuda;
 mod debug;

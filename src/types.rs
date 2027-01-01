@@ -2,7 +2,7 @@
 //! debug info. Names and structure follow those of rustc's other backends, because debugger scripts
 //! for Rust rely on them.
 use rustc_abi::{FieldIdx, TagEncoding, VariantIdx, Variants};
-use rustc_codegen_ssa::debuginfo::type_names::{compute_debuginfo_type_name, push_item_name};
+use rustc_codegen_ssa::debuginfo::type_names::{compute_debuginfo_type_name, cpp_like_debuginfo, push_item_name};
 use rustc_codegen_ssa::debuginfo::{tag_base_type, wants_c_like_enum_debuginfo};
 use rustc_data_structures::fx::FxHashMap;
 use rustc_hir::def::CtorKind;
@@ -13,7 +13,7 @@ use rustc_middle::ty::{self, CoroutineArgs, CoroutineArgsExt, FloatTy, GenericAr
 use crate::lower::ModCx;
 
 /// What contains a type or a function.
-#[derive(Copy, Clone, Default, Debug, PartialEq)]
+#[derive(Copy, Clone, Default, Debug, PartialEq, Eq, Hash)]
 pub enum Scope {
     #[default]
     None,
@@ -24,6 +24,8 @@ pub enum Scope {
 #[derive(Default, Debug)]
 pub struct Type {
     pub name: String,
+    /// The same in all crates, and different for each type. Only on Windows.
+    pub unique: String,
     pub scope: Scope,
     pub access: Access,
     pub size: u64,
@@ -71,6 +73,8 @@ pub struct Member {
     pub offset: u64,
     pub ty: u32,
     pub access: Access,
+    /// A constant that belongs to the type, and is not part of its values.
+    pub constant: Option<u64>,
 }
 
 #[derive(Copy, Clone, Default, Debug, PartialEq)]
@@ -184,6 +188,7 @@ impl<'tcx> ModCx<'tcx> {
             } else {
                 self.describe(t, id)
             };
+            let d = Type { unique: self.unique(t, ""), ..d };
             self.types().list[id as usize] = d;
         }
         self.type_inside = None;
@@ -221,7 +226,16 @@ impl<'tcx> ModCx<'tcx> {
     }
 
     fn member(&mut self, name: impl Into<String>, offset: u64, t: Ty<'tcx>) -> Member {
-        Member { name: name.into(), offset, ty: self.type_id(t), access: Access::Unknown }
+        Member { name: name.into(), offset, ty: self.type_id(t), access: Access::Unknown, constant: None }
+    }
+
+    /// The debuggers of Windows expect names and types like those of C++.
+    fn cpp(&self) -> bool {
+        cpp_like_debuginfo(self.tcx)
+    }
+
+    fn unique(&self, t: Ty<'tcx>, part: &str) -> String {
+        if self.cpp() { format!("{:032x}{part}", self.tcx.type_id_hash(t).as_u128()) } else { String::new() }
     }
 
     fn describe(&mut self, t: Ty<'tcx>, id: u32) -> Type {
@@ -232,7 +246,7 @@ impl<'tcx> ModCx<'tcx> {
         let space = |cx: &mut Self, def: DefId| Scope::Namespace(cx.types().namespace(tcx, tcx.parent(def)));
         match t.kind() {
             ty::Never => (d.name, d.kind) = ("!".into(), Kind::Basic(Basic::Unsigned)),
-            ty::Tuple(e) if e.is_empty() => (d.name, d.kind) = ("()".into(), Kind::Basic(Basic::Unsigned)),
+            ty::Tuple(e) if e.is_empty() && !self.cpp() => (d.name, d.kind) = ("()".into(), Kind::Basic(Basic::Unsigned)),
             ty::Bool => (d.name, d.kind) = ("bool".into(), Kind::Basic(Basic::Bool)),
             ty::Char => (d.name, d.kind) = ("char".into(), Kind::Basic(Basic::Char)),
             ty::Int(i) => {
@@ -249,6 +263,11 @@ impl<'tcx> ModCx<'tcx> {
                     UintTy::Usize => Kind::Alias(self.type_id(tcx.types.u64)),
                     _ => Kind::Basic(Basic::Unsigned),
                 };
+            }
+            // There, these have no type of their own.
+            ty::Float(FloatTy::F16) if self.cpp() => (d.name, d.kind) = ("f16".into(), Kind::Struct(vec![self.member("bits", 0, tcx.types.u16)])),
+            ty::Float(FloatTy::F128) if self.cpp() => {
+                (d.name, d.kind) = ("f128".into(), Kind::Struct(vec![self.member("low_bits", 0, tcx.types.u64), self.member("high_bits", 8, tcx.types.u64)]));
             }
             ty::Float(f) => {
                 let f: FloatTy = f;
@@ -275,7 +294,7 @@ impl<'tcx> ModCx<'tcx> {
                 d.kind = Kind::Struct(self.captures(t, l));
             }
             ty::Coroutine(def, _) => {
-                (d.name, d.scope) = (name(false), space(self, def));
+                (d.name, d.scope) = (name(false), if self.cpp() { Scope::None } else { space(self, def) });
                 d.kind = self.coroutine(t, l, id);
             }
             ty::Tuple(e) => {
@@ -294,6 +313,8 @@ impl<'tcx> ModCx<'tcx> {
                         let values = def.discriminants(tcx).map(|(v, x)| (def.variant(v).name.to_string(), x.val)).collect();
                         Kind::Enum(self.type_id(tag_base_type(tcx, l)), values)
                     } else {
+                        // Names of enums that look like unions include the path.
+                        if self.cpp() { d.scope = Scope::None }
                         self.variants(l, id)
                     };
                 } else {
@@ -331,7 +352,7 @@ impl<'tcx> ModCx<'tcx> {
         // A box is described as if it contained just the pointer.
         let t = if t.is_box() { Ty::new_mut_ptr(tcx, to) } else { t };
         let l = self.layout_of(t);
-        let pointer = Member { name: names[0].into(), offset: l.fields.offset(0).bytes(), ty: thin, access: Access::Unknown };
+        let pointer = Member { name: names[0].into(), offset: l.fields.offset(0).bytes(), ty: thin, access: Access::Unknown, constant: None };
         let extra = self.member(names[1], l.fields.offset(1).bytes(), l.field(&*self, 1).ty);
         d.kind = Kind::Struct(vec![pointer, extra]);
     }
@@ -364,9 +385,13 @@ impl<'tcx> ModCx<'tcx> {
                 let m = self.member(name, vl.fields.offset(f).bytes(), vl.field(&*self, f).ty);
                 Member { access: visible, ..m }
             }).collect();
-            let ty = Type { name: v.name.to_string(), scope: Scope::Type(id), access: visible, size: l.size.bytes(), align: l.align.bytes(), kind: Kind::Struct(members), params: params.clone() };
+            let unique = self.unique(l.ty, &format!("::{}", v.name));
+            let ty = Type { name: v.name.to_string(), unique, scope: Scope::Type(id), access: visible, size: l.size.bytes(), align: l.align.bytes(), kind: Kind::Struct(members), params: params.clone() };
             Variant { name: v.name.to_string(), tag: tag_of(self, l, i), ty: self.types().add(ty) }
         }).collect();
+        if self.cpp() {
+            return self.cpp_variants(l, id, variants);
+        }
         Kind::Variants(self.tag(l, ""), variants)
     }
 
@@ -385,10 +410,74 @@ impl<'tcx> ModCx<'tcx> {
             }).collect();
             members.extend(self.captures(t, l));
             let name = CoroutineArgs::variant_name(i).into_owned();
-            let ty = Type { name, scope: Scope::Type(id), access: Access::Unknown, size: l.size.bytes(), align: l.align.bytes(), kind: Kind::Struct(members), params: vec![] };
+            let unique = self.unique(t, &format!("::{name}"));
+            let ty = Type { name, unique, scope: Scope::Type(id), access: Access::Unknown, size: l.size.bytes(), align: l.align.bytes(), kind: Kind::Struct(members), params: vec![] };
             Variant { name: i.as_usize().to_string(), tag: tag_of(self, l, i), ty: self.types().add(ty) }
         }).collect();
+        if self.cpp() {
+            return self.cpp_variants(l, id, variants);
+        }
         Kind::Variants(self.tag(l, "__state"), variants)
+    }
+
+    /// Variants as a union, which has the names and structure that rustc's scripts for debuggers on
+    /// Windows look for. Each variant is wrapped together with the tags that it has.
+    fn cpp_variants(&mut self, l: TyAndLayout<'tcx>, id: u32, variants: Vec<Variant>) -> Kind {
+        let tcx = self.tcx;
+        let used: Vec<usize> = match &l.variants {
+            Variants::Empty => vec![],
+            Variants::Single { index } => vec![index.as_usize()],
+            Variants::Multiple { variants, .. } => variants.indices().map(|i| i.as_usize()).collect(),
+        };
+        let (size, align) = (l.size.bytes(), l.align.bytes());
+        let (small, tag) = (self.type_id(tcx.types.u32), self.type_id(tcx.types.u64));
+        let values = used.iter().map(|&i| (self.types().list[variants[i].ty as usize].name.clone(), i as u128)).collect();
+        let unique = self.unique(l.ty, "::VariantNames");
+        let names = self.types().add(Type { name: "VariantNames".into(), unique, scope: Scope::Type(id), size: 4, align: 4, kind: Kind::Enum(small, values), ..Default::default() });
+        let constant = |name: &str, ty, v| Member { name: name.into(), offset: 0, ty, access: Access::Unknown, constant: Some(v) };
+        let mut members = vec![];
+        for &i in &used {
+            let v = &variants[i];
+            let mut inner = vec![
+                Member { name: "value".into(), offset: 0, ty: v.ty, access: Access::Unknown, constant: None },
+                constant("NAME", names, i as u64),
+            ];
+            let wide = matches!(&l.variants, Variants::Multiple { tag, .. } if tag.size(self).bytes() > 8);
+            let mut add = |what: &str, v: u128| {
+                if wide {
+                    inner.push(constant(&format!("DISCR128_{what}_LO"), tag, v as u64));
+                    inner.push(constant(&format!("DISCR128_{what}_HI"), tag, (v >> 64) as u64));
+                } else {
+                    inner.push(constant(&format!("DISCR_{what}"), tag, v as u64));
+                }
+            };
+            match (&l.variants, v.tag) {
+                (_, Some(v)) => add("EXACT", v),
+                (Variants::Multiple { tag, .. }, None) => {
+                    let valid = l.for_variant(self, VariantIdx::from_usize(i)).largest_niche.unwrap().valid_range;
+                    add("BEGIN", tag.size(self).truncate(valid.start.min(valid.end)));
+                    add("END", tag.size(self).truncate(valid.start.max(valid.end)));
+                }
+                _ => add("EXACT", 0),
+            }
+            let unique = self.unique(l.ty, &format!("::Variant{i}"));
+            let ty = self.types().add(Type { name: format!("Variant{i}"), unique, scope: Scope::Type(id), size, align, kind: Kind::Struct(inner), ..Default::default() });
+            members.push(Member { name: format!("variant{i}"), offset: 0, ty, access: Access::Unknown, constant: None });
+        }
+        match &l.variants {
+            Variants::Multiple { tag: t, tag_field, .. } => {
+                let at = l.fields.offset(tag_field.as_usize()).bytes();
+                if t.size(self).bytes() > 8 {
+                    members.push(self.member("tag128_lo", at, tcx.types.u64));
+                    members.push(self.member("tag128_hi", at + 8, tcx.types.u64));
+                } else {
+                    members.push(self.member("tag", at, tag_base_type(tcx, l)));
+                }
+            }
+            Variants::Single { .. } => members.push(constant("tag", names, 0)),
+            Variants::Empty => {}
+        }
+        Kind::Union(members)
     }
 
     /// Where debuggers find a function. Methods belong to their type.

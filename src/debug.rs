@@ -1,6 +1,6 @@
 //! What debuggers and backtraces need to know: where each piece of code comes from, and in
 //! unoptimized builds where variables are. Written as DWARF on Linux (see `dwarf`) and as CodeView on
-//! Windows. Variables and types are not described there yet.
+//! Windows (see `codeview`).
 use rustc_codegen_ssa::debuginfo::type_names;
 use rustc_data_structures::fx::FxHashMap;
 use rustc_middle::ty::{self, Instance, TyCtxt};
@@ -13,8 +13,8 @@ use crate::{gmir::*, module::*};
 pub struct File {
     /// Absolute, unless the compiler was told to shorten paths.
     pub path: String,
-    hash: SourceFileHashAlgorithm,
-    hash_bytes: Vec<u8>,
+    pub hash: SourceFileHashAlgorithm,
+    pub hash_bytes: Vec<u8>,
 }
 
 #[derive(Copy, Clone, PartialEq)]
@@ -50,12 +50,16 @@ pub struct Subject {
     pub file: u32,
     pub line: u32,
     pub scope: Scope,
+    /// Whether debuggers show it as a member of a type. Its name then leaves out the type.
+    pub method: bool,
     /// Whether other crates can refer to it.
     pub external: bool,
     /// Names and types of what it was made with, if it is generic.
     pub params: Vec<(String, u32)>,
     /// What it returns.
     pub ret: Option<u32>,
+    /// Types of its arguments. Only on Windows.
+    pub args: Vec<u32>,
 }
 
 pub struct Variable {
@@ -134,7 +138,8 @@ impl Debug {
             return None;
         }
         let SourceFileAndLine { sf, line } = tcx.sess.source_map().lookup_line(span.lo()).ok()?;
-        let column = (sf.relative_position(span.lo()) - sf.lines()[line]).to_u32() + 1;
+        // Debuggers on Windows would step through each part of a line.
+        let column = if tcx.sess.target.is_like_windows { 0 } else { (sf.relative_position(span.lo()) - sf.lines()[line]).to_u32() + 1 };
         let directory = &self.directory;
         let files = &mut self.files;
         let file = *self.ids.entry(sf.stable_id).or_insert_with(|| {
@@ -173,7 +178,7 @@ impl Debug {
             return (s, false);
         }
         let (file, line, _) = self.locate(tcx, tcx.def_span(i.def_id())).unwrap_or((u32::MAX, 0, 0));
-        self.subjects.push(Subject { linkage: linkage.into(), name: function_name(tcx, i), file, line, scope: Scope::None, external: tcx.is_reachable_non_generic(i.def_id()), params: vec![], ret: None });
+        self.subjects.push(Subject { linkage: linkage.into(), name: function_name(tcx, i, self.scopes), file, line, scope: Scope::None, method: is_method(tcx, i, self.scopes), external: tcx.is_reachable_non_generic(i.def_id()), params: vec![], ret: None, args: vec![] });
         let s = self.subjects.len() as u32 - 1;
         self.subject_ids.insert(linkage.into(), s);
         (s, true)
@@ -252,20 +257,21 @@ pub fn inlined(d: &Debug, size: u32, rows: &[(u32, Line)]) -> Inlined {
 }
 
 /// Whether debuggers show a function as a member of a type.
-pub fn is_method<'tcx>(tcx: TyCtxt<'tcx>, i: Instance<'tcx>) -> bool {
-    !tcx.sess.target.is_like_windows
+fn is_method<'tcx>(tcx: TyCtxt<'tcx>, i: Instance<'tcx>, scopes: bool) -> bool {
+    (scopes || !tcx.sess.target.is_like_windows)
         && tcx.inherent_impl_of_assoc(i.def_id()).is_some_and(|x| matches!(tcx.type_of(x).skip_binder().kind(), ty::Adt(d, _) if !d.is_box()))
 }
 
-/// The name that debuggers show. On Windows it includes the path, like in C++ there.
-pub fn function_name<'tcx>(tcx: TyCtxt<'tcx>, i: Instance<'tcx>) -> String {
+/// The name that debuggers show. On Windows it includes the path, like in C++ there, except for methods.
+fn function_name<'tcx>(tcx: TyCtxt<'tcx>, i: Instance<'tcx>, scopes: bool) -> String {
+    let method = is_method(tcx, i, scopes);
     let mut name = String::new();
-    type_names::push_item_name(tcx, i.def_id(), type_names::cpp_like_debuginfo(tcx), &mut name);
+    type_names::push_item_name(tcx, i.def_id(), type_names::cpp_like_debuginfo(tcx) && !method, &mut name);
     // Closures also list internal types, which are not part of the name.
     let generics = tcx.generics_of(tcx.typeck_root_def_id(i.def_id()));
     let args = i.args.truncate_to(tcx, generics);
     // Those of a method's type are part of the type's name.
-    let args = if is_method(tcx, i) { tcx.mk_args(&args.as_slice()[generics.parent_count..]) } else { args };
+    let args = if method { tcx.mk_args(&args.as_slice()[generics.parent_count..]) } else { args };
     type_names::push_generic_args(tcx, args, &mut name);
     name
 }
@@ -311,223 +317,4 @@ pub fn patch_len(out: &mut [u8], at: usize) {
     out[at..at + 4].copy_from_slice(&n.to_le_bytes());
 }
 
-// ---------------------------------------------------------------------------------------------
-// CodeView
-
-fn subsection(out: &mut Vec<u8>, kind: u32, body: impl FnOnce(&mut Vec<u8>)) {
-    u32le(out, kind);
-    let at = out.len();
-    u32le(out, 0);
-    body(out);
-    patch_len(out, at);
-    out.resize(out.len().next_multiple_of(4), 0);
-}
-
-fn record(out: &mut Vec<u8>, kind: u16, body: impl FnOnce(&mut Vec<u8>)) {
-    let at = out.len();
-    u16le(out, 0);
-    u16le(out, kind);
-    body(out);
-    out.resize(at + (out.len() - at).next_multiple_of(4), 0);
-    let n = (out.len() - at - 2) as u16;
-    out[at..at + 2].copy_from_slice(&n.to_le_bytes());
-}
-
 pub const PRODUCER: &str = concat!("gpurust ", env!("CARGO_PKG_VERSION"));
-
-/// Names longer than this do not fit into a record.
-const MAX_NAME: usize = 4000;
-
-fn name_field(out: &mut Vec<u8>, s: &str) {
-    let mut end = s.len().min(MAX_NAME);
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    cstr(out, &s[..end]);
-}
-
-/// Numbers in the description of an inlined call.
-fn compressed(out: &mut Vec<u8>, v: u32) {
-    match v {
-        0..0x80 => out.push(v as u8),
-        0x80..0x4000 => out.extend_from_slice(&(v as u16 | 0x8000).to_be_bytes()),
-        _ => out.extend_from_slice(&(v & 0x1FFF_FFFF | 0xC000_0000).to_be_bytes()),
-    }
-}
-
-/// Code and lines of an inlined call whose function starts at `file` and `line`.
-fn annotations(out: &mut Vec<u8>, code: &[[u32; 4]], mut file: u32, mut line: u32, checksums: &[u32]) {
-    let mut at = 0;
-    for (k, &[start, end, f, l]) in code.iter().enumerate() {
-        // Longer records do not exist.
-        if out.len() > 50_000 { return }
-        if f != file {
-            out.push(5);
-            compressed(out, checksums[f as usize]);
-        }
-        let by = l as i32 - line as i32;
-        if by != 0 {
-            out.push(6);
-            compressed(out, by.unsigned_abs() << 1 | (by < 0) as u32);
-        }
-        out.push(3);
-        compressed(out, start - at);
-        (at, file, line) = (start, f, l);
-        if code.get(k + 1).is_none_or(|n| n[0] != end) {
-            out.push(4);
-            compressed(out, end - start);
-            at = end;
-        }
-    }
-}
-
-pub struct CodeView {
-    /// The part that all functions share.
-    pub shared: Vec<u8>,
-    /// For each function its index, contents, and the places that need a section offset (4 bytes)
-    /// followed by a section number (2 bytes).
-    pub functions: Vec<(usize, Vec<u8>, Vec<u32>)>,
-    /// The type section, which names the inlined functions.
-    pub types: Vec<u8>,
-}
-
-pub fn codeview(m: &Module, code: &Code) -> CodeView {
-    let d = m.debug.as_ref().unwrap();
-    let mut shared = vec![];
-    u32le(&mut shared, 4);
-    subsection(&mut shared, 0xF1, |b| {
-        record(b, 0x1101, |b| {
-            u32le(b, 0);
-            name_field(b, &m.unit);
-        });
-        record(b, 0x113C, |b| {
-            u32le(b, 0x15); // Rust
-            u16le(b, 0xD0); // x86-64
-            for v in [1, 0, 0, 0, 1, 0, 0, 0] {
-                u16le(b, v); // version of the frontend and the backend
-            }
-            cstr(b, PRODUCER);
-        });
-    });
-    let mut strings = vec![0u8];
-    let mut checksums = vec![];
-    subsection(&mut shared, 0xF4, |b| {
-        let start = b.len();
-        for f in &d.files {
-            checksums.push((b.len() - start) as u32);
-            u32le(b, strings.len() as u32);
-            cstr(&mut strings, &f.path);
-            let kind = match f.hash {
-                SourceFileHashAlgorithm::Md5 => 1,
-                SourceFileHashAlgorithm::Sha1 => 2,
-                SourceFileHashAlgorithm::Sha256 => 3,
-                _ => 0,
-            };
-            let hash: &[u8] = if kind == 0 { &[] } else { &f.hash_bytes };
-            b.extend_from_slice(&[hash.len() as u8, kind]);
-            b.extend_from_slice(hash);
-            b.resize(start + (b.len() - start).next_multiple_of(4), 0);
-        }
-    });
-    subsection(&mut shared, 0xF3, |b| b.extend_from_slice(&strings));
-
-    const FIRST: u32 = 0x1002;
-    let mut ids: FxHashMap<u32, u32> = FxHashMap::default();
-    let mut callees = vec![];
-
-    let functions = rows(m, d, code).filter(|(_, _, rows)| !rows.is_empty()).map(|(i, size, mut rows)| {
-        let inner = inlined(d, size, &rows);
-        // These lines are those of the function itself. Inlined code counts as the call.
-        for (_, l) in &mut rows {
-            if let Some(s) = d.chain(l.site).last() {
-                let s = d.sites[s as usize];
-                *l = Line { file: s.file, line: s.line, column: s.column, site: 0, op: l.op };
-            }
-        }
-        rows.dedup_by(|b, a| (b.1.file, b.1.line, b.1.column) == (a.1.file, a.1.line, a.1.column));
-        let (mut out, mut places) = (vec![], vec![]);
-        let mut place = |b: &mut Vec<u8>| {
-            places.push(b.len() as u32);
-            b.extend_from_slice(&[0; 6]);
-        };
-        subsection(&mut out, 0xF1, |b| {
-            let exported = m.syms[m.func_syms[i] as usize].linkage != Linkage::Local;
-            record(b, if exported { 0x1110 } else { 0x110F }, |b| {
-                b.extend_from_slice(&[0; 12]);
-                for v in [size, 0, size, 0] {
-                    u32le(b, v); // size, range for breakpoints, type
-                }
-                place(b);
-                b.push(0);
-                name_field(b, &name(m, d, i));
-            });
-            let mut todo: Vec<Option<u32>> = inner.calls.get(&0).into_iter().flatten().rev().map(|s| Some(*s)).collect();
-            while let Some(next) = todo.pop() {
-                let Some(s) = next else { record(b, 0x114E, |_| {}); continue };
-                let callee = d.sites[s as usize].callee;
-                let id = *ids.entry(callee).or_insert_with(|| {
-                    callees.push(callee);
-                    FIRST + callees.len() as u32 - 1
-                });
-                record(b, 0x114D, |b| {
-                    b.extend_from_slice(&[0; 8]); // parent and end, for the linker
-                    u32le(b, id);
-                    let x = &d.subjects[callee as usize];
-                    let mut text = vec![];
-                    annotations(&mut text, &inner.code[&s], if x.file == u32::MAX { 0 } else { x.file }, x.line, &checksums);
-                    b.extend(text);
-                });
-                todo.push(None);
-                todo.extend(inner.calls.get(&s).into_iter().flatten().rev().map(|s| Some(*s)));
-            }
-            record(b, 0x0006, |_| {});
-        });
-        subsection(&mut out, 0xF2, |b| {
-            place(b);
-            u16le(b, 1); // has columns
-            u32le(b, size);
-            for run in rows.chunk_by(|a, b| a.1.file == b.1.file) {
-                u32le(b, checksums[run[0].1.file as usize]);
-                u32le(b, run.len() as u32);
-                u32le(b, 12 + 12 * run.len() as u32);
-                for (offset, l) in run {
-                    u32le(b, *offset);
-                    u32le(b, l.line.min(0xFF_FFFF) | 1 << 31);
-                }
-                for (_, l) in run {
-                    u16le(b, l.column.min(0xFFFF) as u16);
-                    u16le(b, 0);
-                }
-            }
-        });
-        (i, out, places)
-    });
-    let functions = functions.collect();
-    let mut types = vec![];
-    if !callees.is_empty() {
-        subsection(&mut shared, 0xF6, |b| {
-            u32le(b, 0);
-            for (k, c) in callees.iter().enumerate() {
-                let x = &d.subjects[*c as usize];
-                u32le(b, FIRST + k as u32);
-                u32le(b, checksums[if x.file == u32::MAX { 0 } else { x.file as usize }]);
-                u32le(b, x.line);
-            }
-        });
-        u32le(&mut types, 4);
-        record(&mut types, 0x1201, |b| u32le(b, 0)); // no arguments
-        record(&mut types, 0x1008, |b| { // returns nothing
-            u32le(b, 3);
-            u32le(b, 0);
-            u32le(b, 0x1000);
-        });
-        for c in callees {
-            record(&mut types, 0x1601, |b| {
-                u32le(b, 0);
-                u32le(b, 0x1001);
-                name_field(b, &d.subjects[c as usize].name);
-            });
-        }
-    }
-    CodeView { shared, functions, types }
-}

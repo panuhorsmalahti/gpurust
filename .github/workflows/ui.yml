@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
   push:
     branches: [master]
-    paths: [tests/ui.py, tests/incremental.py, tests/run_make.py, tests/debuginfo.py, src/debug.rs, src/dwarf.rs, src/types.rs, .github/workflows/ui.yml, scripts/fetch-rust-tests.sh]
+    paths: [tests/ui.py, tests/incremental.py, tests/run_make.py, tests/debuginfo.py, src/debug.rs, src/dwarf.rs, src/codeview.rs, src/types.rs, tests/cdb.cpp, .github/workflows/ui.yml, scripts/fetch-rust-tests.sh]
 permissions:
   contents: read
 concurrency:
@@ -56,6 +56,17 @@ jobs:
         with:
           name: debuginfo
           path: target/ui/debuginfo/*/*/log
+  cdb:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      GPURUST_BACKEND: cpu
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - shell: bash
+        run: bash scripts/fetch-rust-tests.sh & cargo build && wait $!
+      - run: python tests/debuginfo.py --jobs 4 --lines 60
   report:
     needs: run
     runs-on: ubuntu-24.04
