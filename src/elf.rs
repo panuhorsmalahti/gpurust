@@ -56,7 +56,7 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
     let mut defs: Vec<Option<(u16, u64, u64, u8)>> = vec![None; m.syms.len()];
     // One section per function lets the linker drop unused ones and align the rest. Section
     // numbers are 16 bits, so very large units share a single section instead.
-    let split = m.funcs.len() < 20_000;
+    let split = m.funcs.len() + m.data.len() < 20_000;
     let mut text = vec![];
     let ends = code.func_offsets.iter().skip(1).copied().chain([code.bytes.len() as u32]);
     let mut relocs = code.relocs.iter().peekable();
@@ -116,6 +116,9 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
         let name = d.section.clone().unwrap_or(default.into());
         let ty = section_type(&name);
         let flags = A | if d.writable || relro || tls || (14..=16).contains(&ty) { W } else { 0 } | if tls { TLS } else { 0 };
+        // The linker can only leave out whole sections, and what they refer to.
+        let own = split && d.section.is_none() && (!d.relocs.is_empty() || m.syms[d.sym as usize].linkage != Linkage::Local);
+        let name = if own { format!("{name}.{}", m.syms[d.sym as usize].name) } else { name };
         let i = *by_name.entry((name.clone(), flags)).or_insert_with(|| {
             secs.push(Section { name, ty, flags, align: 1, ..Default::default() });
             secs.len() - 1

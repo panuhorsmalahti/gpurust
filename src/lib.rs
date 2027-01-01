@@ -13,6 +13,7 @@ extern crate rustc_hir;
 extern crate rustc_middle;
 extern crate rustc_session;
 extern crate rustc_span;
+extern crate rustc_structures;
 extern crate rustc_symbol_mangling;
 extern crate rustc_target;
 // Prevents duplicating statics that already live in the host rustc process.
@@ -59,9 +60,14 @@ impl CodegenBackend for GpuBackend {
         if !matches!(sess.opts.cg.lto, LtoCli::No | LtoCli::Unspecified) {
             sess.dcx().warn("rustc_codegen_gpu does not optimize across crates yet, so LTO has no effect");
             // The linker step would otherwise leave out every library that LTO is supposed to have
-            // merged. SAFETY: rustc has a single thread at this point and holds no reference into
-            // the options; `EarlySession` has interior mutability, so nothing is assumed constant.
-            unsafe { (&raw const sess.opts.cg.lto).cast_mut().write(LtoCli::No) }
+            // merged. Backends have no sanctioned way to change an option, so this writes through a
+            // shared reference, which Rust formally does not allow. It works in practice: rustc has
+            // a single thread at this point and reads the options only later.
+            unsafe {
+                (&raw const sess.opts.cg.lto).cast_mut().write(LtoCli::No);
+                // An optimization that rustc accepts only together with LTO.
+                (&raw const sess.opts.unstable_opts.virtual_function_elimination).cast_mut().write(false);
+            }
         }
         let init = CodegenBackendInit {
             backend_target_features: vec![],

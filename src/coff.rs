@@ -6,6 +6,7 @@ use crate::gmir::*;
 const TEXT: u32 = 0x6050_0020; // code, execute, read, align 16
 const RDATA: u32 = 0x4000_0040;
 const DATA: u32 = 0xC000_0040;
+const COMDAT: u32 = 0x1000;
 const NRELOC_OVFL: u32 = 0x0100_0000;
 const REL32: u16 = 4;
 const ADDR64: u16 = 1;
@@ -20,24 +21,41 @@ struct Section {
 }
 
 pub fn write(m: &Module, code: &Code) -> Vec<u8> {
-    let mut secs = vec![Section {
-        name: ".text".into(),
-        flags: TEXT,
-        align: 16,
-        bytes: code.bytes.clone(),
-        relocs: code.relocs.iter().map(|r| (r.off, r.sym, if r.kind == REL_SECREL { SECREL } else { REL32 })).collect(),
-    }];
+    let mut secs: Vec<Section> = vec![];
     // Where each defined symbol lives: (1-based section, offset, is function).
     let mut defs: Vec<Option<(i16, u32, bool)>> = vec![None; m.syms.len()];
-    for (&s, &o) in m.func_syms.iter().zip(&code.func_offsets) {
-        defs[s as usize] = Some((1, o, true));
+    // The linker can only leave out whole COMDAT sections, so every item gets its own. Units with
+    // too many for the format share sections instead.
+    let split = m.funcs.len() + m.data.len() < 20_000;
+    let comdat = if split { COMDAT } else { 0 };
+    let ends = code.func_offsets.iter().skip(1).copied().chain([code.bytes.len() as u32]);
+    let mut relocs = code.relocs.iter().peekable();
+    for (i, (&start, end)) in code.func_offsets.iter().zip(ends).enumerate() {
+        if split || i == 0 {
+            secs.push(Section { name: ".text".into(), flags: TEXT | comdat, align: 16, bytes: vec![], relocs: vec![] });
+        }
+        let index = secs.len() as i16;
+        let s = secs.last_mut().unwrap();
+        let align = m.func_align[i].max(16);
+        s.align = s.align.max(align);
+        let at = s.bytes.len().next_multiple_of(align as usize);
+        s.bytes.resize(at, 0xCC);
+        s.bytes.extend_from_slice(&code.bytes[start as usize..end as usize]);
+        defs[m.func_syms[i] as usize] = Some((index, at as u32, true));
+        // Relocations are ordered by offset, like the functions.
+        while let Some(r) = relocs.next_if(|r| r.off < end) {
+            s.relocs.push((at as u32 + r.off - start, r.sym, if r.kind == REL_SECREL { SECREL } else { REL32 }));
+        }
     }
-    let mut by_name: BTreeMap<(String, bool), usize> = BTreeMap::new();
+    debug_assert!(relocs.next().is_none());
+    let mut by_name: BTreeMap<(String, bool, Option<u32>), usize> = BTreeMap::new();
     for d in &m.data {
         let name = d.section.clone().unwrap_or(if m.syms[d.sym as usize].tls { ".tls$" } else if d.writable { ".data" } else { ".rdata" }.into());
         let writable = d.writable || m.syms[d.sym as usize].tls;
-        let i = *by_name.entry((name.clone(), writable)).or_insert_with(|| {
-            let flags = if writable { DATA } else { RDATA };
+        let linkage = m.syms[d.sym as usize].linkage;
+        let own = split && d.section.is_none() && (!d.relocs.is_empty() || linkage != Linkage::Local);
+        let i = *by_name.entry((name.clone(), writable, own.then_some(d.sym))).or_insert_with(|| {
+            let flags = if writable { DATA } else { RDATA } | if own { COMDAT } else { 0 };
             secs.push(Section { name, flags, align: 1, bytes: vec![], relocs: vec![] });
             secs.len() - 1
         });
@@ -67,7 +85,8 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
     // A weak symbol takes three entries: its default, the symbol itself, and a record linking the two.
     let weak = |s: &Symbol| matches!(s.linkage, Linkage::Weak | Linkage::WeakImport);
     let mut index = vec![];
-    let mut count = 0u32;
+    // A COMDAT section is described by a symbol and a record, which come first.
+    let mut count = 2 * secs.iter().filter(|s| s.flags & COMDAT != 0).count() as u32;
     for s in &m.syms {
         index.push(count + weak(s) as u32);
         count += if weak(s) { 3 } else { 1 };
@@ -135,6 +154,13 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
         out.extend_from_slice(&(if func { 0x20u16 } else { 0 }).to_le_bytes());
         out.extend_from_slice(&[class, aux]);
     };
+    for (i, s) in secs.iter().enumerate().filter(|(_, s)| s.flags & COMDAT != 0) {
+        entry(&mut out, &s.name, (i as i16 + 1, 0, false), 3, 1);
+        out.extend_from_slice(&(s.bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(s.relocs.len().min(0xffff) as u16).to_le_bytes());
+        out.extend_from_slice(&[0; 8]); // line numbers, checksum, associated section
+        out.extend_from_slice(&[1, 0, 0, 0]); // no duplicates
+    }
     for ((s, d), &i) in m.syms.iter().zip(&defs).zip(&index) {
         if weak(s) {
             // Without a definition the default is the absolute address zero.

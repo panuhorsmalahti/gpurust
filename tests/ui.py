@@ -51,10 +51,12 @@ def skip_reason(name, d):
     for name in d:
         if name.startswith("only-") and name[5:] not in PLATFORM:
             return name
-        if name == "ignore-test" or name.startswith("ignore-") and name[7:] in PLATFORM:
+        if name in ("ignore-test", "ignore-auxiliary") or name.startswith("ignore-") and name[7:] in PLATFORM:
             return name
     if any("gpu" not in v for v in d["needs-backends"]):
         return "needs-backends: " + d["needs-backends"][0]
+    if "llvm" in d["ignore-backends"]:
+        return "ignore-backends: llvm, so there is nothing to compare with"
     return None
 
 
@@ -96,13 +98,13 @@ def build(src, rev, d, dest, gpu, env, test_dir, aux_name=None):
         if name is not None:
             m = re.search(r'#!\[crate_name\s*=\s*"([^"]+)"', text)
             externs += ["--extern", f"{name or crate}={dest / ((DYLIB[0] if pm else 'lib') + (m[1] if m else crate) + (DYLIB[1] if pm else '.rlib'))}"]
-    cmd = ["rustc", src, "-L", dest, "-L", OUT / "native", "-Cdebuginfo=0", "-Zunstable-options", "-Ainternal_features", "-Aunused", "-Aincomplete_features"]
+    cmd = ["rustc", src, "-L", dest, "-L", OUT / "native", "-L", f"dependency={LIBC.parent / 'deps'}", "-Cdebuginfo=0", "-Zunstable-options", "-Ainternal_features", "-Aunused", "-Aincomplete_features"]
     if rev:
         cfg = rev.replace("-", "_")
         cmd += ["--cfg", cfg, f"--check-cfg=cfg(test,FALSE,{cfg})"]
     cmd += common_flags(d) + externs
-    if LIBC and "extern crate libc" in src.read_text(encoding="utf-8", errors="replace"):
-        cmd += ["--extern", f"libc={LIBC}"]  # the rustc-dev component brings a second copy
+    if "extern crate libc" in src.read_text(encoding="utf-8", errors="replace"):
+        cmd += ["--extern", f"libc={LIBC}"]
     if aux_name:
         cmd += ["--out-dir", dest, "--crate-type", aux_name]
         if aux_name == "proc-macro":
@@ -211,7 +213,6 @@ def main():
         return report([r for f in a.filter for r in json.loads(Path(f).read_text())])
     CHANNEL = re.search(r'channel = "([^"]+)"', (ROOT / "rust-toolchain.toml").read_text())[1]
     sysroot = subprocess.run(["rustc", "--print", "sysroot"], capture_output=True, text=True, check=True, cwd=ROOT).stdout.strip()
-    LIBC = next(iter(sorted(Path(sysroot).glob("lib/rustlib/x86_64-*/lib/liblibc-*.rlib"))), None)
     if os.name == "nt":
         ctypes.windll.kernel32.SetErrorMode(0x8003)  # crashing tests must not open dialogs
     jobs = []
@@ -230,6 +231,13 @@ def main():
         obj, lib = OUT / "native/helpers.o", OUT / "native/librust_test_helpers.a"
         subprocess.run(["cc", "-O1", "-fPIC", "-c", ROOT / ".toolchain/rust/tests/auxiliary/rust_test_helpers.c", "-o", obj], check=True)
         subprocess.run(["ar", "rcs", lib, obj], check=True)
+    # rustup's toolchains contain only a stub of the libc crate that many tests use.
+    proj = OUT / "libc"
+    (proj / "src").mkdir(parents=True, exist_ok=True)
+    (proj / "Cargo.toml").write_text('[package]\nname = "uses-libc"\nedition = "2021"\n[dependencies]\nlibc = "0.2"\n[workspace]\n')
+    (proj / "src/lib.rs").write_text("pub use libc;\n")
+    subprocess.run(["cargo", "build", "-q", "--manifest-path", proj / "Cargo.toml", "--target-dir", proj / "target"], check=True)
+    LIBC = proj / "target/debug/liblibc.rlib"
     results = []
     with cf.ThreadPoolExecutor(a.jobs) as pool:
         for k, r in enumerate(pool.map(one, jobs), 1):

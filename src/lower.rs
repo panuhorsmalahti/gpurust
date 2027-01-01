@@ -22,7 +22,7 @@ use rustc_span::{Span, Spanned};
 use rustc_target::callconv::{ArgAbi, CastTarget, FnAbi, IndirectMode, PassMode};
 use rustc_target::spec::{HasTargetSpec, Os, PanicStrategy, Target};
 
-use crate::abi::{Assign, Loc, SYSV, WIN64};
+use crate::abi::{Assign, Conv, Loc, SYSV, WIN64};
 use crate::asm::{AsmOperand, RegOperand, symbol_ref};
 use crate::gmir::{self, *};
 
@@ -248,6 +248,39 @@ impl<'tcx> ModCx<'tcx> {
         s
     }
 
+    /// Whether a static may be in a DLL. Its address is then only known through a pointer named
+    /// `__imp_`, which the linker or, for static linking, `import_pointers` provides.
+    fn dll_import(&self, def: DefId) -> bool {
+        let tcx = self.tcx;
+        if self.m.linux || def.is_local() && !tcx.is_foreign_item(def) {
+            return false;
+        }
+        let attrs = tcx.codegen_fn_attrs(def);
+        if attrs.import_linkage.is_some() {
+            return false;
+        }
+        let rust = !tcx.is_foreign_item(def) || attrs.flags.contains(CodegenFnAttrFlags::EXTERNALLY_IMPLEMENTABLE_ITEM);
+        !def.is_local() && rust && !tcx.is_codegened_item(def) || tcx.native_library(def).is_some_and(|l| l.kind.is_dllimport())
+    }
+
+    /// Defines the pointers that other crates use to reach the statics of this one.
+    fn import_pointers(&mut self) {
+        if self.m.linux || !self.tcx.crate_types().contains(&rustc_structures::CrateType::Rlib) {
+            return;
+        }
+        let mut statics: Vec<u32> = self.m.data.iter().map(|d| d.sym).collect();
+        statics.extend(self.m.aliases.iter().filter(|(_, s)| !self.m.func_syms.contains(s)).map(|&(a, _)| a));
+        for s in statics {
+            let Symbol { ref name, linkage, tls } = self.m.syms[s as usize];
+            if tls || !matches!(linkage, Linkage::Export | Linkage::Weak) {
+                continue;
+            }
+            let p = self.sym(&format!("__imp_{name}"));
+            self.m.syms[p as usize].linkage = linkage;
+            self.m.data.push(Data { sym: p, aliases: vec![], bytes: vec![0; 8], align: 8, writable: false, section: None, relocs: vec![(0, s)] });
+        }
+    }
+
     /// Symbol an allocation id refers to, or `None` for integer-like type ids.
     pub fn global_sym(&mut self, id: AllocId) -> Option<u32> {
         Some(match self.tcx.global_alloc(id) {
@@ -314,6 +347,7 @@ impl<'tcx> ModCx<'tcx> {
             }
         }
         self.finish_asm();
+        self.import_pointers();
         if self.m.linux {
             // Symbols visible outside this unit may end up in a shared library.
             for o in &mut self.m.ops {
@@ -380,9 +414,9 @@ pub struct Raw<'a, 'tcx> {
     first_call: usize,
     /// Landing pad label for the calls being emitted.
     pad: Option<(u32, PadAction)>,
-    /// Whether this function and the next call use the System V convention.
-    sysv: bool,
-    callee_sysv: bool,
+    /// Calling conventions of this function and of the next call.
+    conv: Conv,
+    callee_conv: Conv,
     /// Set for a tail call: the size of the argument area it can use. Cleared if that is too small.
     tail_area: Option<u32>,
 }
@@ -398,8 +432,8 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
         cx.m.func_syms.push(sym);
         cx.m.func_align.push(1);
         let first_call = cx.m.calls.len();
-        let sysv = cx.m.linux;
-        let mut r = Raw { cx, fidx, labels: vec![], first_call, pad: None, sysv, callee_sysv: sysv, tail_area: None };
+        let conv = if cx.m.linux { Conv::SysV } else { Conv::Win64 };
+        let mut r = Raw { cx, fidx, labels: vec![], first_call, pad: None, conv, callee_conv: conv, tail_area: None };
         r.op(Op { op: op::FUNC, c: fidx as u32, a: u32::MAX, ..Default::default() });
         r
     }
@@ -554,8 +588,12 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
             self.op(Op { op: op::COPY, dst: d.0, doff: d.1, a: s.0, aoff: s.1, c: size as u32, ..Default::default() });
         }
     }
+    /// What ordinary functions use on this platform.
+    fn default_conv(&self) -> Conv {
+        if self.cx.m.linux { Conv::SysV } else { Conv::Win64 }
+    }
     fn assign(&self) -> Assign {
-        Assign::new(self.sysv)
+        Assign::new(self.conv)
     }
     fn param(&mut self, abi: &mut Assign, w: u64, float: bool) -> S {
         let d = self.tmp(w);
@@ -580,8 +618,9 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
     /// Loads arguments and calls.
     fn call_with(&mut self, callee: Callee, args: &[Arg], variadic: bool) {
         // The calls made while preparing the arguments are ordinary ones.
-        let sysv = std::mem::replace(&mut self.callee_sysv, self.cx.m.linux);
-        let mut abi = Assign::new(sysv);
+        let usual = self.default_conv();
+        let conv = std::mem::replace(&mut self.callee_conv, usual);
+        let mut abi = Assign::new(conv);
         let tail = self.tail_area;
         let (mut regs, mut stack) = (vec![], vec![]);
         for &a in args {
@@ -599,7 +638,7 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
                 Arg::Val(s, w, f) => {
                     let l = abi.next(w, f & F_FLOAT != 0);
                     put(s, w, f, l);
-                    if variadic && !sysv && let Loc::Xmm(i) = l {
+                    if variadic && conv != Conv::SysV && let Loc::Xmm(i) = l {
                         // Win64 variadic callees read floats from the integer registers.
                         put(s, w, 0, Loc::Gpr([1, 2, 8, 9][i as usize]));
                     }
@@ -629,7 +668,7 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
         for o in stack.into_iter().chain(regs) {
             self.op(o);
         }
-        if variadic && sysv {
+        if variadic && conv == Conv::SysV {
             self.op(Op { op: op::SETAL, c: abi.floats as u32, ..Default::default() });
         }
         if let Some(area) = tail {
@@ -699,6 +738,9 @@ pub struct Fx<'a, 'tcx> {
     arg_area: u32,
     /// The call being lowered is a tail call.
     tail: bool,
+    /// Which arguments of the next call are variables that nothing uses afterwards, so that the
+    /// callee can have them without a copy.
+    moved: Vec<bool>,
     caller_loc: Option<V<'tcx>>,
     span: Span,
 }
@@ -741,7 +783,7 @@ pub fn lower_fn<'tcx>(cx: &mut ModCx<'tcx>, instance: Instance<'tcx>, linkage: L
     let mut r = Raw::begin(cx, sym);
     let blocks = mir.basic_blocks.iter().map(|_| r.label()).collect();
     let mut fx = Fx {
-        r, tcx, instance, mir, abi, blocks, locals: vec![], ret_ptr: None, exc: None, pads: vec![], saved: None, arg_ptrs: vec![], arg_area: 0, tail: false, caller_loc: None, span: mir.span,
+        r, tcx, instance, mir, abi, blocks, locals: vec![], ret_ptr: None, exc: None, pads: vec![], saved: None, arg_ptrs: vec![], arg_area: 0, tail: false, moved: vec![], caller_loc: None, span: mir.span,
     };
     if fx.prologue() {
         fx.body();
@@ -1019,6 +1061,18 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 {
                     return self.imm(a.inner().align.bytes().wrapping_add(off.bytes()) as u128, layout);
                 }
+                if let GlobalAlloc::Static(def) = self.tcx.global_alloc(id)
+                    && self.r.cx.dll_import(def)
+                {
+                    let name = self.tcx.symbol_name(Instance::mono(self.tcx, def)).name;
+                    let pointer = self.r.cx.sym(&format!("__imp_{name}"));
+                    let pointer = self.symaddr(pointer, 0);
+                    let mut s = self.load(pointer, 0, 8);
+                    if off.bytes() != 0 {
+                        s = self.bin(bin::ADD, 8, false, s, Rhs::I(off.bytes() as i64));
+                    }
+                    return self.val(s, layout);
+                }
                 match self.r.cx.global_sym(id) {
                     None => self.imm(off.bytes() as u128, layout),
                     Some(s) => {
@@ -1073,7 +1127,8 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 (self.align_up(sz, al), al)
             }
             _ => {
-                self.unsup("size_of_val on extern types");
+                let msg = full_names(|| format!("attempted to compute the size or alignment of extern type `{}`", l.ty));
+                self.panic_str(&msg);
                 (self.konst(0, 8), self.konst(1, 8))
             }
         }
@@ -1149,8 +1204,8 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
 
     /// Win64 passes vectors by reference even when rustc calls them direct. The callee may read
     /// all 16 bytes of the register it would otherwise get.
-    fn by_ref_vector(&self, l: TyAndLayout<'tcx>, sysv: bool) -> bool {
-        !sysv && matches!(l.backend_repr, BackendRepr::SimdVector { count, .. } if count.as_u64() > 1)
+    fn by_ref_vector(&self, l: TyAndLayout<'tcx>, conv: Conv) -> bool {
+        conv == Conv::Win64 && matches!(l.backend_repr, BackendRepr::SimdVector { count, .. } if count.as_u64() > 1)
     }
 
     /// Parts of values that go through a padded slot: casts and vectors.
@@ -1204,8 +1259,8 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             }
         }
         // All incoming registers are saved first; anything else could clobber them.
-        self.r.sysv = self.convention(abi);
-        if !self.r.sysv && self.r.cx.m.linux {
+        self.r.conv = self.convention(abi);
+        if self.r.conv != Conv::SysV && self.r.cx.m.linux {
             let s = self.slot(SAVE_SIZE, 16);
             self.op(Op { op: op::SAVE, dst: s, ..Default::default() });
             self.saved = Some(s);
@@ -1272,7 +1327,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
     /// Saves every register that can hold an argument, in the order that `va_arg` expects.
     fn save_varargs(&mut self) -> u32 {
         let area = self.slot(176, 16);
-        if self.r.sysv {
+        if self.r.conv == Conv::SysV {
             for (i, r) in SYSV.into_iter().enumerate() {
                 self.param_to((area, 8 * i as u32), 8, Loc::Gpr(r));
             }
@@ -1297,7 +1352,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             fx.op(Op { op: op::LEA, f: F_STACK, c: 16 + at, dst: d.0, ..Default::default() });
             d
         };
-        if self.r.sysv {
+        if self.r.conv == Conv::SysV {
             let gp = self.konst(8 * n.ints as u128, 4);
             self.copy((l, 0), gp, 4);
             let fp = self.konst(48 + 16 * n.floats as u128, 4);
@@ -1328,7 +1383,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             let p = self.load(list, 0, 8);
             let next = self.bin(bin::ADD, 8, false, p, Rhs::I(8));
             self.store(list, 0, next, 8);
-            let p = if matches!(arg.mode, PassMode::Indirect { .. }) || self.by_ref_vector(arg.layout, false) { self.load(p, 0, 8) } else { p };
+            let p = if matches!(arg.mode, PassMode::Indirect { .. }) || self.by_ref_vector(arg.layout, Conv::Win64) { self.load(p, 0, 8) } else { p };
             return self.write(d, from(p));
         }
         let parts = if let PassMode::Indirect { .. } = arg.mode { vec![] } else { self.slot_parts(arg).unwrap_or_else(|| self.scalar_parts(d.layout)) };
@@ -1381,15 +1436,21 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         self.write(d, r);
     }
 
-    /// Whether a function follows the System V rather than the Win64 convention.
-    fn convention(&mut self, abi: &FnAbi<'tcx, Ty<'tcx>>) -> bool {
+    /// The calling convention of a function.
+    fn convention(&mut self, abi: &FnAbi<'tcx, Ty<'tcx>>) -> Conv {
         match abi.conv {
-            CanonAbi::X86(X86Call::SysV64) => true,
-            CanonAbi::X86(X86Call::Win64) => false,
-            CanonAbi::C | CanonAbi::Rust | CanonAbi::RustCold | CanonAbi::RustPreserveNone | CanonAbi::RustTail => self.r.cx.m.linux,
+            CanonAbi::X86(X86Call::SysV64) => Conv::SysV,
+            CanonAbi::X86(X86Call::Win64) => Conv::Win64,
+            CanonAbi::X86(X86Call::Vectorcall) => {
+                if abi.args.iter().skip(6).any(|a| matches!(a.layout.backend_repr, BackendRepr::SimdVector { .. })) {
+                    self.unsup("vectorcall functions with this many vectors");
+                }
+                Conv::Vectorcall
+            }
+            CanonAbi::C | CanonAbi::Rust | CanonAbi::RustCold | CanonAbi::RustPreserveNone | CanonAbi::RustTail => self.r.default_conv(),
             c => {
                 self.unsup(&format!("the {c:?} calling convention"));
-                self.r.cx.m.linux
+                self.r.default_conv()
             }
         }
     }
@@ -1419,7 +1480,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
 
     fn receive(&mut self, a: &ArgAbi<'tcx, Ty<'tcx>>, n: &mut Assign, later: &mut Vec<(S, S, u64)>) -> Place<'tcx> {
         let l = a.layout;
-        if let PassMode::Direct(_) = a.mode && self.by_ref_vector(l, self.r.sysv) {
+        if let PassMode::Direct(_) = a.mode && self.by_ref_vector(l, self.r.conv) {
             let ptr = self.param(n, 8, false);
             return Place { base: Base::Ptr(ptr), off: 0, meta: None, layout: l };
         }
@@ -1490,7 +1551,8 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
 
     fn call_abi(&mut self, callee: Callee, abi: &FnAbi<'tcx, Ty<'tcx>>, args: &[V<'tcx>], self_ptr: Option<S>, dest: Place<'tcx>) {
         let mut out: Vec<Arg> = vec![];
-        let sysv = self.convention(abi);
+        let conv = self.convention(abi);
+        let moved = std::mem::take(&mut self.moved);
         let mut dest = dest;
         if let Base::Ptr(p) = dest.base {
             // The callee may change the variable this pointer came from.
@@ -1512,7 +1574,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 continue;
             }
             let size = v.layout.size.bytes();
-            if let PassMode::Direct(_) = a.mode && self.by_ref_vector(a.layout, sysv) {
+            if let PassMode::Direct(_) = a.mode && self.by_ref_vector(a.layout, conv) {
                 let t = (self.slot(16, 16), 0);
                 let s = self.part(v, 0, size);
                 self.copy(t, s, size);
@@ -1549,6 +1611,8 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                     }
                 }
                 PassMode::Cast { .. } => unreachable!(),
+                PassMode::Indirect { mode, .. } if !self.tail && *mode != IndirectMode::OnStack && moved.get(i) == Some(&true)
+                    && let Kind::Mem(p) = v.k => out.push(ptr(self.addr(p))),
                 PassMode::Indirect { attrs, mode, .. } => {
                     let t = self.stack(v.layout);
                     self.write(t, v);
@@ -1573,11 +1637,11 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             self.write(Place { base: Base::Ptr(p), off: 0, meta: None, layout: v.layout }, v);
         }
         if self.tail {
-            if sysv != self.r.sysv || self.saved.is_some() {
+            if conv != self.r.conv || self.saved.is_some() {
                 return self.unsup("tail calls between calling conventions");
             }
             self.r.tail_area = Some(self.arg_area);
-            self.r.callee_sysv = sysv;
+            self.r.callee_conv = conv;
             self.call_with(callee, &out, abi.c_variadic);
             if self.r.tail_area.take().is_none() {
                 self.unsup("tail calls to functions that need more space for arguments than the caller has");
@@ -1585,11 +1649,11 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             return;
         }
         // System V functions may overwrite registers that this function's caller expects back.
-        let save = (sysv && !self.r.cx.m.linux).then(|| self.slot(SAVE_SIZE, 16));
+        let save = (conv == Conv::SysV && !self.r.cx.m.linux).then(|| self.slot(SAVE_SIZE, 16));
         if let Some(s) = save {
             self.op(Op { op: op::SAVE, dst: s, ..Default::default() });
         }
-        self.r.callee_sysv = sysv;
+        self.r.callee_conv = conv;
         self.call_with(callee, &out, abi.c_variadic);
         if let Some(s) = save {
             self.op(Op { op: op::SAVE, dst: s, cc: 1, ..Default::default() });
@@ -1653,11 +1717,13 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             None => self.r.cx.fn_abi_of_fn_ptr(sig, extra),
         };
         let dest = self.place(dest);
-        let mut vals: Vec<V<'tcx>> = vec![];
+        let (mut vals, mut moved): (Vec<V<'tcx>>, Vec<bool>) = (vec![], vec![]);
+        let is_moved = |o: &Operand<'tcx>| matches!(o, Operand::Move(p) if p.as_local().is_some());
         if sig.abi() == ExternAbi::RustCall {
             // The last argument is a tuple whose fields are passed separately.
             let (tup, first) = args.split_last().unwrap();
             for a in first {
+                moved.push(is_moved(&a.node));
                 vals.push(self.operand(&a.node));
             }
             let t = self.operand(&tup.node);
@@ -1671,10 +1737,12 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             };
             for i in 0..t.layout.fields.count() {
                 let f = self.field(tp, i);
+                moved.push(is_moved(&tup.node));
                 vals.push(self.read(f));
             }
         } else {
             for a in args {
+                moved.push(is_moved(&a.node));
                 vals.push(self.operand(&a.node));
             }
         }
@@ -1694,6 +1762,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 (Callee::Ptr(self.scalar(f)), None)
             }
         };
+        self.moved = moved;
         self.call_abi(callee, abi, &vals, self_ptr, dest);
         match target {
             Some(t) => {
@@ -2709,7 +2778,8 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             "simd_reduce_mul_ordered", "simd_reduce_mul_unordered", "simd_reduce_all", "simd_reduce_any",
             "simd_reduce_and", "simd_reduce_or", "simd_reduce_xor", "simd_reduce_min", "simd_reduce_max",
         ];
-        let fallback = name == "sqrt" && !matches!(float_size(ga.type_at(0)), Some(4 | 8));
+        let forced = self.tcx.sess.opts.unstable_opts.force_intrinsic_fallback && !info.must_be_overridden;
+        let fallback = forced || name == "sqrt" && !matches!(float_size(ga.type_at(0)), Some(4 | 8));
         if fallback || !HANDLED.contains(&name) && !SIMD.contains(&name) && !name.starts_with("atomic_") {
             if info.must_be_overridden {
                 self.unsup(&format!("the `{name}` intrinsic"));
@@ -2790,13 +2860,14 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 if let Some(req) = req
                     && !self.tcx.check_validity_requirement((req, env().as_query_input(ty))).unwrap()
                 {
-                    let msg = if self.layout(ty).is_uninhabited() {
+                    let uninhabited = self.layout(ty).is_uninhabited();
+                    let msg = full_names(|| if uninhabited {
                         format!("attempted to instantiate uninhabited type `{ty}`")
                     } else if name == "assert_zero_valid" {
                         format!("attempted to zero-initialize type `{ty}`, which is invalid")
                     } else {
                         format!("attempted to leave type `{ty}` uninitialized, which is invalid")
-                    };
+                    });
                     self.panic_str(&msg);
                 }
             }
@@ -3564,4 +3635,9 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         self.op(o);
         self.write_s(d, t);
     }
+}
+
+/// Runs `f` with types printed the way rustc does in messages of the compiled program.
+fn full_names(f: impl FnOnce() -> String) -> String {
+    rustc_middle::ty::print::with_no_visible_paths!(rustc_middle::ty::print::with_no_trimmed_paths!(f()))
 }

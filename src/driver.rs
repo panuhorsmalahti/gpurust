@@ -66,9 +66,6 @@ fn lower_cgu(tcx: TyCtxt<'_>, name: Symbol) -> Module {
                 }
                 let min = tcx.sess.opts.unstable_opts.min_function_alignment;
                 let align = tcx.codegen_instance_attrs(i.def).alignment.max(min).map_or(1, |a| a.bytes() as u32);
-                if align > 1 && !cx.m.linux {
-                    tcx.dcx().span_err(tcx.def_span(i.def_id()), "rustc_codegen_gpu does not support function alignment on Windows yet");
-                }
                 let at = cx.m.func_align.len();
                 lower_fn(&mut cx, i, link(data.linkage));
                 if let Some(a) = cx.m.func_align.get_mut(at) {
