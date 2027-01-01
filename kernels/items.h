@@ -10,12 +10,19 @@ struct Word { u32 start, end, code, partner; };
 enum Keyword : u32 {
     K_USE = 256, K_PUB, K_FN, K_CONST, K_ASYNC, K_UNSAFE, K_SAFE, K_EXTERN, K_STATIC, K_MUT, K_STRUCT, K_UNION, K_ENUM, K_TRAIT,
     K_AUTO, K_IMPL, K_MOD, K_TYPE, K_MACRO, K_MACRO_RULES, K_DEFAULT, K_FINAL, K_CRATE, K_SELF, K_SUPER, K_GEN, K_REUSE, K_IN, K_WHERE,
+    K_DYN, K_AS, K_ELSE, K_REF, K_SELF_TYPE, K_UNDERSCORE, K_TRUE, K_FALSE, K_AWAIT, K_RAW, K_PIN, K_FOR,
+    // These can only start an expression.
+    K_FIRST_EXPR, K_IF = K_FIRST_EXPR, K_MATCH, K_WHILE, K_LOOP, K_LET, K_RETURN, K_BREAK, K_CONTINUE, K_MOVE, K_YIELD, K_BECOME, K_TRY, K_DO, K_LAST_EXPR = K_DO,
 };
 LX constexpr u64 pack(const char* s) { u64 v = 0; for (u32 i = 0; i < 8 && s[i]; i++) v |= (u64)(u8)s[i] << (8 * i); return v; }
+enum { W_DOC = T_LINE_COMMENT, W_INNER_DOC = T_BLOCK_COMMENT }; // codes of both kinds of comments with documentation
 LX u32 word_code(const u8* s, u32 start, u32 end, u32 kind) {
+    if ((kind & 255) <= T_BLOCK_COMMENT) return kind & DOC_INNER ? W_INNER_DOC : W_DOC;
     kind &= 255;
     const u32 n = end - start;
-    if (kind != T_IDENT || n < 2 || n > 11) return kind;
+    if (kind == T_RAW_LIFETIME) return T_LIFETIME;
+    if (kind != T_IDENT || n > 11) return kind;
+    if (n == 1) return s[start] == '_' ? (u32)K_UNDERSCORE : kind;
     u64 v = 0;
     for (u32 i = 0; i < 8 && i < n; i++) v |= (u64)s[start + i] << (8 * i);
     if (n > 8) return n == 11 && v == pack("macro_ru") && s[start + 8] == 'l' && s[start + 9] == 'e' && s[start + 10] == 's' ? (u32)K_MACRO_RULES : kind;
@@ -26,6 +33,10 @@ LX u32 word_code(const u8* s, u32 start, u32 end, u32 kind) {
     WORD("union", K_UNION) WORD("enum", K_ENUM) WORD("trait", K_TRAIT) WORD("auto", K_AUTO) WORD("impl", K_IMPL) WORD("mod", K_MOD)
     WORD("type", K_TYPE) WORD("macro", K_MACRO) WORD("default", K_DEFAULT) WORD("final", K_FINAL) WORD("crate", K_CRATE)
     WORD("self", K_SELF) WORD("super", K_SUPER) WORD("gen", K_GEN) WORD("reuse", K_REUSE) WORD("in", K_IN) WORD("where", K_WHERE)
+    WORD("dyn", K_DYN) WORD("as", K_AS) WORD("else", K_ELSE) WORD("ref", K_REF) WORD("do", K_DO) WORD("Self", K_SELF_TYPE)
+    WORD("true", K_TRUE) WORD("false", K_FALSE) WORD("await", K_AWAIT) WORD("raw", K_RAW) WORD("pin", K_PIN) WORD("for", K_FOR)
+    WORD("if", K_IF) WORD("match", K_MATCH) WORD("while", K_WHILE) WORD("loop", K_LOOP) WORD("let", K_LET) WORD("return", K_RETURN)
+    WORD("break", K_BREAK) WORD("continue", K_CONTINUE) WORD("move", K_MOVE) WORD("yield", K_YIELD) WORD("become", K_BECOME) WORD("try", K_TRY)
     }
 #undef WORD
     return kind;
@@ -51,7 +62,8 @@ struct Outline {
     LX u32 at(u32 i) const { return i < n ? w[i].code : (u32)T_END; }
     LX static bool ident(u32 c) { return c == T_IDENT || c == T_RAW_IDENT; }
     // Words that are only keywords in some places
-    LX static bool name(u32 c) { return ident(c) || c == K_SAFE || c == K_UNION || c == K_AUTO || c == K_MACRO_RULES || c == K_DEFAULT || c == K_REUSE || c == K_GEN || c == K_ASYNC; }
+    LX static bool name(u32 c) { return ident(c) || c == K_SAFE || c == K_UNION || c == K_AUTO || c == K_MACRO_RULES || c == K_DEFAULT || c == K_REUSE || c == K_GEN || c == K_ASYNC
+        || c == K_DYN || c == K_TRY || c == K_RAW || c == K_PIN || c == K_UNDERSCORE || c == K_AWAIT; }
     LX static bool string(u32 c) { return c == T_STR || c == T_RAW_STR; }
     LX bool path_sep(u32 i) const { return at(i) == ':' && at(i + 1) == ':' && w[i].end == w[i + 1].start; }
     LX u32 after(u32 i) const { return opens(at(i)) && w[i].partner != NONE ? w[i].partner + 1 : i + 1; }
@@ -69,7 +81,7 @@ struct Outline {
     LX u32 attributes(u32 i) const {
         for (;;) {
             const u32 c = at(i);
-            if (c == T_LINE_COMMENT || c == T_BLOCK_COMMENT) { i++; continue; }
+            if (c == W_DOC || c == W_INNER_DOC) { i++; continue; }
             if (c != '#') return i;
             const u32 k = i + 1 + (at(i + 1) == '!');
             if (at(k) != '[') return i;
@@ -84,10 +96,15 @@ struct Outline {
         return next;
     }
     LX u32 read(u32 i, Item& out) const {
+        const u32 before = i;
         i = attributes(i);
-        out.kind = I_NONE;
         out.start = i; out.last = i; out.name = NONE; out.body = NONE;
-        if (at(i) == T_END || at(i) == '}') return i + 1;
+        if (at(i) == T_END || at(i) == '}') {
+            // Attributes that belong to nothing are an error.
+            out.kind = I_NONE;
+            for (u32 k = before; k < i; k = after(k)) if (at(k) == W_DOC || (at(k) == '#' && at(k + 1) == '[')) out.kind = I_UNKNOWN;
+            return i + 1;
+        }
         const u32 start = i;
         out.kind = I_UNKNOWN;
         if (at(i) == K_PUB) { i++; if (at(i) == '(') i = after(i); }

@@ -188,9 +188,21 @@ Shebangs and frontmatter are not handled: whoever calls the lexer has to skip th
 
 Also implemented, in `kernels/items.h`: **the items of a file**, with their kind, name and extent, including those in modules, traits, implementations and extern blocks. For every token, the GPU finds where the next item would start if one started there. For a module that is its first item, and for a closing bracket the token after it. So the items of a file are one chain in the order of the source, and the same kernels as for tokens (section 6.1) find the real ones. No file, module or nesting depth has to wait for another.
 
-`tests/lexer.sh` compares them with the syntax tree of rustc's parser. They are identical for all 34,450 files that rustc accepts and that only have supported items (1.5 million items). Items it does not know are marked, so that rustc can take over such a file: 145 files of Rust's test suite, with the experimental `reuse` and contracts. It does not find errors inside of items yet.
+`tests/lexer.sh` compares them with the syntax tree of rustc's parser. They are identical for all 34,450 files that rustc accepts and that only have supported items (1.5 million items). Items it does not know are marked, so that rustc can take over such a file: 145 files of Rust's test suite, with the experimental `reuse` and contracts.
 
-**Next:** parse what is inside of items, like signatures and types, and then function bodies, into a flat syntax tree.
+Also implemented, in `kernels/syntax.h`: **everything inside of items**, which is signatures, types, patterns, statements and expressions, as a flat syntax tree:
+
+- Every pair of brackets is parsed by its own thread. The thread of the brackets around it says what to expect there, like arguments, match arms or fields. So the GPU goes through one level of brackets after the other, first to count the nodes and then to write them.
+- Inside of a pair, all other pairs are only single steps. What remains is rarely nested deeply: operators, generic arguments, and chains like `if a {} else if b {}`.
+- Threads on a GPU have little space for recursion (and none in Metal), so the parser has none. Its routines are written like functions that call each other, but keep their variables on a small stack of their own. Whatever is nested too deeply for it is left to rustc.
+- A node has a kind, the bytes that it covers, and its first inner node. Inner nodes come before outer ones.
+
+`tests/lexer.sh` compares kinds and positions of all nodes with rustc's syntax tree, also for random code. They are identical for the same files, except for about 170 more files of Rust's test suite that are left to rustc, mostly because of experimental syntax: 18.5 million nodes. Code that is only valid in the 2015 edition is not compared.
+
+Not done yet:
+
+- **Errors.** Most files with errors are noticed and left to rustc, but not all: 165 files of Rust's test suite are not. Examples are wrong escapes in strings and keywords in the wrong order. Builds need this before they can use the parser.
+- **Speed.** A single thread parses each pair of brackets, so that a long list takes long. The kernels take about 340 ms for the source of rustc (36 MB), twice as long as one core of the CPU.
 
 ### 6.3 Macro expansion and name resolution
 
@@ -452,7 +464,8 @@ The measurements in section 8 fail the gate for debug builds: the stages planned
 | `kernels/scan.h` | Prefix sums |
 | `kernels/lexer.h`, `kernels/lexer.cu`, `src/lexer.rs` | The lexer, and the matching of brackets (sections 6.1 and 6.2), not used by builds yet |
 | `kernels/items.h` | Finds the items of a file (section 6.2) |
-| `src/lexer_check.rs`, `src/bin/gpurust-lex.rs` | Compare tokens and items with those of rustc |
+| `kernels/syntax.h` | Parses what is inside of items (section 6.2) |
+| `src/lexer_check.rs`, `src/bin/gpurust-lex.rs` | Compare tokens, items and syntax with those of rustc |
 
 **What runs on the GPU:** register allocation, stack frame layout, instruction selection, encoding, branch resolution and relocation generation. **What does not yet:** everything up to and including MIR lowering, and object file writing.
 

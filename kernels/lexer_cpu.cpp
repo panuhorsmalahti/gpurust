@@ -1,5 +1,5 @@
 // The lexer for the CPU, for differential testing.
-#include "items.h"
+#include "syntax.h"
 #include <vector>
 
 // Reads n bytes, the last of which ends a file. out has room for a token per byte.
@@ -52,5 +52,37 @@ extern "C" u32 cpu_words(const u8* s, const Token* tokens, const u32* partner, u
 extern "C" u32 cpu_items(const Word* words, u32 n, Item* items) {
     u32 count = 0;
     for (u32 i = 0; i < n; ) { i = Outline{words, n}.item(i, items[count]); count += items[count].kind != I_NONE; }
+    return count;
+}
+
+// Parses the insides of all items, and then of the brackets in them, and so on. Writes up to `room` nodes and
+// the first node of every group, and returns how many nodes there are. The first groups are the items.
+// bad: one per word, not 0 where a group starts that is not for this parser.
+extern "C" u32 cpu_syntax(const u8* s, const Word* words, u32 n, const Item* items, u32 item_count, Node* nodes, u32 room, u32* bad,
+                          u32* group_nodes, u32* group_total) {
+    std::vector<Group> now, later;
+    for (u32 i = 0; i < item_count; i++) now.push_back({items[i].start, IN_ITEM});
+    u32 count = 0, before = 0; // groups of earlier levels
+    while (!now.empty()) {
+        later.clear();
+        const u32 next = before + (u32)now.size();
+        for (u32 k = 0; k < now.size(); k++) {
+            const Group& g = now[k];
+            group_nodes[before + k] = count;
+            Parser p;
+            p.w = words; p.n = n; p.s = s; p.nodes = nullptr; p.groups = nullptr;
+            if (!p.run(g)) { bad[g.open] = 1; continue; }
+            const u32 inside = p.group_count, first = (u32)later.size();
+            if (count + p.node_count > room) return ~0u;
+            later.resize(first + inside);
+            p.nodes = nodes + count; p.groups = later.data() + first;
+            p.node_base = count; p.group_base = next + first;
+            p.run(g);
+            count += p.node_count;
+        }
+        before = next;
+        now.swap(later);
+    }
+    *group_total = before;
     return count;
 }

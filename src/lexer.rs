@@ -1,20 +1,21 @@
-//! Splits source code into tokens: on the GPU, many files at once, or with the CPU build of the same
-//! code. Nothing uses the tokens yet. `gpurust-lex` checks that they are the same as rustc's.
+//! Splits source code into tokens and parses it: on the GPU, many files at once, or with the CPU build of the same
+//! code. Nothing uses the results yet. `gpurust-lex` checks that they are the same as rustc's.
 use crate::cuda::{DevPtr, Gpu, Program, R, SCAN};
 
 static LEXER: Program = Program {
     name: "lexer",
     source: include_str!("../kernels/lexer.cu"),
-    headers: &[("lexer.h", include_str!("../kernels/lexer.h")), ("items.h", include_str!("../kernels/items.h")), SCAN],
+    headers: &[("lexer.h", include_str!("../kernels/lexer.h")), ("items.h", include_str!("../kernels/items.h")), ("syntax.h", include_str!("../kernels/syntax.h")), SCAN],
     kernels: &["l_masks", "l_next", "l_ends", "l_exits", "l_files", "l_roots", "l_places", "l_follow", "l_entries", "l_starts", "l_list", "l_tokens",
         "b_steps", "b_smallest", "b_partners", "b_closing",
-        "i_keep", "i_words", "i_next", "i_real", "i_items", "k_scan_reduce", "k_scan_totals", "k_scan_apply"],
+        "i_keep", "i_words", "i_next", "i_real", "i_items", "p_items", "p_parse", "k_scan_reduce", "k_scan_totals", "k_scan_apply"],
 };
 
 unsafe extern "C" {
     fn cpu_lex(s: *const u8, n: u32, page: *const u16, flags: *const u8, out: *mut Token) -> u32;
     fn cpu_brackets(tokens: *const Token, n: u32, partner: *mut u32, bad: *mut u32);
     fn cpu_words(s: *const u8, tokens: *const Token, partner: *const u32, n: u32, words: *mut Word) -> u32;
+    fn cpu_syntax(s: *const u8, words: *const Word, n: u32, items: *const Item, item_count: u32, nodes: *mut Node, room: u32, bad: *mut u32, group_nodes: *mut u32, groups: *mut u32) -> u32;
     fn cpu_items(words: *const Word, n: u32, items: *mut Item) -> u32;
 }
 
@@ -35,8 +36,17 @@ pub struct Word { pub start: u32, pub end: u32, pub code: u32, pub partner: u32 
 #[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
 pub struct Item { pub kind: u32, pub start: u32, pub last: u32, pub name: u32, pub body: u32 }
 
+/// Same as in `syntax.h`, which also lists the kinds.
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
+pub struct Node { pub kind: u32, pub start: u32, pub end: u32, pub first: u32 }
+
+/// What is inside of items, level by level. `groups` has the first node of every item, and then of all brackets. `bad` is not 0 for words where something starts that is left to rustc.
 #[derive(Debug, PartialEq, Eq)]
-pub struct Parsed { pub tokens: Vec<Token>, pub brackets: Brackets, pub words: Vec<Word>, pub items: Vec<Item> }
+pub struct Syntax { pub nodes: Vec<Node>, pub groups: Vec<u32>, pub bad: Vec<u32> }
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Parsed { pub tokens: Vec<Token>, pub brackets: Brackets, pub words: Vec<Word>, pub items: Vec<Item>, pub syntax: Syntax }
 
 const END_BYTE: u8 = 0xFF;
 pub const END: u32 = 255;
@@ -104,6 +114,21 @@ pub fn items_cpu(text: &Text, tokens: &[Token], brackets: &Brackets) -> (Vec<Wor
     }
 }
 
+pub fn syntax_cpu(text: &Text, words: &[Word], items: &[Item]) -> Syntax {
+    let room = 8 * words.len() + 16;
+    let (mut nodes, mut bad) = (Vec::with_capacity(room), vec![0; words.len()]);
+    // Every pair of brackets is in at most one group.
+    let (mut groups, mut count) = (Vec::with_capacity(words.len() + items.len()), 0);
+    unsafe {
+        let n = cpu_syntax(text.bytes.as_ptr(), words.as_ptr(), words.len() as u32, items.as_ptr(), items.len() as u32, nodes.as_mut_ptr(), room as u32, bad.as_mut_ptr(),
+            groups.as_mut_ptr(), &mut count);
+        assert!(n != u32::MAX, "more syntax than expected");
+        nodes.set_len(n as usize);
+        groups.set_len(count as usize);
+    }
+    Syntax { nodes, groups, bad }
+}
+
 pub struct GpuLexer { gpu: Gpu, tables: Tables }
 
 impl GpuLexer {
@@ -142,7 +167,7 @@ impl GpuLexer {
         let g = &self.gpu;
         g.start()?;
         let n = text.bytes.len();
-        if n == 0 { return Ok(Parsed { tokens: vec![], brackets: Brackets { partner: vec![], bad: vec![] }, words: vec![], items: vec![] }) }
+        if n == 0 { return Ok(Parsed { tokens: vec![], brackets: Brackets { partner: vec![], bad: vec![] }, words: vec![], items: vec![], syntax: Syntax { nodes: vec![], groups: vec![], bad: vec![] } }) }
         let len = n as u64;
         let put = |bytes: &[u8]| -> R<DevPtr> { let p = g.alloc(bytes.len())?; g.upload(p, bytes)?; Ok(p) };
         let (s, flags) = (g.alloc(n.next_multiple_of(64))?, put(&self.tables.flags)?);
@@ -202,11 +227,39 @@ impl GpuLexer {
         let (list, items) = self.chain(next, words, first, text.starts.len(), longest.min(words), |start| g.run("i_real", words, &[word, words as u64, start]))?;
         let item = g.alloc(size_of::<Item>() * items)?;
         g.run("i_items", items, &[word, words as u64, list, items as u64, item])?;
+
+        // What is inside of items, one level of brackets after the other
+        let bad_syntax = g.zeros(words)?;
+        let (mut group, mut count) = (g.alloc(8 * items)?, items);
+        g.run("p_items", items, &[item, items as u64, group])?;
+        let (mut levels, mut node_base, mut group_base) = (vec![], 0, 0);
+        while count > 0 {
+            let (node_at, group_at, sums) = (g.zeros(count + 1)?, g.zeros(count + 1)?, g.alloc(8)?);
+            let level = [s, word, words as u64, group, count as u64, node_at, group_at, bad_syntax];
+            let parse = |rest: [u64; 4]| g.run("p_parse", count, &[&level[..], &rest].concat());
+            parse([0; 4])?;
+            g.scan(node_at, count + 1, sums)?;
+            g.scan(group_at, count + 1, sums + 4)?;
+            let found = g.download::<u32>(sums, 2)?;
+            let (nodes, inside) = (found[0] as usize, found[1] as usize);
+            let (node, later) = (g.alloc(size_of::<Node>() * nodes)?, g.alloc(8 * inside)?);
+            parse([node, later, node_base, group_base + count as u64])?;
+            levels.push((node, nodes, node_at, count, node_base as u32));
+            node_base += nodes as u64;
+            group_base += count as u64;
+            (group, count) = (later, inside);
+        }
+        let mut syntax = Syntax { nodes: Vec::with_capacity(node_base as usize), groups: Vec::with_capacity(group_base as usize), bad: g.download(bad_syntax, words)? };
+        for (node, nodes, node_at, count, base) in levels {
+            syntax.nodes.extend(g.download::<Node>(node, nodes)?);
+            syntax.groups.extend(g.download::<u32>(node_at, count)?.iter().map(|at| at + base));
+        }
         Ok(Parsed {
             tokens: g.download(out, tokens)?,
             brackets: Brackets { partner: g.download(partner, tokens)?, bad: g.download(bad, text.starts.len())? },
             words: g.download(word, words)?,
             items: g.download(item, items)?,
+            syntax,
         })
     }
 }

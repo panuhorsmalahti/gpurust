@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Compares the tokens of the GPU lexer and the items of the GPU parser with those of rustc's: for files of
+# Compares the tokens of the GPU lexer and the syntax of the GPU parser with those of rustc's: for files of
 # random, tricky pieces, for this repository and the standard library, and for more files or folders given
 # as arguments.
 # GPURUST_BACKEND=cpu only tests the CPU build of the same code.

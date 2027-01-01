@@ -87,11 +87,86 @@ fn items(list_of: &[Box<rustc_ast::Item>], base: u32, out: &mut Outline) {
     }
 }
 
-/// The items of every file, as far as rustc can parse it without errors in any edition.
-pub fn items_rustc(files: &[&str]) -> Vec<Option<Outline>> {
+/// What is inside of items: kind (as in `syntax.h`) and the bytes it covers, sorted
+pub type Tree = Vec<(u32, u32, u32)>;
+
+struct Nodes { base: u32, out: Tree }
+
+impl Nodes {
+    fn add(&mut self, kind: u32, span: rustc_span::Span) { self.out.push((kind, span.lo().0 - self.base, span.hi().0 - self.base)) }
+}
+
+impl<'a> rustc_ast::visit::Visitor<'a> for Nodes {
+    fn visit_attribute(&mut self, _: &'a rustc_ast::Attribute) {}
+    fn visit_expr(&mut self, e: &'a rustc_ast::Expr) {
+        use rustc_ast::ExprKind as K;
+        self.add(match &e.kind {
+            K::Array(..) => 1, K::ConstBlock(..) => 2, K::Call(..) => 3, K::MethodCall(..) => 4, K::Tup(..) => 5, K::Binary(..) => 6, K::Unary(..) => 7,
+            K::Lit(..) => 8, K::Cast(..) => 9, K::Let(..) => 10, K::If(..) => 11, K::While(..) => 12, K::ForLoop(..) => 13, K::Loop(..) => 14,
+            K::Match(..) => 15, K::Closure(..) => 16, K::Block(..) => 17, K::Gen(..) => 18, K::Await(..) => 19, K::TryBlock(..) => 20, K::Assign(..) => 21,
+            K::AssignOp(..) => 22, K::Field(..) => 23, K::Index(..) => 24, K::Range(..) => 25, K::Underscore => 26, K::Path(..) => 27, K::AddrOf(..) => 28,
+            K::Break(..) => 29, K::Continue(..) => 30, K::Ret(..) => 31, K::MacCall(..) => 32, K::Struct(..) => 33, K::Repeat(..) => 34, K::Paren(..) => 35,
+            K::Try(..) => 36, K::Yield(..) => 37, K::Become(..) => 38, K::Yeet(..) => 39,
+            _ => 0,
+        }, e.span);
+        rustc_ast::visit::walk_expr(self, e)
+    }
+    fn visit_ty(&mut self, t: &'a rustc_ast::Ty) {
+        use rustc_ast::TyKind as K;
+        self.add(match &t.kind {
+            K::Slice(..) => 50, K::Array(..) => 51, K::Ptr(..) => 52, K::Ref(..) => 53, K::FnPtr(..) => 54, K::Never => 55, K::Tup(..) => 56, K::Path(..) => 57,
+            K::TraitObject(..) => 58, K::ImplTrait(..) => 59, K::Paren(..) => 60, K::Infer => 61, K::MacCall(..) => 62, K::CVarArgs => 63,
+            _ => 0,
+        }, t.span);
+        rustc_ast::visit::walk_ty(self, t)
+    }
+    fn visit_pat(&mut self, p: &'a rustc_ast::Pat) {
+        use rustc_ast::PatKind as K;
+        self.add(match &p.kind {
+            K::Missing => return,
+            K::Wild => 70, K::Ident(..) => 71, K::Struct(..) => 72, K::TupleStruct(..) => 73, K::Or(..) => 74, K::Path(..) => 75, K::Tuple(..) => 76, K::Ref(..) => 77,
+            K::Expr(..) => 78, K::Range(..) => 79, K::Slice(..) => 80, K::Rest => 81, K::Never => 82, K::Paren(..) => 83, K::MacCall(..) => 84,
+            _ => 0,
+        }, p.span);
+        rustc_ast::visit::walk_pat(self, p)
+    }
+    fn visit_block(&mut self, b: &'a rustc_ast::Block) { self.add(90, b.span); rustc_ast::visit::walk_block(self, b) }
+    fn visit_local(&mut self, l: &'a rustc_ast::Local) { self.add(91, l.span); rustc_ast::visit::walk_local(self, l) }
+    fn visit_arm(&mut self, a: &'a rustc_ast::Arm) { self.add(92, a.span); rustc_ast::visit::walk_arm(self, a) }
+    fn visit_param(&mut self, p: &'a rustc_ast::Param) {
+        self.add(93, p.span);
+        // Types that are not written
+        if p.is_self() {
+            if p.ty.span.lo() > p.pat.span.lo() && !p.ty.kind.is_implicit_self() && p.ty.span.lo() >= p.pat.span.hi() { self.visit_ty(&p.ty) }
+            return
+        }
+        self.visit_pat(&p.pat);
+        if !(matches!(p.ty.kind, rustc_ast::TyKind::Infer) && !matches!(p.pat.kind, rustc_ast::PatKind::Missing) && p.ty.span.lo() < p.pat.span.hi()) { self.visit_ty(&p.ty) }
+    }
+    fn visit_field_def(&mut self, f: &'a rustc_ast::FieldDef) { self.add(94, f.span); rustc_ast::visit::walk_field_def(self, f) }
+    fn visit_variant(&mut self, v: &'a rustc_ast::Variant) { self.add(95, v.span); rustc_ast::visit::walk_variant(self, v) }
+    fn visit_generic_param(&mut self, p: &'a rustc_ast::GenericParam) { self.add(96, p.ident.span); rustc_ast::visit::walk_generic_param(self, p) }
+    fn visit_item(&mut self, i: &'a rustc_ast::Item) { self.add(97, i.span); rustc_ast::visit::walk_item(self, i) }
+    fn visit_foreign_item(&mut self, i: &'a rustc_ast::ForeignItem) { self.add(97, i.span); rustc_ast::visit::walk_item(self, i) }
+    fn visit_assoc_item(&mut self, i: &'a rustc_ast::AssocItem, c: rustc_ast::visit::AssocCtxt) { self.add(97, i.span); rustc_ast::visit::walk_assoc_item(self, i, c) }
+    fn visit_stmt(&mut self, s: &'a rustc_ast::Stmt) {
+        if let rustc_ast::StmtKind::MacCall(m) = &s.kind { self.add(98, m.mac.span()) }
+        rustc_ast::visit::walk_stmt(self, s)
+    }
+    fn visit_use_tree(&mut self, u: &'a rustc_ast::UseTree) {
+        use rustc_ast::UseTreeKind as K;
+        let hi = match &u.kind { K::Simple(Some(name)) => name.span, K::Simple(None) => u.prefix.span, K::Nested { span, .. } | K::Glob(span) => *span };
+        self.add(99, if u.prefix.segments.is_empty() { hi } else { u.prefix.span.to(hi) });
+        rustc_ast::visit::walk_use_tree(self, u)
+    }
+}
+
+/// The items of every file and what is in them (not if it is only valid in the 2015 edition, where
+/// `async` and others are names), as far as rustc can parse it without errors in any edition.
+pub fn items_rustc(files: &[&str]) -> Vec<Option<(Outline, Option<Tree>)>> {
     use rustc_session::parse::ParseSess;
     use rustc_span::{FileName, edition::Edition};
-    let mut all: Vec<Option<Outline>> = vec![None; files.len()];
+    let mut all: Vec<Option<(Outline, Option<Tree>)>> = vec![None; files.len()];
     for edition in [Edition::Edition2024, Edition::Edition2021, Edition::Edition2015] {
         for (text, result) in files.iter().zip(&mut all) {
             if result.is_some() { continue }
@@ -108,7 +183,10 @@ pub fn items_rustc(files: &[&str]) -> Vec<Option<Outline>> {
                 let base = psess.source_map().files()[0].start_pos.0;
                 let mut out = vec![];
                 items(&krate.items, base, &mut out);
-                Some(out)
+                let mut nodes = Nodes { base, out: vec![] };
+                krate.items.iter().for_each(|i| rustc_ast::visit::Visitor::visit_item(&mut nodes, i));
+                nodes.out.sort();
+                Some((out, (edition != Edition::Edition2015).then_some(nodes.out)))
             })).unwrap_or(None);
         }
     }
