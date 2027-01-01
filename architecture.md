@@ -237,7 +237,7 @@ Also implemented: **the rounds**. A round finds the macros and the calls, looks 
 
 - The comparison has no name resolution. It tries all macros with the name of the call, and one of them has to give rustc's result. Calls are not compared if the files have no macro of that name.
 - The 2 differences are calls of macros that were written by other macros, whose real definition is not in the files.
-- It compares the text of the tokens. Whether symbols are joined, which tokens form an invisible group, and hygiene are not checked.
+- It compares the text of the tokens. Whether symbols are joined, which tokens form an invisible group, and hygiene are not checked here.
 
 The second way expands whole programs in rounds. Everything that rustc expanded has to be there, equally often, and nothing else. `tests/macros.sh` does this for the programs in `tests/run`, `tests/macros.rs`, `tests/macros_cfg.rs`, and `tests/macros_user.rs`, which uses macros of another crate. With more code, checked by hand:
 
@@ -246,7 +246,7 @@ The second way expands whole programs in rounds. Everything that rustc expanded 
 | The crates of `tests/crates`, and what they need | 95 of 96 | 63,174 | 0 | 4 |
 | 4 folders of Rust's UI tests | 162 of 181 | 1,334 | 1 | 137 |
 
-The crates are expanded together with everything that they depend on, except for proc macros. The 4 missing calls are made by derive macros. The tests need experimental syntax, attributes and derives made with `macro_rules!`, macros that are renamed by `use`, and calls in the arguments of `include_str!` and similar macros before these are evaluated. One expands to something wrong, because it needs hygiene.
+The crates are expanded together with everything that they depend on, except for proc macros. The 4 missing calls are made by derive macros. The tests need experimental syntax, attributes and derives made with `macro_rules!`, macros that are renamed by `use`, and calls in the arguments of `include_str!` and similar macros before these are evaluated. One expanded to something wrong, because it needs hygiene, which came later.
 
 Speed: the GPU is slower so far, with about 390 ms to match and count the 25,736 expansions of the first row, where one core of the CPU needs 200 ms for everything.
 
@@ -272,13 +272,29 @@ A lookup follows the glob imports of a module, instead of copying all names into
 | 18 folders of Rust's UI tests | 1,173 of 1,206 | 10,713 | | | |
 
 - Most of the 33 tests need experimental syntax, above all `reuse` (16), or hygiene. Others do not get to this step in rustc either. Two are about names that rustc itself warns about.
-- Names of items in function bodies are not compared, but which items there are is, and their macros and imports have to lead to the same code.
+- Names of items in function bodies are not compared here, but below.
 - No macro call in these crates and tests had to be found by its name only.
-- Resolving the names of `tokio` once takes 22 ms on the GPU and 27 ms on one core of the CPU. For `windows-sys`, it is 12 ms and 14 ms, and for `rayon` 10 ms and 8 ms.
 
-Not done yet: names of variables and of paths in function bodies and types, evaluating macros that are built into rustc, proc macros (step 3), and hygiene.
+**Paths in code** are resolved in `kernels/bodies.h` after the last round. A usual compiler walks through a function and keeps a stack of what is visible. Here, every node of the syntax tree with a path gets its answer on its own:
 
-Hygiene information is a small integer per token. Crates that rely heavily on proc macros pay one CPU-GPU round trip per round, so batching matters.
+1. Nodes tell those inside of them who is around them.
+2. Each variable, parameter and label becomes a name and an interval of words where it is visible: a `let` from its end to the end of the block, `if let` in the rest of the condition and the block, and so on. A name in a pattern can also be a constant, so those are looked up first.
+3. Each path looks for the interval around it with its first name that starts last. Blocks with items of that name come in between, and then the module follows as for imports. The rest of a path goes through modules, enums and traits. What is left needs types, like `len` in `Vec::len`.
+
+**Hygiene** is a number per word, its mark: which call wrote it, and which mark the word had in the macro. Variables and labels have to have the same mark as their uses. If a name that a macro wrote has no such variable, it is looked up again from the place where the macro is defined, with the mark that it had there.
+
+`tests/names.sh` compares what each path, variable and label stands for with rustc's, as part of the syntax trees. For the 96 crates above, all 623,372 are the same, and all trees of 1,121 of the 1,206 UI tests. Three tests differ only here, because they need hygiene of `macro` instead of `macro_rules!`, parameters in `for<T>`, or an import that rustc warns about.
+
+| All names, paths and imports once | GPU | One core of the CPU |
+|---|---|---|
+| `tokio` | **32 ms** | 41 ms |
+| `windows-sys` | **25 ms** | **25 ms** |
+| `rayon` | **14 ms** | 15 ms |
+| `zerocopy` | **40 ms** | 49 ms |
+
+Not done yet: lifetimes, paths in bounds, variables in the text of `format!("{x}")`, evaluating macros that are built into rustc, proc macros (step 3), and hygiene of `macro`.
+
+Crates that rely heavily on proc macros pay one CPU-GPU round trip per round, so batching matters.
 
 ### 6.4 Type checking
 

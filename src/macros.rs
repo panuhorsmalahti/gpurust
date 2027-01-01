@@ -16,7 +16,7 @@ static MACROS: Program = Program {
 unsafe extern "C" {
     fn cpu_desugar(words: *const Word, n: u32, out: *mut Word, room: u32) -> u32;
     fn cpu_cfg(s: *const u8, words: *const Word, n: u32, from: u32, set: *const u8, set_size: u32, out: *mut Word, left: *mut u32) -> u32;
-    fn cpu_round(s: *const u8, words: *const Word, n: u32, from: u32, crates: *const Crate, crate_count: u32, known: *const u32, out: *mut Word, room: u32, calls: *mut Expansion, count: *mut u32) -> u32;
+    fn cpu_round(s: *const u8, words: *const Word, n: u32, from: u32, crates: *const Crate, crate_count: u32, known: *const u32, out: *mut Word, room: u32, calls: *mut Expansion, count: *mut u32, first_mark: u32, marks: *mut Mark) -> u32;
     fn cpu_expand(s: *const u8, words: *const Word, n: u32, call: *const Call, out: *mut Word, room: u32, outcome: *mut u32) -> u32;
 }
 
@@ -53,21 +53,31 @@ pub const BUILTIN: [&str; 2] = [concat!(include_str!("../kernels/builtin_panic.r
 #[derive(Copy, Clone, Default, Debug)]
 pub struct Crate { pub start: u32, pub edition: u32, pub name_size: u32, pub no_std: u32 }
 
+/// Same as in `macros.h`: where a word comes from that a macro wrote. Words have its number.
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
+pub struct Mark { pub old: u32, pub rules: u32, pub rules_mark: u32 }
+/// How many numbers each call has
+const MARKS: usize = 16;
+pub type Round = (Vec<Word>, Vec<Expansion>, Vec<Mark>);
+
 /// Replaces all calls from word `from` on whose macro is known and that are not inside of others. known: for every word, the rules
-/// if such a call starts there. Otherwise, macros are found by their names.
-pub fn round_cpu(text: &Text, words: &[Word], from: u32, crates: &[Crate], known: Option<&[u32]>) -> (Vec<Word>, Vec<Expansion>) {
+/// if such a call starts there. Otherwise, macros are found by their names. marks: how many there are. Also returns the new ones.
+pub fn round_cpu(text: &Text, words: &[Word], from: u32, crates: &[Crate], known: Option<&[u32]>, marks: usize) -> Round {
+    let mut new = vec![];
     let (mut out, mut calls) = (vec![], vec![Expansion::default(); words.len()]);
     let mut count = 0;
     // Once for the size
     for _ in 0..2 {
         let n = unsafe {
             let (c, n) = (crates.as_ptr(), crates.len() as u32);
-            cpu_round(text.bytes.as_ptr(), words.as_ptr(), words.len() as u32, from, c, n, known.map_or(std::ptr::null(), |k| k.as_ptr()), out.as_mut_ptr(), out.len() as u32, calls.as_mut_ptr(), &mut count)
+            cpu_round(text.bytes.as_ptr(), words.as_ptr(), words.len() as u32, from, c, n, known.map_or(std::ptr::null(), |k| k.as_ptr()), out.as_mut_ptr(), out.len() as u32, calls.as_mut_ptr(), &mut count, marks as u32, new.as_mut_ptr())
         };
+        new.resize(count as usize * MARKS, Mark::default());
         out.resize(n as usize, Word::default());
     }
     calls.truncate(count as usize);
-    (out, calls)
+    (out, calls, new)
 }
 
 /// The words as macros see them, where comments with documentation are attributes
@@ -134,7 +144,7 @@ impl GpuMacros {
             g.upload(call, now)?;
             g.upload(found_at, &starts)?;
             let (out_at, outcome) = (g.zeros(now.len() + 1)?, g.alloc(4 * now.len())?);
-            let run = |out| g.run("x_expand", now.len(), &[s, w, n as u64, call, now.len() as u64, found, found_at, out_at, outcome, out]);
+            let run = |out| g.run("x_expand", now.len(), &[s, w, n as u64, call, now.len() as u64, found, found_at, out_at, outcome, out, 0, 0]);
             run(0)?;
             g.scan(out_at, now.len() + 1, sum)?;
             let total = g.download::<u32>(sum, 1)?[0] as usize;
@@ -169,7 +179,7 @@ impl GpuMacros {
     }
 
     /// Same as `round_cpu`
-    pub fn round(&self, text: &Text, words: &[Word], from: u32, crates: &[Crate], known: Option<&[u32]>) -> R<(Vec<Word>, Vec<Expansion>)> {
+    pub fn round(&self, text: &Text, words: &[Word], from: u32, crates: &[Crate], known: Option<&[u32]>, marks: usize) -> R<Round> {
         let g = &self.0;
         g.start()?;
         let n = words.len();
@@ -190,7 +200,7 @@ impl GpuMacros {
         let known = match known { Some(k) => { let p = g.alloc(4 * n)?; g.upload(p, k)?; p } None => 0 };
         g.run("r_find", n, &[s, w, len, depth, from as u64, crate_list, crates.len() as u64, macros, count as u64, known, rules, is])?;
         let count = total(is, n)?;
-        if count == 0 { return Ok((words.to_vec(), vec![])) }
+        if count == 0 { return Ok((words.to_vec(), vec![], vec![])) }
         let calls = g.alloc(count * size_of::<Call>())?;
         g.run("r_calls", n, &[w, rules, len, is, crate_list, crates.len() as u64, calls])?;
 
@@ -201,13 +211,14 @@ impl GpuMacros {
         let (outcome, size_at) = (g.alloc(4 * count)?, g.zeros(count + 1)?);
         let room = starts.windows(2).map(|a| a[1] - a[0]).max().unwrap().max(8 << 20);
         let found = g.alloc(room.min(starts[count]) as usize * FOUND)?;
+        let new = g.zeros(3 * MARKS * count)?;
         // As many calls at once as there is memory for
         let run = |out: u64| -> R<()> {
             let mut k = 0;
             while k < count {
                 let end = starts.partition_point(|x| *x <= starts[k] + room) - 1;
                 let (o, base) = (4 * k as u64, starts[k] as u64 * FOUND as u64);
-                let args = [s, w, len, calls + k as u64 * size_of::<Call>() as u64, (end - k) as u64, found.wrapping_sub(base), found_at + o, size_at + o, outcome + o, out];
+                let args = [s, w, len, calls + k as u64 * size_of::<Call>() as u64, (end - k) as u64, found.wrapping_sub(base), found_at + o, size_at + o, outcome + o, out, (marks + k * MARKS) as u64, new + (k * MARKS * size_of::<Mark>()) as u64];
                 g.run("x_expand", end - k, &args)?;
                 k = end;
             }
@@ -233,7 +244,7 @@ impl GpuMacros {
         }
         let (list, outcome, sizes) = (g.download::<Call>(calls, count)?, g.download::<u32>(outcome, count)?, g.download::<u32>(size_at, count + 1)?);
         let list = list.iter().enumerate().map(|(k, x)| Expansion { start: x.start, args: x.args, rules: x.rules, outcome: outcome[k], size: sizes[k + 1] - sizes[k] });
-        Ok((g.download(out, size)?, list.collect()))
+        Ok((g.download(out, size)?, list.collect(), g.download(new, MARKS * count)?))
     }
 }
 
@@ -269,7 +280,7 @@ pub fn exported(text: &Text, words: &[Word], from: usize, at: usize) -> Vec<Word
         if public {
             let here = (at + out.len()) as u32;
             out.extend(words[start..=last as usize].iter().map(|w| Word { partner: if w.partner == u32::MAX { w.partner } else { w.partner - start as u32 + here }, ..*w }));
-            out.push(Word { start: words[last as usize].end, end: words[last as usize].end, code: END, partner: u32::MAX });
+            out.push(Word { start: words[last as usize].end, end: words[last as usize].end, code: END, partner: u32::MAX, mark: 0 });
         }
         i = last as usize + 1;
     }
@@ -417,10 +428,10 @@ impl Modules {
         let (base, mut list) = append(text, &t, read);
         self.files.insert(base, dirs);
         list.pop(); // the end of the file
-        let mut all = vec![Word { start: base, end: base, code: brackets[0], partner: list.len() as u32 + 1 }];
+        let mut all = vec![Word { start: base, end: base, code: brackets[0], partner: list.len() as u32 + 1, mark: 0 }];
         all.extend(list.iter().map(|w| Word { partner: if w.partner == u32::MAX { w.partner } else { w.partner + 1 }, ..*w }));
         let end = text.bytes.len() as u32 - 1;
-        all.push(Word { start: end, end, code: brackets[1], partner: 0 });
+        all.push(Word { start: end, end, code: brackets[1], partner: 0, mark: 0 });
         all
     }
 }

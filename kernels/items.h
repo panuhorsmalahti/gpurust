@@ -5,7 +5,8 @@
 #include "lexer.h"
 
 // A token that the parser sees: no spaces or ordinary comments. code is the kind, or a keyword.
-struct Word { u32 start, end, code, partner; };
+// mark: which macro wrote it (struct Mark in macros.h), or 0
+struct Word { u32 start, end, code, partner, mark; };
 
 enum Keyword : u32 {
     K_USE = 256, K_PUB, K_FN, K_CONST, K_ASYNC, K_UNSAFE, K_SAFE, K_EXTERN, K_STATIC, K_MUT, K_STRUCT, K_UNION, K_ENUM, K_TRAIT,

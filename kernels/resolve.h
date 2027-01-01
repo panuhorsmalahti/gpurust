@@ -94,11 +94,15 @@ struct Around {
     LX u32 number(u32 k) const { return k == NONE ? root : root + 1 + at[k]; }
     LX u32 normal(u32 i) const { u32 k = i; while (k != NONE && items[k].kind != I_MOD) k = around[k]; return number(k); }
     LX Scope make(u32 i, u32 parent, u32 foreign) const { return {parent, normal(i), items[i].kind == I_BLOCK ? NONE : foreign + 2 * items[i].name, items[i].kind == I_BLOCK ? normal(i) : PUBLIC}; }
-    // The module or block around word i
-    LX u32 scope_at(u32 i) const {
+    // The last item that starts at or before word i
+    LX u32 last_at(u32 i) const {
         u32 lo = 0, hi = count; // the first item after it
         while (lo < hi) { const u32 m = (lo + hi) / 2; if (items[m].start <= i) lo = m + 1; else hi = m; }
-        u32 k = lo ? lo - 1 : NONE;
+        return lo ? lo - 1 : NONE;
+    }
+    // The module or block around word i
+    LX u32 scope_at(u32 i) const {
+        u32 k = last_at(i);
         while (k != NONE && !(items[k].last >= i && (items[k].kind == I_MOD || items[k].kind == I_BLOCK))) k = around[k];
         return number(k);
     }

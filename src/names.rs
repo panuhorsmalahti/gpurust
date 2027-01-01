@@ -45,9 +45,30 @@ unsafe extern "C" {
     fn cpu_lists(t: *const Names, head: *mut u32, next: *mut u32, globs: *mut u32);
     fn cpu_resolve(s: *const u8, words: *const Word, n: u32, crates: *const Crate, crate_count: u32, crate_root: *const u32, t: *const Names, before: *const u32,
         meanings: *mut Meaning, queries: *const Query, query_count: u32, answers: *mut Meaning, several: *mut u32, around: *const Around, from: u32, rules: *mut u32) -> u32;
+    fn cpu_bodies(s: *const u8, words: *const Word, n: u32, crates: *const Crate, crate_count: u32, crate_root: *const u32, t: *const Names, known: *const Meaning, around: *const Around,
+        input: *const BodiesInput, constant: *mut u32, bindings: *mut Binding, answers: *mut Answer, left: *mut u32);
 }
 
+/// What a node of the syntax tree stands for, see `kernels/bodies.h`
 #[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct Answer { pub kind: u32, pub value: u32, pub rest: u32 }
+/// A variable, parameter or label, and the words from which it is visible
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct Binding { pub name: u64, pub kind: u32, pub mark: u32, pub from: u32, pub to: u32, pub word: u32, pub item: u32 }
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct BodiesInput { nodes: *const Node, groups: *const u32, node_count: u32, group_count: u32, shift: u32, pad: u32, marks: *const Mark, constant: *const u32 }
+/// The same in `kernels/names.cu`
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct GpuBodiesInput { input: BodiesInput, parent: u64, owner: u64, which: u64, constant: u64, bindings: u64, head: u64, next: u64, buckets: u32, pad: u32, around: Around }
+/// The syntax tree of a crate, as if its words were the first, and what macros wrote
+pub struct Bodies<'a> { pub syntax: &'a Syntax, pub marks: &'a [Mark] }
+
+#[repr(C)]
+#[derive(Copy, Clone)]
 struct Around { items: *const Item, around: *const u32, count: u32, at: *const u32, root: u32 }
 
 /// As in `kernels/resolve.h`
@@ -57,9 +78,10 @@ pub fn name_hash(name: &str) -> u64 {
 }
 
 /// What other crates have: modules, their names, and which module each thing is, or NONE. The last thing is the root of this crate.
+/// constant: whether the name of a thing in a pattern is the thing, and not a new variable.
 /// macro_word: for things that are macros, the word of their name in front of the rules, or NONE. Module 3 is `MACRO_PRELUDE`.
 #[derive(Clone, Default)]
-pub struct Foreign { pub scopes: Vec<Scope>, pub entries: Vec<Entry>, pub module_of: Vec<u32>, pub crate_root: Vec<u32>, pub places: Places, pub macro_word: Vec<u32> }
+pub struct Foreign { pub scopes: Vec<Scope>, pub entries: Vec<Entry>, pub module_of: Vec<u32>, pub crate_root: Vec<u32>, pub places: Places, pub macro_word: Vec<u32>, pub constant: Vec<u32> }
 
 #[derive(PartialEq)]
 /// The names of a crate. The entries of other crates come first, like their scopes.
@@ -69,6 +91,7 @@ pub struct Resolved {
     pub items: Vec<Item>, pub item_scope: Vec<u32>, pub own_scope: Vec<u32>,
     pub scopes: Vec<Scope>, modules: std::collections::HashMap<u32, u32>, pub entries: Vec<Entry>, pub meanings: Vec<Meaning>,
     pub answers: Vec<(Meaning, u32)>, pub rounds: u32,
+    pub bindings: Vec<Binding>, pub bodies: Vec<Answer>,
 }
 
 impl Resolved {
@@ -81,8 +104,8 @@ impl Resolved {
     }
 }
 
-/// Resolves all imports of the crate that starts at word `from`, and then answers queries. None if this is for rustc
-pub fn resolve_cpu(text: &Text, words: &[Word], from: usize, crates: &[Crate], foreign: &Foreign, queries: &mut dyn FnMut(&Resolved) -> Vec<Query>) -> Option<Resolved> {
+/// Resolves all imports of the crate that starts at word `from`, and then the paths in bodies, and answers queries. None if this is for rustc
+pub fn resolve_cpu(text: &Text, words: &[Word], from: usize, crates: &[Crate], foreign: &Foreign, bodies: Option<&Bodies>, queries: &mut dyn FnMut(&Resolved) -> Vec<Query>) -> Option<Resolved> {
     let n = words.len() as u32;
     let mut items = vec![Item::default(); words.len() + 1];
     let count = unsafe { cpu_items(words.as_ptr(), n, items.as_mut_ptr()) } as usize;
@@ -120,7 +143,7 @@ pub fn resolve_cpu(text: &Text, words: &[Word], from: usize, crates: &[Crate], f
     unsafe { cpu_lists(&names, head.as_mut_ptr(), next.as_mut_ptr(), globs.as_mut_ptr()) }
     let none = Meaning { res: [NONE; 3], vis: [NONE; 3] };
     let modules = scopes.iter().enumerate().skip(root as usize).filter(|s| s.1.thing != NONE).map(|(i, s)| (s.thing, i as u32)).collect();
-    let mut out = Resolved { modules, items, item_scope, own_scope, scopes, meanings: vec![none; entries.len()], entries, answers: vec![], rounds: 0, rules: vec![NONE; words.len()] };
+    let mut out = Resolved { modules, items, item_scope, own_scope, scopes, meanings: vec![none; entries.len()], entries, answers: vec![], rounds: 0, rules: vec![NONE; words.len()], bindings: vec![], bodies: vec![] };
     let inside = Around { items: out.items.as_ptr(), around: around.as_ptr(), count: out.items.len() as u32, at: scope_at.as_ptr(), root };
     let run = |queries: &[Query], meanings: &mut [Meaning], rules: &mut [u32]| {
         let (mut answers, mut several) = (vec![none; queries.len()], vec![0; queries.len()]);
@@ -137,6 +160,19 @@ pub fn resolve_cpu(text: &Text, words: &[Word], from: usize, crates: &[Crate], f
     out.meanings = meanings.clone();
     out.rounds = first.0;
     out.rules = rules.clone();
+    if let Some(Bodies { syntax, marks }) = bodies {
+        let count = syntax.nodes.len();
+        let input = BodiesInput { nodes: syntax.nodes.as_ptr(), groups: syntax.groups.as_ptr(), node_count: count as u32, group_count: syntax.groups.len() as u32, shift: from as u32, pad: 0,
+            marks: marks.as_ptr(), constant: foreign.constant.as_ptr() };
+        let (mut constant, mut left) = (vec![0; count], 0);
+        (out.bindings, out.bodies) = (vec![Binding::default(); count], vec![Answer::default(); count]);
+        let roots = [&foreign.crate_root[..], &[root]].concat();
+        unsafe {
+            cpu_bodies(text.bytes.as_ptr(), words.as_ptr(), n, crates.as_ptr(), crates.len() as u32, roots.as_ptr(), &names, out.meanings.as_ptr(), &inside, &input,
+                constant.as_mut_ptr(), out.bindings.as_mut_ptr(), out.bodies.as_mut_ptr(), &mut left)
+        }
+        if left != 0 { return None }
+    }
     let asked = queries(&out);
     if !asked.is_empty() { (out.rounds, out.answers) = run(&asked, &mut meanings, &mut rules) }
     (out.rounds > 0).then_some(out)
@@ -146,9 +182,9 @@ static NAMES: Program = Program {
     name: "names",
     source: include_str!("../kernels/names.cu"),
     headers: &[("lexer.h", include_str!("../kernels/lexer.h")), ("items.h", include_str!("../kernels/items.h")), ("syntax.h", include_str!("../kernels/syntax.h")),
-        ("macros.h", include_str!("../kernels/macros.h")), ("resolve.h", include_str!("../kernels/resolve.h")), ("chain.h", include_str!("../kernels/chain.h")), SCAN],
+        ("macros.h", include_str!("../kernels/macros.h")), ("resolve.h", include_str!("../kernels/resolve.h")), ("bodies.h", include_str!("../kernels/bodies.h")), ("chain.h", include_str!("../kernels/chain.h")), SCAN],
     kernels: &["l_exits", "l_files", "l_roots", "l_places", "l_follow", "l_entries", "l_starts", "l_list", "i_next", "i_real", "i_items",
-        "n_steps", "n_in_modules", "n_in_bodies", "n_blocks", "n_is_item", "n_items", "n_ends", "n_largest", "n_around", "n_is_scope", "n_scopes", "n_visible", "n_collect", "n_lists", "n_definitions", "n_macros", "n_resolve", "n_answer", "n_calls",
+        "n_steps", "n_in_modules", "n_in_bodies", "n_blocks", "n_is_item", "n_items", "n_ends", "n_largest", "n_around", "n_is_scope", "n_scopes", "n_visible", "n_collect", "n_lists", "n_definitions", "n_macros", "n_resolve", "n_answer", "n_calls", "b_parents", "b_owners", "b_constants", "b_bindings", "b_answers",
         "k_scan_reduce", "k_scan_totals", "k_scan_apply"],
 };
 
@@ -163,7 +199,7 @@ impl GpuNames {
     pub fn new() -> R<GpuNames> { Ok(GpuNames(Gpu::new(&NAMES)?)) }
 
     /// Same as `resolve_cpu`
-    pub fn resolve(&self, text: &Text, words: &[Word], from: usize, crates: &[Crate], foreign: &Foreign, queries: &[Query]) -> R<Option<Resolved>> {
+    pub fn resolve(&self, text: &Text, words: &[Word], from: usize, crates: &[Crate], foreign: &Foreign, bodies: Option<&Bodies>, queries: &[Query]) -> R<Option<Resolved>> {
         let g = &self.0;
         g.start()?;
         fn put<T: Copy>(g: &Gpu, v: &[T]) -> R<u64> { let p = g.alloc(size_of_val(v).max(1))?; g.upload(p, v)?; Ok(p) }
@@ -260,13 +296,32 @@ impl GpuNames {
         let rules = g.alloc(4 * n)?;
         g.run("n_calls", n, &[input, known, depth, from as u64, items, around, k, scope_at, root as u64, rules, left])?;
         if g.download::<u32>(left, 1)?[0] != 0 { return Ok(None) }
+        let (mut bindings, mut stands) = (vec![], vec![]);
+        if let Some(Bodies { syntax, marks }) = bodies {
+            let nodes = syntax.nodes.len();
+            let buckets = nodes.next_power_of_two();
+            let none = |n: usize| -> R<u64> { let p = g.alloc(4 * n.max(1))?; g.fill(p, NONE, n)?; Ok(p) };
+            let (parent, owner, which, node_of, head, next) = (none(nodes)?, g.alloc(4 * nodes.max(1))?, none(nodes)?, none(count)?, none(buckets)?, none(nodes)?);
+            let (constant, binding, answer) = (g.alloc(4 * nodes.max(1))?, g.alloc(size_of::<Binding>() * nodes.max(1))?, g.alloc(size_of::<Answer>() * nodes.max(1))?);
+            let around = Around { items: items as _, around: around as _, count: count as u32, at: scope_at as _, root: root as u32 };
+            let input_bodies = BodiesInput { nodes: put(g, &syntax.nodes)? as _, groups: put(g, &syntax.groups)? as _, node_count: nodes as u32, group_count: syntax.groups.len() as u32, shift: from as u32, pad: 0,
+                marks: put(g, marks)? as _, constant: put(g, &foreign.constant)? as _ };
+            let b = put(g, &[GpuBodiesInput { input: input_bodies, parent, owner, which, constant, bindings: binding, head, next, buckets: buckets as u32, pad: 0, around }])?;
+            g.run("b_parents", nodes, &[input, known, b, parent, which, node_of])?;
+            g.run("b_owners", nodes, &[input, known, b, node_of, owner])?;
+            g.run("b_constants", nodes, &[input, known, b, constant, left])?;
+            g.run("b_bindings", nodes, &[input, known, b, binding, head, next])?;
+            g.run("b_answers", nodes, &[input, known, b, answer, left])?;
+            if g.download::<u32>(left, 1)?[0] != 0 { return Ok(None) }
+            (bindings, stands) = (g.download(binding, nodes)?, g.download(answer, nodes)?);
+        }
         let scopes: Vec<Scope> = g.download(scopes, scope_count)?;
         Ok(Some(Resolved {
             rules: g.download(rules, n)?,
             items: g.download(items, count)?, item_scope: g.download(item_scope, count)?, own_scope: g.download(own_scope, count)?,
             modules: scopes.iter().enumerate().skip(root).filter(|s| s.1.thing != NONE).map(|(i, s)| (s.thing, i as u32)).collect(), scopes,
             entries: g.download(entries, all)?, meanings: g.download(known, all)?,
-            answers: g.download::<Meaning>(answers, asked)?.into_iter().zip(g.download::<u32>(several, asked)?).collect(), rounds,
+            answers: g.download::<Meaning>(answers, asked)?.into_iter().zip(g.download::<u32>(several, asked)?).collect(), rounds, bindings, bodies: stands,
         }))
     }
 }

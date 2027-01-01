@@ -3,13 +3,14 @@
 //! Names that only derive macros and other proc macros make are missing. `MISSING` is how many there can be.
 #![feature(rustc_private)]
 extern crate rustc_ast;
+extern crate rustc_data_structures;
 extern crate rustc_driver;
 extern crate rustc_hir;
 extern crate rustc_interface;
 extern crate rustc_middle;
 extern crate rustc_session;
 extern crate rustc_span;
-use rustc_codegen_gpu::{lexer::{GpuLexer, Item, Tables, Word, items_of, syntax_cpu}, lexer_check::*, names::*, world::*};
+use rustc_codegen_gpu::{lexer::{GpuLexer, Item, Tables, Word, Syntax, items_of, syntax_cpu}, lexer_check::*, names::*, world::*};
 use rustc_hir::{def::*, def_id::*};
 use rustc_middle::ty::{TyCtxt, Visibility};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -34,8 +35,11 @@ impl Other {
         self.names.push(format!("{res:?}"));
         self.all.module_of.push(NONE);
         self.all.macro_word.push(NONE);
+        self.all.constant.push(matches!(res, Res::Def(DefKind::Const { .. } | DefKind::AssocConst { .. } | DefKind::Ctor(_, CtorKind::Const), _)) as u32);
         if let Res::Def(DefKind::Mod | DefKind::Enum | DefKind::Trait, id) = res {
             self.all.module_of[k as usize] = self.scope(k);
+            // Names that enums and traits do not have need types.
+            if !matches!(res, Res::Def(DefKind::Mod, _)) { self.all.scopes.last_mut().unwrap().normal = NONE }
             self.modules.insert(id, self.all.module_of[k as usize]);
             self.queue.push(id);
         }
@@ -104,6 +108,7 @@ fn other_crates(tcx: TyCtxt, crates: &[String], edition: u32, no_std: bool) -> O
     }
     o.all.module_of.push(NONE); // the root of this crate
     o.all.macro_word.push(NONE);
+    o.all.constant.push(0);
     o.names.push("crate".into());
     o
 }
@@ -121,8 +126,8 @@ impl rustc_driver::Callbacks for Compare {
 type Listed = BTreeMap<(String, String, usize, String), String>;
 
 impl Compare {
-    /// Compares the syntax tree of the expanded crate with rustc's. Returns how many items differ, and where all items start.
-    fn syntax(&self, theirs: Vec<Branch>, world: &World, from: usize) -> (usize, BTreeSet<u32>) {
+    /// Parses the expanded crate: its words, items and syntax tree
+    fn parse(&self, world: &World, from: usize) -> (Vec<Word>, Vec<Item>, Syntax) {
         let (_, words) = world.words.split_at(from);
         // As if there was nothing before the crate
         let words: Vec<Word> = words.iter().map(|w| Word { partner: if w.partner == NONE { NONE } else { w.partner - from as u32 }, ..*w }).collect();
@@ -139,12 +144,16 @@ impl Compare {
             println!("Syntax: CPU {:.1} ms, GPU {:.1} ms", on_cpu.as_secs_f64() * 1e3, time.elapsed().as_secs_f64() * 1e3);
             if gpu.0 != items || gpu.1 != syntax { fail("DIFFERENT syntax on the GPU") }
         }
+        (words, items, syntax)
+    }
+    /// Compares the syntax tree of the expanded crate, and what its paths stand for, with rustc's. Returns how many items differ.
+    fn syntax(&self, theirs: Vec<Branch>, world: &World, (words, items, syntax): &(Vec<Word>, Vec<Item>, Syntax), means: &dyn Fn(u32) -> String) -> usize {
         let mut left = 0;
         for (w, _) in syntax.bad.iter().enumerate().filter(|b| *b.1 != 0) { left += 1; println!("no syntax: {}", concat(&world.text, &words[w..(w + 60).min(words.len())])); }
         let mut count: HashMap<String, (i32, Vec<u32>)> = HashMap::new();
         let mut nodes = 0;
         let (mut only_ours, mut only_theirs) = (vec![], vec![]);
-        for (b, w) in branches(&world.text, &words, &syntax, &items) { nodes += b.size(); let c = count.entry(b.to_string()).or_default(); c.0 += 1; c.1.push(w); only_ours.push((b, w)); }
+        for (b, w) in branches(&world.text, words, syntax, items, means) { nodes += b.size(); let c = count.entry(b.to_string()).or_default(); c.0 += 1; c.1.push(w); only_ours.push((b, w)); }
         for b in theirs { match count.get_mut(&b.to_string()) { Some(c) if c.0 > 0 => c.0 -= 1, _ => only_theirs.push(b) } }
         only_ours.retain(|b| { let c = count.get_mut(&b.0.to_string()).unwrap(); c.0 -= 1; c.0 >= 0 });
         for (i, (b, w)) in only_ours.iter().enumerate() {
@@ -152,12 +161,9 @@ impl Compare {
             println!("different syntax: {} IN {}", close.chars().take(400).collect::<String>(), concat(&world.text, &words[*w as usize..(*w as usize + 60).min(words.len())]));
         }
         println!("{nodes} nodes in {} items, {left} groups without syntax: {} items only by rustc, {} only here", items.len(), only_theirs.len(), only_ours.len());
-        let starts = syntax.nodes.iter().filter(|n| n.kind == 97).map(|n| n.start + from as u32).collect();
-        (left + only_ours.len().max(only_theirs.len()), starts)
+        left + only_ours.len().max(only_theirs.len())
     }
     fn compare(&self, tcx: TyCtxt) -> i32 {
-        // Other queries remove it.
-        let (tree, no_std) = { let krate = tcx.resolver_for_lowering().1.borrow(); (branches_rustc(&krate), krate.attrs.iter().any(|a| a.has_name(rustc_span::sym::no_std))) };
         // What rustc found
         let local = |id: DefId| {
             let path = tcx.def_path(id).to_string_no_crate_verbose();
@@ -169,6 +175,33 @@ impl Compare {
         let text_of = |res: Res<!>| match res.opt_def_id() {
             Some(id) if id.is_local() => local(id),
             _ => format!("{res:?}"),
+        };
+        // Names of things inside of bodies, where the path does not tell which one it is
+        let in_body = |id: DefId| { let mut p = id; while let Some(up) = tcx.opt_parent(p) { p = up; if matches!(tcx.def_kind(p), DefKind::Fn | DefKind::AssocFn | DefKind::Const | DefKind::AssocConst | DefKind::Static { .. } | DefKind::AnonConst | DefKind::Closure) { return true } } false };
+        let owner = |id: DefId| match tcx.def_kind(id) { DefKind::Impl { .. } => "impl".into(), _ => tcx.opt_item_name(id).map_or("?".into(), |n| n.to_string()) };
+        // Other queries remove the tree.
+        let (tree, no_std) = {
+            let (resolver, krate) = (tcx.resolver_for_lowering().0.borrow(), tcx.resolver_for_lowering().1.borrow());
+            let labels: rustc_data_structures::unord::UnordMap<_, _> = resolver.owners.items().flat_map(|(_, o)| o.label_res_map.items().map(|(a, b)| (*a, *b))).collect();
+            let means = |id, numbers: &HashMap<_, String>| {
+                if let Some(to) = labels.get(&id) { return format!("={}", numbers.get(to).map_or("?", |s| s)) }
+                let Some(r) = resolver.partial_res_map.get(&id) else { return String::new() };
+                let what = match r.base_res() {
+                    Res::Local(id) => numbers.get(&id).cloned().unwrap_or("self".into()),
+                    Res::Def(DefKind::TyParam | DefKind::ConstParam, id) => format!("{} of {}", tcx.item_name(id), owner(tcx.parent(id))),
+                    Res::SelfTyParam { trait_ } => format!("Self of {}", owner(trait_)),
+                    Res::SelfTyAlias { alias_to, .. } => format!("Self of {}", owner(alias_to)),
+                    Res::SelfCtor(of) => format!("constructor of {}", owner(of)),
+                    Res::Def(DefKind::Ctor(..), id) if id.is_local() && in_body(id) => format!("in a body: {}()", tcx.item_name(tcx.parent(id))),
+                    Res::Def(DefKind::Mod, id) if id == CRATE_DEF_ID.to_def_id() && r.unresolved_segments() > 0 => "type".into(),
+                    Res::Def(_, id) if id.is_local() && in_body(id) => format!("in a body: {}", tcx.item_name(id)),
+                    Res::Def(kind, id) => text_of(Res::Def(kind, id)),
+                    Res::PrimTy(p) => text_of(Res::PrimTy(p)),
+                    other => format!("{other:?}"),
+                };
+                format!("={what}+{}", r.unresolved_segments())
+            };
+            (branches_rustc(&krate, &means), krate.attrs.iter().any(|a| a.has_name(rustc_span::sym::no_std)))
         };
         for m in tcx.iter_local_def_id() {
             // Not those inside of functions
@@ -195,10 +228,12 @@ impl Compare {
         for (thing, c, name) in &other.macros { if let Some(w) = known.get(&(*c, name.clone())) { other.all.macro_word[*thing as usize] = *w } }
         world.foreign = Some(other.all.clone());
         let (from, counts) = world.expand(&source, |_, _| ());
-        let (mut syntax, starts) = self.syntax(tree, &world, from);
+        let parsed = self.parse(&world, from);
+        let starts: BTreeSet<u32> = parsed.2.nodes.iter().filter(|n| n.kind == 97).map(|n| n.start + from as u32).collect();
+        let bodies = Bodies { syntax: &parsed.2, marks: &world.marks };
         let word = |w: u32| { let w = world.words[w as usize]; std::str::from_utf8(&world.text.bytes[w.start as usize..w.end as usize]).unwrap().trim_start_matches("r#").to_string() };
         let mut asked: Vec<(u32, String)> = vec![];
-        let resolved = resolve_cpu(&world.text, &world.words, from, &world.crates, &other.all, &mut |r| {
+        let resolved = resolve_cpu(&world.text, &world.words, from, &world.crates, &other.all, Some(&bodies), &mut |r| {
             // Every name that a module could have: its own, and those of the modules that it has glob imports of
             let root = other.all.scopes.len();
             let mut own: Vec<BTreeSet<u64>> = vec![BTreeSet::new(); r.scopes.len()];
@@ -225,22 +260,23 @@ impl Compare {
         });
         let Some(r) = resolved else { println!("left to rustc"); return 1 };
         // Those in bodies are found without the parser.
+        let mut syntax = 0;
         let found: BTreeSet<u32> = r.items.iter().filter(|i| !matches!(i.kind, 0 | 1 | 19 | 20)).map(|i| i.start).collect();
         for w in found.symmetric_difference(&starts) { syntax += 1; println!("item only {}: {}", if found.contains(w) { "without the parser" } else { "from the parser" }, concat(&world.text, &world.words[*w as usize..(*w as usize + 20).min(world.words.len())])) }
         if !self.cpu {
             let queries: Vec<Query> = asked.iter().map(|(m, n)| Query { name: name_hash(n), module: *m, pad: 0 }).collect();
             let g = GpuNames::new().unwrap_or_else(|e| fail(e));
-            let run = || g.resolve(&world.text, &world.words, from, &world.crates, &other.all, &queries).unwrap_or_else(|e| fail(e));
+            let run = || g.resolve(&world.text, &world.words, from, &world.crates, &other.all, Some(&bodies), &queries).unwrap_or_else(|e| fail(e));
             let gpu = run();
             let time = std::time::Instant::now();
-            resolve_cpu(&world.text, &world.words, from, &world.crates, &other.all, &mut |_| vec![]);
+            resolve_cpu(&world.text, &world.words, from, &world.crates, &other.all, Some(&bodies), &mut |_| vec![]);
             let on_cpu = time.elapsed();
             let time = std::time::Instant::now();
-            g.resolve(&world.text, &world.words, from, &world.crates, &other.all, &[]).unwrap_or_else(|e| fail(e));
+            g.resolve(&world.text, &world.words, from, &world.crates, &other.all, Some(&bodies), &[]).unwrap_or_else(|e| fail(e));
             println!("Names: CPU {:.1} ms, GPU {:.1} ms", on_cpu.as_secs_f64() * 1e3, time.elapsed().as_secs_f64() * 1e3);
             let Some(g) = gpu else { fail("left to rustc on the GPU") };
             for (what, same) in [("items", g.items == r.items), ("modules", g.scopes == r.scopes && g.item_scope == r.item_scope && g.own_scope == r.own_scope), ("entries", g.entries == r.entries),
-                ("imports", g.meanings == r.meanings), ("names", g.answers == r.answers), ("macros", g.rules == r.rules), ("rounds", g.rounds == r.rounds)] { if !same { fail(format!("DIFFERENT {what} on the GPU")) } }
+                ("imports", g.meanings == r.meanings), ("names", g.answers == r.answers), ("macros", g.rules == r.rules), ("variables", g.bindings == r.bindings), ("paths", g.bodies == r.bodies), ("rounds", g.rounds == r.rounds)] { if !same { fail(format!("DIFFERENT {what} on the GPU")) } }
         }
         let mut path = vec![String::from("?"); r.scopes.len()];
         path[other.all.scopes.len()] = "crate".into();
@@ -265,6 +301,50 @@ impl Compare {
             }
         }
         let what = |t: u32| if t < things { other.names[t as usize].clone() } else if (t - things) % 2 == 1 { format!("{}::{{constructor#0}}", called.get(&(t - 1)).map_or("?", |s| s)) } else { called.get(&t).cloned().unwrap_or_else(|| format!("? {}", word((t - things) / 2))) };
+        // What the paths of nodes stand for
+        let root = other.all.scopes.len();
+        let mut in_block = vec![false; r.scopes.len()];
+        for m in root + 1..r.scopes.len() { in_block[m] = r.scopes[m].thing == NONE || in_block[r.scopes[m].parent as usize] }
+        let in_body: BTreeSet<u32> = r.entries[other.all.entries.len()..].iter().filter(|e| e.kind == 0 && in_block[e.module as usize]).flat_map(|e| e.what).collect();
+        let nodes = &parsed.2.nodes;
+        let item_name = |i: &Item| if i.kind == 16 { "impl".into() } else { word(i.name) };
+        let item_of: HashMap<u32, &Item> = r.items.iter().filter(|i| i.kind != 20).map(|i| (i.start, i)).collect();
+        let owner_of: HashMap<u32, u32> = r.bindings.iter().filter(|b| b.kind != 0 && b.item != NONE).map(|b| (b.word, b.item)).collect();
+        // Variables and labels are counted in each item with a tree of its own.
+        let mut numbers: HashMap<u32, String> = HashMap::new();
+        let tops: BTreeSet<u32> = parsed.1.iter().map(|i| i.start).collect();
+        let mut names: Vec<(u32, u32, u32)> = nodes.iter().enumerate().filter_map(|(j, n)| match n.kind {
+            71 => { let mut w = n.start; while matches!(&word(w + from as u32)[..], "mut" | "ref") { w += 1 } Some((w, w + from as u32, 0)) }
+            12 | 13 | 14 | 17 if word(n.start + from as u32).starts_with('\'') => Some((n.start, n.start + from as u32, j as u32 + 1)),
+            _ => None,
+        }).collect();
+        names.sort();
+        let mut label: HashMap<u32, u32> = HashMap::new();
+        let (mut top, mut k) = (None, 0);
+        for (at, w, node) in names {
+            let t = tops.range(..=at).next_back();
+            if t != top { top = t; k = 0 }
+            k += 1;
+            numbers.insert(w, format!("{}#{k}", word(w)));
+            if node > 0 { label.insert(node - 1, w); }
+        }
+        let means = |j: u32| {
+            let a = r.bodies[j as usize];
+            let what_is = match a.kind {
+                0 => return String::new(),
+                1 if in_body.contains(&a.value) => format!("in a body: {}{}", word((a.value - things) / 2), if (a.value - things) % 2 == 1 { "()" } else { "" }),
+                1 => what(a.value),
+                2 => numbers.get(&a.value).cloned().unwrap_or("self".into()),
+                3 => format!("{} of {}", word(a.value), owner_of.get(&a.value).map_or("?".into(), |o| item_name(item_of[&(nodes[*o as usize].start + from as u32)]))),
+                4 => format!("Self of {}", item_name(&r.items[a.value as usize])),
+                5 => format!("constructor of {}", item_name(&r.items[a.value as usize])),
+                6 => "type".into(),
+                _ => return format!("={}", numbers[&label[&a.value]]),
+            };
+            format!("={what_is}+{}", a.rest)
+        };
+        syntax += self.syntax(tree, &world, &parsed, &means);
+        println!("{} paths", r.bodies.iter().filter(|a| a.kind != 0).count());
         let (mut ours, mut also): (Listed, BTreeSet<(String, String)>) = Default::default();
         for ((m, name), (a, several)) in asked.iter().zip(&r.answers) {
             for s in 0..3 {

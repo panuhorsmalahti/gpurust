@@ -1,6 +1,6 @@
 #include <cstring>
 // The lexer for the CPU, for differential testing.
-#include "resolve.h"
+#include "bodies.h"
 #include <vector>
 
 // Reads n bytes, the last of which ends a file. out has room for a token per byte.
@@ -102,7 +102,7 @@ extern "C" u32 cpu_desugar(const Word* words, u32 n, Word* out, u32 room) {
 extern "C" u32 cpu_expand(const u8* s, const Word* words, u32 n, const Call* call, Word* out, u32 room, u32* outcome) {
     std::vector<Found> found(found_room(words[call->args].partner - call->args));
     Expander x;
-    x.w = words; x.n = n; x.s = s; x.found = found.data(); x.room = (u32)found.size(); x.out = nullptr; x.base = 0;
+    x.w = words; x.n = n; x.s = s; x.found = found.data(); x.room = (u32)found.size(); x.out = nullptr; x.base = 0; x.first_mark = 0;
     *outcome = x.run(*call);
     if (*outcome != X_GOOD || x.out_count > room) return x.out_count;
     x.out = out;
@@ -111,8 +111,9 @@ extern "C" u32 cpu_expand(const u8* s, const Word* words, u32 n, const Call* cal
 }
 
 // Replaces the calls from word `from` on, once. Returns the number of words after that, and the calls. known: the rules for each
-// word where a call starts, or null to find them by their names
-extern "C" u32 cpu_round(const u8* s, const Word* words, u32 n, u32 from, const Crate* crates, u32 crate_count, const u32* known, Word* out, u32 room, Expansion* calls, u32* call_count) {
+// word where a call starts, or null to find them by their names. marks: room for those of the calls, which get numbers from first_mark
+extern "C" u32 cpu_round(const u8* s, const Word* words, u32 n, u32 from, const Crate* crates, u32 crate_count, const u32* known, Word* out, u32 room, Expansion* calls, u32* call_count,
+                         u32 first_mark, Mark* marks) {
     Rounds r;
     r.w = words; r.n = n; r.s = s; r.crates = crates; r.crate_count = crate_count;
     std::vector<Macro> macros;
@@ -148,13 +149,16 @@ extern "C" u32 cpu_round(const u8* s, const Word* words, u32 n, u32 from, const 
     for (u32 i = 0, k = 0; i < n; i++) {
         if (k == list.size() || list[k].start != i) { out[at[i]] = words[i]; if (words[i].partner != NONE) out[at[i]].partner = at[words[i].partner]; continue; }
         const Expansion& e = list[k];
-        calls[k++] = e;
+        calls[k] = e;
+        for (u32 m = 0; m < MARKS; m++) marks[k * MARKS + m] = {0, 0, 0};
+        k++;
         if (e.outcome != X_GOOD) { out[at[i]] = words[i]; continue; } // the ! follows below
         std::vector<Found> found(found_room(words[e.args].partner - e.args));
         Expander x;
         x.w = words; x.n = n; x.s = s; x.found = found.data(); x.room = (u32)found.size();
-        x.out = out + at[i] + 1; x.base = at[i] + 1;
+        x.out = out + at[i] + 1; x.base = at[i] + 1; x.first_mark = first_mark + (k - 1) * MARKS;
         x.run({e.rules, e.args, crates[r.crate_of(e.rules)].edition, e.start});
+        for (u32 m = 0; m < MARKS; m++) marks[(k - 1) * MARKS + m] = x.mark(m);
         const u32 a = words[i].start, last = words[e.args].partner, b = words[last].end;
         out[at[i]] = {a, a, G_RESULT, at[i] + e.size + 1};
         out[at[i] + e.size + 1] = {b, b, G_RESULT + 1, at[i]};
@@ -291,4 +295,38 @@ extern "C" u32 cpu_resolve(const u8* s, const Word* words, u32 n, const Crate* c
         depth += r.step(i);
     }
     return r.left ? 0 : rounds;
+}
+
+struct BodiesInput { const Node* nodes; const u32* groups; u32 node_count, group_count, shift, pad; const Mark* marks; const u32* foreign_constant; };
+// What each node of the syntax tree stands for. The bindings are for the GPU to compare.
+extern "C" void cpu_bodies(const u8* s, const Word* words, u32 n, const Crate* crates, u32 crate_count, const u32* crate_root, const Names* t, const Meaning* known, const Around* around,
+                           const BodiesInput* in, u32* constant, Binding* bindings, Answer* answers, u32* left) {
+    const u32 count = in->node_count;
+    std::vector<Macro> macros;
+    Bodies r;
+    r.w = words; r.n = n; r.s = s; r.crates = crates; r.crate_count = crate_count; r.t = *t; r.crate_root = crate_root; r.left = false; r.known = known;
+    u32 depth = 0;
+    for (u32 i = 0; i < n; i++) { if (!depth && r.definition(i)) macros.push_back(r.macro(i)); depth += r.step(i); }
+    r.macros = macros.data(); r.macro_count = (u32)macros.size();
+    std::vector<u32> parent(count, NONE), owner(count, NONE), which(count, NONE), node_of(around->count, NONE), next(count, NONE);
+    u32 buckets = 1;
+    while (buckets < count) buckets *= 2;
+    std::vector<u32> head(buckets, NONE);
+    r.nodes = in->nodes; r.node_count = count; r.groups = in->groups; r.group_count = in->group_count; r.shift = in->shift; r.marks = in->marks; r.foreign_constant = in->foreign_constant;
+    r.parent = parent.data(); r.owner = owner.data(); r.which = which.data(); r.around = *around; r.constant = constant;
+    r.bindings = bindings; r.binding_head = head.data(); r.binding_next = next.data(); r.binding_buckets = buckets;
+    for (u32 j = 0; j < count; j++) {
+        r.tell(j, parent.data());
+        if (r.kind(j) == N_ITEM) { which[j] = r.item_at(r.from(j)); if (which[j] != NONE) node_of[which[j]] = j; }
+    }
+    for (u32 j = 0; j < count; j++) owner[j] = r.find_owner(j, node_of.data());
+    for (u32 j = 0; j < count; j++) constant[j] = r.find_constant(j);
+    for (u32 j = 0; j < count; j++) {
+        bindings[j] = r.binding(j);
+        if (bindings[j].kind == B_NONE) continue;
+        u32& list = head[r.binding_bucket(bindings[j].item, bindings[j].name)];
+        next[j] = list; list = j;
+    }
+    for (u32 j = 0; j < count; j++) answers[j] = r.answer(j);
+    *left = r.left;
 }

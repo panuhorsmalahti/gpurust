@@ -48,7 +48,7 @@ pub struct Counts { pub files: usize, pub calls: usize, pub rounds: usize, pub l
 
 /// The macros of other crates, and then the crate that is expanded. files: what crates were compiled to, or their names. foreign: what
 /// they export. Without it, macros are only found by their names.
-pub struct World { pub text: Text, builtin: [std::ops::Range<u32>; 2], pub words: Vec<Word>, pub crates: Vec<Crate>, pub files: Vec<String>, gpu: Option<(GpuMacros, GpuNames)>, pub foreign: Option<Foreign> }
+pub struct World { pub text: Text, builtin: [std::ops::Range<u32>; 2], pub words: Vec<Word>, pub marks: Vec<Mark>, pub crates: Vec<Crate>, pub files: Vec<String>, gpu: Option<(GpuMacros, GpuNames)>, pub foreign: Option<Foreign> }
 
 impl World {
     /// library: files with macros, and crates (lib.rs) whose macros have to be expanded
@@ -64,7 +64,7 @@ impl World {
         let start = |k: usize| text.starts.get(k).copied().unwrap_or(text.bytes.len() as u32);
         let builtin = [start(first - 1)..start(first), start(texts.len() - 1)..start(texts.len())];
         let crates = [0, start(first)].map(|start| Crate { start, edition: 2024, ..Default::default() }).to_vec();
-        let mut world = World { words: words(&text), text, builtin, crates, files: vec!["core".into(), "std".into()], foreign: None,
+        let mut world = World { words: words(&text), marks: vec![Mark::default()], text, builtin, crates, files: vec!["core".into(), "std".into()], foreign: None,
             gpu: (!cpu).then(|| (GpuMacros::new().unwrap_or_else(|e| fail(e)), GpuNames::new().unwrap_or_else(|e| fail(e)))) };
         for root in roots {
             let name = root.ancestors().nth(2).and_then(|p| p.file_name()).map_or(String::new(), |n| n.to_string_lossy().into());
@@ -103,15 +103,15 @@ impl World {
             if loaded > 0 { continue }
             // Calls wait as long as there are others whose macro is known, as these can make it known.
             let known = self.foreign.as_ref().and_then(|foreign| {
-                let r = resolve_cpu(&self.text, &self.words, from, &self.crates, foreign, &mut |_| vec![]).map(|r| r.rules);
+                let r = resolve_cpu(&self.text, &self.words, from, &self.crates, foreign, None, &mut |_| vec![]).map(|r| r.rules);
                 if let Some(g) = &self.gpu {
-                    if g.1.resolve(&self.text, &self.words, from, &self.crates, foreign, &[]).unwrap_or_else(|e| fail(e)).map(|r| r.rules) != r { fail("DIFFERENT macros of calls on the GPU") }
+                    if g.1.resolve(&self.text, &self.words, from, &self.crates, foreign, None, &[]).unwrap_or_else(|e| fail(e)).map(|r| r.rules) != r { fail("DIFFERENT macros of calls on the GPU") }
                 }
                 r.filter(|r| r.iter().any(|r| *r != NONE))
             });
-            let (next, calls) = round_cpu(&self.text, &self.words, from as u32, &self.crates, known.as_deref());
+            let (next, calls, marks) = round_cpu(&self.text, &self.words, from as u32, &self.crates, known.as_deref(), self.marks.len());
             if let Some(g) = &self.gpu {
-                if g.0.round(&self.text, &self.words, from as u32, &self.crates, known.as_deref()).unwrap_or_else(|e| fail(e)) != (next.clone(), calls.clone()) { fail("DIFFERENT on the GPU") }
+                if g.0.round(&self.text, &self.words, from as u32, &self.crates, known.as_deref(), self.marks.len()).unwrap_or_else(|e| fail(e)) != (next.clone(), calls.clone(), marks.clone()) { fail("DIFFERENT on the GPU") }
             }
             if calls.is_empty() { break }
             if self.foreign.is_some() && known.is_none() { for c in &calls { n.by_name += 1; println!("found by name: {}", concat(&self.text, &self.words[c.start as usize..c.args as usize])) } }
@@ -132,6 +132,7 @@ impl World {
                 n.calls += 1;
             }
             self.words = next;
+            self.marks.extend(marks);
             n.rounds += 1;
         }
         n.left += conditions as usize;

@@ -1,5 +1,7 @@
 //! What rustc's own lexer and parser make of files, to compare the results of `lexer` with.
 use crate::lexer::{END, Item, Syntax, Text, Token, Word};
+use rustc_ast::NodeId;
+use std::collections::HashMap;
 
 /// How rustc's own lexer describes the same token.
 fn rustc_kind(t: &rustc_lexer::Token, text: &str) -> (u32, u32) {
@@ -119,8 +121,10 @@ impl std::fmt::Display for Branch {
 }
 
 /// Collects nodes with what they cover, or as one Branch per item that is not inside of others' code, if `deep`.
+/// numbers: the variables and labels, by their order in the item. means: what the path of a node stands for
 #[derive(Default)]
-struct Nodes { base: u32, out: Tree, deep: bool, open: Vec<Vec<Branch>>, body: u32, items: Vec<Branch> }
+struct Nodes<'a> { base: u32, out: Tree, deep: bool, open: Vec<Vec<Branch>>, body: u32, items: Vec<Branch>, numbers: HashMap<NodeId, String>, count: usize, means: Option<&'a Means<'a>> }
+type Means<'a> = dyn Fn(NodeId, &HashMap<NodeId, String>) -> String + 'a;
 
 /// What a literal is, or the result of macros that are built into rustc and do not format anything: mostly literals, too
 pub const LITERAL: &str = "literal";
@@ -139,7 +143,9 @@ const BUILT_IN: [&str; 15] = ["concat", "concat_bytes", "env", "option_env", "in
 fn path(p: &rustc_ast::Path, from: usize) -> String { p.segments[from..].iter().map(|s| s.ident.name.to_string()).filter(|s| s != "{{root}}").collect::<Vec<_>>().join("::") }
 fn path_of(q: &Option<Box<rustc_ast::QSelf>>, p: &rustc_ast::Path) -> String { path(p, q.as_ref().map_or(0, |q| q.position)) }
 
-impl Nodes {
+impl Nodes<'_> {
+    fn meaning(&self, id: NodeId) -> String { self.means.map_or(String::new(), |m| m(id, &self.numbers)) }
+    fn number(&mut self, id: NodeId, name: &str) { self.count += 1; self.numbers.insert(id, format!("{name}#{}", self.count)); }
     fn add(&mut self, kind: u32, span: rustc_span::Span, name: String, walk: impl FnOnce(&mut Self)) {
         if !self.deep { self.out.push((kind, span.lo().0 - self.base, span.hi().0 - self.base)); return walk(self) }
         self.open.push(vec![]);
@@ -154,13 +160,15 @@ impl Nodes {
         if made_by(span).is_some_and(|m| m.0 != rustc_span::MacroKind::Bang) { return }
         if self.body > 0 { return self.add(97, span, String::new(), walk) }
         let around = std::mem::replace(&mut self.open, vec![vec![]]);
+        let count = std::mem::take(&mut self.count);
         walk(self);
+        self.count = count;
         let inside = std::mem::replace(&mut self.open, around).pop().unwrap();
         self.items.push(Branch::new("97".into(), inside));
     }
 }
 
-impl<'a> rustc_ast::visit::Visitor<'a> for Nodes {
+impl<'a> rustc_ast::visit::Visitor<'a> for Nodes<'_> {
     fn visit_attribute(&mut self, _: &'a rustc_ast::Attribute) {}
     fn visit_expr(&mut self, e: &'a rustc_ast::Expr) {
         use rustc_ast::ExprKind as K;
@@ -168,7 +176,15 @@ impl<'a> rustc_ast::visit::Visitor<'a> for Nodes {
             if let K::FormatArgs(f) = &e.kind { return self.add(40, e.span, String::new(), |s| f.arguments.explicit_args().iter().for_each(|a| s.visit_expr(&a.expr))) }
             if matches!(e.kind, K::Lit(..) | K::IncludedBytes(..) | K::InlineAsm(..)) || made_by(e.span).is_some_and(|m| BUILT_IN.contains(&&m.1[..])) { return self.put(Branch::new(LITERAL.into(), vec![])) }
         }
-        let name = match &e.kind { K::Path(q, p) => path_of(q, p), K::Field(_, n) => n.name.to_string(), _ => String::new() };
+        if let K::While(_, _, Some(l)) | K::Loop(_, Some(l), _) | K::Block(_, Some(l)) = &e.kind { self.number(e.id, l.ident.as_str()) }
+        // rustc has the number of the block.
+        if let K::Block(b, Some(_)) = &e.kind { let n = self.numbers[&e.id].clone(); self.numbers.insert(b.id, n); }
+        if let K::ForLoop(f) = &e.kind && let Some(l) = &f.label { self.number(e.id, l.ident.as_str()) }
+        let name = match &e.kind {
+            K::Path(q, p) => path_of(q, p) + &self.meaning(e.id),
+            K::Struct(..) | K::Break(..) | K::Continue(..) => self.meaning(e.id),
+            K::Field(_, n) => n.name.to_string(), _ => String::new()
+        };
         self.add(match &e.kind {
             K::Array(..) => 1, K::ConstBlock(..) => 2, K::Call(..) => 3, K::MethodCall(..) => 4, K::Tup(..) => 5, K::Binary(..) => 6, K::Unary(..) => 7,
             K::Lit(..) => 8, K::Cast(..) => 9, K::Let(..) => 10, K::If(..) => 11, K::While(..) => 12, K::ForLoop(..) => 13, K::Loop(..) => 14,
@@ -181,7 +197,7 @@ impl<'a> rustc_ast::visit::Visitor<'a> for Nodes {
     }
     fn visit_ty(&mut self, t: &'a rustc_ast::Ty) {
         use rustc_ast::TyKind as K;
-        let name = match &t.kind { K::Path(q, p) => path_of(q, p), _ => String::new() };
+        let name = match &t.kind { K::Path(q, p) => path_of(q, p) + &self.meaning(t.id), _ => String::new() };
         self.add(match &t.kind {
             K::Slice(..) => 50, K::Array(..) => 51, K::Ptr(..) => 52, K::Ref(..) => 53, K::FnPtr(..) => 54, K::Never => 55, K::Tup(..) => 56, K::Path(..) => 57,
             K::TraitObject(..) => 58, K::ImplTrait(..) => 59, K::Paren(..) => 60, K::Infer => 61, K::MacCall(..) => 62, K::CVarArgs => 63,
@@ -190,7 +206,8 @@ impl<'a> rustc_ast::visit::Visitor<'a> for Nodes {
     }
     fn visit_pat(&mut self, p: &'a rustc_ast::Pat) {
         use rustc_ast::PatKind as K;
-        let name = match &p.kind { K::Ident(_, n, _) => n.name.to_string(), K::Path(q, p) | K::Struct(q, p, ..) | K::TupleStruct(q, p, ..) => path_of(q, p), _ => String::new() };
+        if let K::Ident(_, n, _) = &p.kind { self.number(p.id, n.as_str()) }
+        let name = match &p.kind { K::Ident(_, n, _) => n.name.to_string() + &self.meaning(p.id), K::Path(q, x) | K::Struct(q, x, ..) | K::TupleStruct(q, x, ..) => path_of(q, x) + &self.meaning(p.id), _ => String::new() };
         self.add(match &p.kind {
             K::Missing => return,
             K::Wild => 70, K::Ident(..) => 71, K::Struct(..) => 72, K::TupleStruct(..) => 73, K::Or(..) => 74, K::Path(..) => 75, K::Tuple(..) => 76, K::Ref(..) => 77,
@@ -230,20 +247,23 @@ impl<'a> rustc_ast::visit::Visitor<'a> for Nodes {
 }
 
 /// What is inside of every item of an expanded crate, but not of items in modules, traits and impls: these have their own.
-pub fn branches_rustc(krate: &rustc_ast::Crate) -> Vec<Branch> {
+/// means: what the path of a node stands for. Gets the names of variables and labels.
+pub fn branches_rustc<'a>(krate: &rustc_ast::Crate, means: &'a Means<'a>) -> Vec<Branch> {
     let mut nodes = Nodes { deep: true, ..Default::default() };
+    krate.items.iter().for_each(|i| rustc_ast::visit::Visitor::visit_item(&mut nodes, i));
+    let mut nodes = Nodes { deep: true, numbers: nodes.numbers, means: Some(means), ..Default::default() };
     krate.items.iter().for_each(|i| rustc_ast::visit::Visitor::visit_item(&mut nodes, i));
     nodes.items
 }
 
-/// The same from our nodes. The second part is the first word of each item.
-pub fn branches(text: &Text, words: &[Word], syntax: &Syntax, items: &[Item]) -> Vec<(Branch, u32)> {
-    let b = Builder { text, words, syntax };
+/// The same from our nodes. The second part is the first word of each item. means: for each node, if it has a path
+pub fn branches(text: &Text, words: &[Word], syntax: &Syntax, items: &[Item], means: &dyn Fn(u32) -> String) -> Vec<(Branch, u32)> {
+    let b = Builder { text, words, syntax, means };
     // I_GROUP has nothing of its own.
     (0..items.len()).filter(|i| items[*i].kind != 19).map(|i| (Branch::new("97".into(), b.group(i).into_iter().flat_map(|b| b.inside).collect()), items[i].start)).collect()
 }
 
-struct Builder<'a> { text: &'a Text, words: &'a [Word], syntax: &'a Syntax }
+struct Builder<'a> { text: &'a Text, words: &'a [Word], syntax: &'a Syntax, means: &'a dyn Fn(u32) -> String }
 
 impl Builder<'_> {
     fn word(&self, w: u32) -> &str { let w = self.words[w as usize]; std::str::from_utf8(&self.text.bytes[w.start as usize..w.end as usize]).unwrap_or("").trim_start_matches("r#") }
@@ -259,6 +279,7 @@ impl Builder<'_> {
             let n = self.syntax.nodes[k as usize];
             if n.kind == 100 { out.extend(self.group(n.first as usize)); continue }
             let mut inside = self.inside(n.first, k);
+            let means = if matches!(n.kind, 27 | 29 | 30 | 33 | 57 | 71 | 72 | 73 | 75) { (self.means)(k) } else { String::new() };
             k = n.first;
             let name = match n.kind {
                 8 => LITERAL.into(),
@@ -268,8 +289,9 @@ impl Builder<'_> {
                 40 => LITERAL.into(),
                 23 if self.words[n.end as usize - 1].code == '.' as u32 => format!("23 {}", self.word(n.end).split('.').next().unwrap()),
                 23 => format!("23 {}", self.word(n.end - 1).rsplit('.').next().unwrap()),
-                27 | 57 | 72 | 73 | 75 => { let p = self.path(n.start, n.end); if p.is_empty() { n.kind.to_string() } else { format!("{} {p}", n.kind) } }
-                71 => { let mut w = n.start; while matches!(&self.text.bytes[self.words[w as usize].start as usize..self.words[w as usize].end as usize], b"mut" | b"ref") { w += 1 } format!("71 {}", self.word(w)) }
+                27 | 57 | 72 | 73 | 75 => { let p = self.path(n.start, n.end) + &means; if p.is_empty() { n.kind.to_string() } else { format!("{} {p}", n.kind) } }
+                71 => { let mut w = n.start; while matches!(&self.text.bytes[self.words[w as usize].start as usize..self.words[w as usize].end as usize], b"mut" | b"ref") { w += 1 } format!("71 {}{means}", self.word(w)) }
+                29 | 30 | 33 if !means.is_empty() => format!("{} {means}", n.kind),
                 96 => format!("96 {}", self.word(n.start)),
                 _ => n.kind.to_string(),
             };

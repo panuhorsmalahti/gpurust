@@ -21,6 +21,11 @@ LX void desugar(const Word* w, const u32* at, u32 i, Word* out) {
 // The brackets around the rules of the macro, and around the arguments
 // start: the first word, which is only needed for rounds.
 struct Call { u32 rules, args, edition, start; };
+// Hygiene: the words that a call writes, other than its arguments, have a mark of their own, so that their variables are not those
+// of others with the same name. old: the mark of the word in the macro. rules, rules_mark: the start and the mark of the bracket
+// around the rules, which tell which macro it was. Every call has MARKS numbers.
+struct Mark { u32 old, rules, rules_mark; };
+#define MARKS 16u
 enum Outcome : u32 { X_GOOD, X_NO_RULE /* an error */, X_LEFT /* not supported here */ };
 
 // What was matched, as a list of these in order
@@ -46,6 +51,7 @@ struct Expander {
     Found* found; u32 room, used, head;
     Word* out; u32 out_count; // only counts if null
     u32 base;                 // added to partners
+    u32 first_mark, olds[MARKS], old_count; // the marks that words of the macro have
     bool left;
     struct Thread { u32 at, found; };
     Thread now[MAX_THREADS], next[MAX_THREADS];
@@ -295,6 +301,15 @@ struct Expander {
 
     // --- writing ---
     LX void word(const Word& x) { if (out) out[out_count] = x; out_count++; }
+    // A word of the macro
+    LX void own(Word x) {
+        u32 k = 0;
+        while (k < old_count && olds[k] != x.mark) k++;
+        if (k == old_count) { if (k == MARKS) { left = true; return; } olds[old_count++] = x.mark; }
+        x.mark = first_mark + k;
+        word(x);
+    }
+    LX Mark mark(u32 k) const { return k < old_count ? Mark{olds[k], w[call.rules].start, w[call.rules].mark} : Mark{0, 0, 0}; }
     // Words with all of their brackets. Partners are numbers of words of the result.
     LX void copy(u32 from, u32 to) {
         const u32 here = out_count;
@@ -313,9 +328,11 @@ struct Expander {
         }
         head = after;
     }
+    // Two macros can have put the same name into the macro that they wrote.
+    LX bool same_variable(u32 a, u32 b) const { return w[a].mark == w[b].mark && same_word(a, b); }
     // Whether the matcher has the variable of word k between from and to
     LX bool declares(u32 from, u32 to, u32 k) const {
-        for (u32 j = from; j < to; j++) if (at(j) == '$' && any_name(at(j + 1)) && at(j + 2) == ':' && same_word(j + 1, k)) return true;
+        for (u32 j = from; j < to; j++) if (at(j) == '$' && any_name(at(j + 1)) && at(j + 2) == ':' && same_variable(j + 1, k)) return true;
         return false;
     }
     u32 round[MAX_NESTING], rounds; // of the repetitions around this place of the body
@@ -324,7 +341,7 @@ struct Expander {
         u32 level = 0, f = head;
         while (f != NONE) {
             const Found& x = found[f];
-            if (x.kind == Found::VAR) { if (same_word(x.word + 1, k)) return f; f = x.next; }
+            if (x.kind == Found::VAR) { if (same_variable(x.word + 1, k)) return f; f = x.next; }
             else if (x.kind == Found::LIST) {
                 if (!declares(x.word + 2, w[x.word + 1].partner, k)) { while (found[f].kind != Found::LIST_END) f = found[f].later; f = found[f].next; continue; }
                 if (level == rounds) return f;
@@ -361,7 +378,7 @@ struct Expander {
                 u32 separator;
                 const u32 op = operation(list[rounds - 1], separator);
                 if (++round[rounds - 1] < total[rounds - 1]) {
-                    if (separator != NONE) copy(separator, op);
+                    if (separator != NONE) for (u32 j = separator; j < op; j++) own(w[j]);
                     k = list[rounds - 1] + 2;
                 } else { rounds--; k = op + 1; }
                 continue;
@@ -392,21 +409,21 @@ struct Expander {
                 }
                 // $crate is a word, like for rustc.
                 if (at(k + 1) == K_CRATE) word({w[k].start, w[k + 1].end, K_CRATE, NONE});
-                else copy(k, k + 2);
+                else { own(w[k]); own(w[k + 1]); }
                 k += 2;
                 continue;
             }
             Word x = w[k++];
             if (opens(x.code)) { if (opened == MAX_OPEN) { left = true; return; } open[opened++] = out_count; }
             else if (closes(x.code)) { const u32 o = open[--opened]; x.partner = o + base; if (out) out[o].partner = out_count + base; }
-            word(x);
+            own(x);
         }
     }
 
     LX Outcome run(const Call& c) {
         call = c;
         p.w = w; p.n = n; p.s = s; p.nodes = nullptr; p.groups = nullptr;
-        out_count = 0;
+        out_count = old_count = 0;
         left = false;
         const bool only = at(c.rules) == '(' && c.rules >= 2 && at(c.rules - 2) == K_MACRO; // macro name(..) {..}
         const u32 last = only ? c.rules + 1 : w[c.rules].partner;

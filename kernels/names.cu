@@ -1,5 +1,5 @@
 // Resolves the imports of a crate on the GPU. The code is in resolve.h, which the CPU uses as well.
-#include "resolve.h"
+#include "bodies.h"
 #include "chain.h"
 #define FAN 16u
 
@@ -7,7 +7,7 @@ struct Query { u64 name; u32 module, pad; };
 struct Input { const u8* s; const Word* w; const Crate* crates; const u32* crate_root; const Macro* macros; Names t; u32 n, crate_count, macro_count, pad; };
 
 // Items in bodies, see cpu_all_items. mark: what starts at each word. body: whether the brackets there are those of a module, trait or impl
-enum Mark : u32 { NOTHING, IN_MODULE, IN_BODY, BLOCK };
+enum Start : u32 { NOTHING, IN_MODULE, IN_BODY, BLOCK };
 extern "C" __global__ void n_steps(const u8* s, const Word* w, u32 n, u32* depth) {
     const u32 i = self();
     if (i >= n) return;
@@ -177,5 +177,54 @@ extern "C" __global__ void n_calls(const Input* in, const Meaning* known, const 
     Resolver r = resolver(*in, known);
     const u32 k = !depth[i] && i >= from ? r.call(i) : NONE;
     rules[i] = k != NONE ? r.rules(i, k, Around{items, around, count, at, root}.scope_at(i)) : NONE;
+    if (r.left) *left = 1;
+}
+
+// --- bodies --- see cpu_bodies, which has the same steps
+struct BodiesInput {
+    const Node* nodes; const u32* groups; u32 node_count, group_count, shift, pad; const Mark* marks; const u32* foreign_constant;
+    const u32 *parent, *owner, *which, *constant; const Binding* bindings; const u32 *head, *next; u32 buckets, pad2;
+    Around around;
+};
+static __device__ Bodies bodies(const Input& in, const Meaning* known, const BodiesInput& b) {
+    Bodies r;
+    (Resolver&)r = resolver(in, known);
+    r.nodes = b.nodes; r.node_count = b.node_count; r.groups = b.groups; r.group_count = b.group_count; r.shift = b.shift; r.marks = b.marks; r.foreign_constant = b.foreign_constant;
+    r.parent = b.parent; r.owner = b.owner; r.which = b.which; r.around = b.around; r.constant = b.constant;
+    r.bindings = b.bindings; r.binding_head = b.head; r.binding_next = b.next; r.binding_buckets = b.buckets;
+    return r;
+}
+extern "C" __global__ void b_parents(const Input* in, const Meaning* known, const BodiesInput* b, u32* parent, u32* which, u32* node_of) {
+    const u32 j = self();
+    if (j >= b->node_count) return;
+    const Bodies r = bodies(*in, known, *b);
+    r.tell(j, parent);
+    if (r.kind(j) != N_ITEM) return;
+    which[j] = r.item_at(r.from(j));
+    if (which[j] != NONE) node_of[which[j]] = j;
+}
+extern "C" __global__ void b_owners(const Input* in, const Meaning* known, const BodiesInput* b, const u32* node_of, u32* owner) {
+    const u32 j = self();
+    if (j < b->node_count) owner[j] = bodies(*in, known, *b).find_owner(j, node_of);
+}
+extern "C" __global__ void b_constants(const Input* in, const Meaning* known, const BodiesInput* b, u32* constant, u32* left) {
+    const u32 j = self();
+    if (j >= b->node_count) return;
+    Bodies r = bodies(*in, known, *b);
+    constant[j] = r.find_constant(j);
+    if (r.left) *left = 1;
+}
+extern "C" __global__ void b_bindings(const Input* in, const Meaning* known, const BodiesInput* b, Binding* bindings, u32* head, u32* next) {
+    const u32 j = self();
+    if (j >= b->node_count) return;
+    const Bodies r = bodies(*in, known, *b);
+    const Binding x = bindings[j] = r.binding(j);
+    if (x.kind != B_NONE) next[j] = atomicExch(&head[r.binding_bucket(x.item, x.name)], j);
+}
+extern "C" __global__ void b_answers(const Input* in, const Meaning* known, const BodiesInput* b, Answer* answers, u32* left) {
+    const u32 j = self();
+    if (j >= b->node_count) return;
+    Bodies r = bodies(*in, known, *b);
+    answers[j] = r.answer(j);
     if (r.left) *left = 1;
 }

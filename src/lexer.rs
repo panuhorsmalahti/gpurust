@@ -31,7 +31,7 @@ pub struct Brackets { pub partner: Vec<u32>, pub bad: Vec<u32> }
 /// The next two are the same as in `items.h`.
 #[repr(C)]
 #[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
-pub struct Word { pub start: u32, pub end: u32, pub code: u32, pub partner: u32 }
+pub struct Word { pub start: u32, pub end: u32, pub code: u32, pub partner: u32, pub mark: u32 }
 #[repr(C)]
 #[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
 pub struct Item { pub kind: u32, pub start: u32, pub last: u32, pub name: u32, pub body: u32 }
