@@ -126,7 +126,9 @@ Each pass is local to a function, except inlining, which only reads already fini
 - read the source of a copy instead of the copy, and fold added constants into addresses
 - compute when each variable is needed; remove unread results, give unrelated values separate variables, and merge both sides of a copy
 
-Last, blocks are ordered so that loops test their condition at the end and code that panics is out of the way.
+- replace a branch that only chooses a value by a conditional move
+
+Last, blocks are ordered so that loops test their condition at the end and code that panics is out of the way, and variables get registers. Unlike the allocator for debug builds (section 15), this one knows exactly when each variable is needed. It also uses registers that calls change, for variables that no call interrupts, and vector registers for floating point.
 
 ### 5.3 Code generation
 
@@ -248,21 +250,21 @@ Where the 55 CPU-seconds of such a build go (the build scripts and proc macros, 
 
 | Backend | All crates | Last crate and linking |
 |---|---:|---:|
-| LLVM | 21.4 | 1.63 |
-| Cranelift | 14.3 | 1.24 |
-| gpurust, GPU | 15.0 | 1.46 |
-| gpurust, CPU encoder | 15.0 | 1.44 |
+| LLVM | 20.8 | 1.61 |
+| Cranelift | 13.9 | 1.22 |
+| gpurust, GPU | 14.7 | 1.44 |
+| gpurust, CPU encoder | 14.7 | 1.39 |
 
 What the generated code then achieves, in milliseconds (`-O`):
 
 | Benchmark | LLVM | gpurust | gpurust before section 5.2 |
 |---|---:|---:|---:|
-| Sieve | 10.0 | 19.6 | 52.0 |
-| Matrix product | 0.5 | 2.9 | 4.2 |
-| Integer loop | 42.5 | 42.9 | 44.3 |
-| Sorting | 4.6 | 26.2 | 64.3 |
-| Hash map | 1.6 | 12.2 | 35.2 |
-| Recursive calls | 10.3 | 28.9 | 29.1 |
+| Sieve | 10.0 | 18.7 | 52.0 |
+| Matrix product | 0.5 | 1.9 | 4.2 |
+| Integer loop | 42.8 | 43.0 | 44.3 |
+| Sorting | 4.6 | 10.5 | 64.3 |
+| Hash map | 1.6 | 5.8 | 35.2 |
+| Recursive calls | 10.3 | 28.2 | 29.1 |
 
 **Fair baselines:** `rustc` debug with LLVM, `rustc` with Cranelift, and both with the parallel frontend. Report cold and warm times, and end-to-end `cargo build` time. Beating Cranelift is the real test.
 
@@ -309,7 +311,14 @@ Each milestone ends in a gate. If a gate fails, stop and reconsider rather than 
 ## 11. Testing
 
 **Final acceptance gate:** pass the tests in [`rust-lang/rust/tests`](https://github.com/rust-lang/rust/tree/main/tests). Suites that inspect another backend's internals, such as `codegen-llvm`, cannot apply to any non-LLVM backend. Every exclusion must be listed with a reason, and nothing may be skipped silently. 
-**Status on 2027-01-01:** 4,164 of 4,170 executable `tests/ui` tests pass on Linux in CPU mode, and 4,126 of 4,130 on Windows on the GPU (both 99.9%). With `--optimize`, which builds them with `-Copt-level=2`, 4,124 of 4,130 pass on Windows. About 200 more on each are skipped with a reason. Some cannot be judged because they also fail with LLVM under `tests/ui.py`: 11 on Windows and 13 on Linux. Tests that only check compiler errors are not counted: they never reach code generation.
+**Status on 2027-01-01**, for the executable tests in `tests/ui`:
+
+| | Debug | With `--optimize` (`-Copt-level=2`) |
+|---|---:|---:|
+| Linux, CPU mode | 4,164 of 4,170 | 4,161 of 4,169 |
+| Windows, GPU | 4,126 of 4,130 | 4,124 of 4,130 |
+
+About 200 more on each are skipped with a reason. Some cannot be judged because they also fail with LLVM under `tests/ui.py`: 11 on Windows and 13 on Linux. Tests that only check compiler errors are not counted: they never reach code generation.
 
 | Blocked by | Tests affected |
 |---|---:|
@@ -351,7 +360,7 @@ Each milestone ends in a gate. If a gate fails, stop and reconsider rather than 
 
 The measurements in section 8 fail a gate for debug builds, but show that release builds gain the most. The order of what follows:
 
-1. **Better release builds** (section 5.2): registers for floating point, registers that calls do not preserve, inlined functions in debug info, and then moving the passes to the GPU.
+1. **Better release builds** (section 5.2): inlined functions in debug info, loads of values that do not change, and then moving the passes to the GPU.
 2. **Monomorphization on the GPU** (M2).
 3. **Parsing and name resolution** (M4), and **type checking** (M5), which is where most of the time goes. High risk.
 4. **Linux support** (section 16): test on a Linux machine with an NVIDIA GPU. This needs hardware.

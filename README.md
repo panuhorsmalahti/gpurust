@@ -39,9 +39,9 @@ Building that program and its dependencies took this long on 8 hardware threads 
 
 | Backend | Debug build | Release build |
 |---|---:|---:|
-| LLVM | 14.3 s | 21.4 s |
-| Cranelift | 13.1 s | 14.3 s |
-| gpurust | 12.9 s | 15.0 s |
+| LLVM | 14.3 s | 20.8 s |
+| Cranelift | 13.1 s | 13.9 s |
+| gpurust | 12.9 s | 14.7 s |
 
 > [!WARNING]
 > **`gpurust` is an early experiment.** Many crates will not compile, and the generated code is slow. Do not use it for production builds.
@@ -131,7 +131,7 @@ flowchart LR
 
 - **Only code generation runs on the GPU.** `rustc` still does the rest of the work on the CPU.
 - **Small gains so far.** Debug builds of a program with many popular crates take about 7% less time than with LLVM. Code generation is a small part of those builds, and the CPU version of the encoder is just as fast on them.
-- **Release builds are much slower than LLVM's.** There are a few optimizations, which run on the CPU. Small benchmarks take 1 to 8 times as long as with LLVM's `-O`, and debug builds 1 to 2.5 times as long as LLVM's debug builds.
+- **Programs run slower than with LLVM.** Release builds have basic optimizations, which run on the CPU. Small benchmarks take 1 to 4 times as long as with LLVM's `-O`, and debug builds 1 to 2.5 times as long as LLVM's debug builds.
 - **Inlined functions are missing from backtraces** in release builds.
 - **Debug info has line numbers only.** Backtraces and breakpoints work, but debuggers cannot show variables.
 - **No optimization across crates.** Builds that ask for LTO work, but get a warning and no LTO.

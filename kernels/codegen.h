@@ -153,7 +153,7 @@ HD void bin_regs(Enc& e, u32 k, u32 w, bool sg) {
 // Registers that functions preserve for their callers, and that can therefore hold variables.
 enum { MAX_REGS = 7, SAVE_AREA = 64 };
 HD u32 saved_reg(bool win, u32 i) {
-    if (win) return i == 0 ? RBX : i == 1 ? RSI : i == 2 ? RDI : R12 + (i - 3);
+    if (win) return i == 0 ? (u32)RBX : i == 1 ? (u32)RSI : i == 2 ? (u32)RDI : R12 + (i - 3);
     return i == 0 ? (u32)RBX : R12 + (i - 1);
 }
 
@@ -571,7 +571,7 @@ HD void encode(Enc& e, const Op* ops, u32 n, u32 idx, const Frame& fr) {
             const u32 in = slot_reg(fr, o, o.b), x = slot_xmm(fr, o, o.b), p = pointer(!fb && (in || x != NO_XMM));
             if (x != NO_XMM && !fb) { e.sse(o.c, 0x0F11, x, p, (i32)o.imm); break; }
             if (!in && !fb) get_b(RAX, o.c, false);
-            e.st(in && !fb ? in : RAX, o.c, p, (i32)o.imm);
+            e.st(in && !fb ? in : (u32)RAX, o.c, p, (i32)o.imm);
         } else copy_bytes(e, pointer(), (i32)o.imm, SB, SLOT(o.b, o.boff), o.c, w == 16);
         break;
     case OP_LEA:
@@ -953,7 +953,7 @@ HD void encode(Enc& e, const Op* ops, u32 n, u32 idx, const Frame& fr) {
         e.rr(0, 1, 0x89, R11, RAX);
         e.b(0xF0); e.rm(w == 2 ? 0x66 : 0, w == 8, w == 1 ? 0x0FB0 : 0x0FB1, R10, R8, 0, true);
         e.b(0x74);                       // je done, skipping the reload and back-edge
-        Enc m{nullptr, 0, 0, 0, 0, 0};
+        Enc m{nullptr, 0, 0, 0, 0, 0, 0};
         m.ext(RAX, w, sg); m.rr(0, 1, 0x89, RAX, R11);
         e.b(m.n + 5);
         e.ext(RAX, w, sg); e.rr(0, 1, 0x89, RAX, R11);
