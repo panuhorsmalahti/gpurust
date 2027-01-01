@@ -166,7 +166,8 @@ flowchart LR
 - [x] [Resolving paths, variables, labels and lifetimes](architecture.md#63-macro-expansion-and-name-resolution) in code on the GPU, with the hygiene of macros and the same results as rustc for 96 crates
 - [ ] Finding all syntax errors, and proc macros on the GPU
 - [x] [Types and conditions in signatures](architecture.md#64-type-checking) of functions, fields, impls and others on the GPU, with the same results as rustc for 96 crates
-- [ ] Type checking and borrow checking on the GPU
+- [x] [Trait solving](architecture.md#64-type-checking) on the GPU: which types in signatures have which traits, with the same results as rustc for 96 crates
+- [ ] Type checking of function bodies, and borrow checking on the GPU
 - [ ] macOS on Apple Silicon, using Metal
 
 The [`rust-lang/rust` test suite](https://github.com/rust-lang/rust/tree/main/tests) must keep passing, except for tests that cannot apply to a non-LLVM backend.

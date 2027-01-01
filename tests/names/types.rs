@@ -1,4 +1,5 @@
 // Types in signatures, as `gpurust-resolve` compares them with rustc's.
+#![feature(min_specialization)]
 #![allow(dead_code, unused, bare_trait_objects, ambiguous_associated_items)]
 use std::{collections::HashMap, fmt::{self, Debug, Display}, future::Future, io, ops::{Add, Deref, Fn}};
 
@@ -74,3 +75,45 @@ traits!(Generic<Pair<u8>>);
 macro_rules! fields { ($name:ident, $t:ty, $p:path, $n:expr) => { struct $name { a: $t, b: &'static $t, c: [$t; $n], d: Option<$p>, e: made!($t) } } }
 fields!(Made, (u8, Box<dyn Debug + Send>), Generic2<u8>, 2);
 fn main() { struct Inside<T>(T); impl<T> Inside<T> { fn inner(self) -> Pair<T, Self> { loop {} } } }
+
+// Which types have which traits. Every type in a signature is checked for many of them.
+mod solving {
+    use std::{cell::*, collections::*, fmt, marker::*, ops::*, pin::Pin, rc::Rc, sync::*};
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+    pub struct All<T>(T);
+    /// Documentation in between
+    #[derive(Clone, std::fmt::Debug)]
+    #[allow(dead_code)]
+    #[derive(PartialEq)]
+    pub enum Tree<T, I: Iterator> { Leaf(T), Next(Option<I::Item>), Both(Box<Tree<T, I>>, Vec<Self>) }
+    #[derive(Copy, Clone)]
+    pub struct Sizes<const N: usize, T: ?Sized>(PhantomData<T>, [u8; N]);
+    pub struct Tail<T: ?Sized> { _a: u8, _b: T }
+    pub struct Node { _next: Option<Box<Node>>, _up: *const Node }
+    pub struct Safe(#[allow(dead_code)] *const u8);
+    unsafe impl Send for Safe {}
+    unsafe impl<T: Sync> Sync for Mine<T> where Vec<T>: Clone {}
+    pub struct Mine<T>(Cell<T>);
+    pub struct Stays(#[allow(dead_code)] PhantomPinned);
+    macro_rules! made { ($(#[$a:meta])* $n:ident) => { $(#[$a])* pub struct $n(u8); } }
+    made! { #[derive(Clone)] #[derive(Debug)] Made }
+    impl<T: fmt::Debug> fmt::Display for Tail<T> where T: Clone { fn fmt(&self, _: &mut fmt::Formatter) -> fmt::Result { Ok(()) } }
+    impl<T: Deref> Deref for Mine<T> where T::Target: Sized { type Target = T::Target; fn deref(&self) -> &T::Target { loop {} } }
+    impl<T, U> Iterator for Tree<T, U> where U: Iterator<Item = T>, T: IntoIterator { type Item = (T::Item, <U as IntoIterator>::IntoIter); fn next(&mut self) -> Option<Self::Item> { None } }
+    impl<T> From<All<T>> for Made { fn from(_: All<T>) -> Made { Made(0) } }
+    pub trait Needs: Iterator<Item: Copy> + Clone { type Out: ?Sized + fmt::Debug; type Sure: Default + Into<Self::Out> where Self::Out: Sized; fn a(&self, _: &Self::Out, _: Self::Item, _: Vec<Self>) where Self: Sized {} }
+    pub trait Plain { fn plain(&self) {} }
+    pub trait Value { fn by_value(self); }
+    pub struct Special<T>(Vec<T>);
+    impl<T> Default for Special<T> { default fn default() -> Self { Special(vec![]) } }
+    impl Default for Special<u8> { fn default() -> Self { Special(vec![1]) } }
+    pub fn special(_: Special<u8>, _: Special<u16>, _: Tree<u8, std::iter::Empty<Safe>>) {}
+    pub fn derived(_: All<u8>, _: All<String>, _: All<f32>, _: Tree<u8, std::vec::IntoIter<u8>>, _: Tree<[u8; 2], std::vec::IntoIter<[u8; 2]>>, _: Made, _: Sizes<3, str>) {}
+    pub fn params<T, U: ?Sized, V: Copy + Ord, I: Iterator<Item = V>>(_: T, _: &U, _: V, _: I, _: I::Item, _: Box<U>, _: All<V>, _: Tree<T, I>, _: *const T, _: *const U, _: Sizes<1, U>) {}
+    pub fn assoc<N: Needs, M>(_: N::Out, _: &N::Sure, _: <N as Iterator>::Item, _: M::Kept<'static>) where N::Out: Sized + Clone, M: Gives<Kept<'static> = u8> {}
+    pub trait Gives { type Kept<'a>: Clone; }
+    pub fn automatic(_: Node, _: Safe, _: Mine<u8>, _: Mine<Rc<u8>>, _: Stays, _: Pin<Box<Stays>>, _: Arc<Mutex<Cell<u8>>>, _: MutexGuard<'_, u8>, _: &RefCell<u8>, _: Mine<&&u8>, _: Mine<Rc<String>>) {}
+    pub fn objects(_: &dyn Plain, _: Box<dyn fmt::Debug + Send>, _: Box<dyn Iterator<Item = u8> + Sync>, _: Rc<dyn Fn(u8) -> u8>, _: &mut dyn DoubleEndedIterator<Item = String>, _: Box<dyn std::error::Error + Send + Sync>) {}
+    pub fn others(_: (), _: (u8, String), _: &(u8, [u8]), _: fn(u8) -> Rc<u8>, _: unsafe extern "C" fn(), _: !, _: [String; 4], _: &[Rc<u8>], _: BTreeMap<String, Vec<Option<u8>>>, _: HashMap<u8, Rc<str>>, _: &mut str, _: &Tail<[u8]>, _: Tail<u8>) {}
+    pub fn bounds<T>(_: Tail<T>, _: Vec<T>, _: &T) where Tail<T>: Copy, for<'a> &'a T: IntoIterator<Item = &'a u8>, Vec<T>: Into<String> {}
+}

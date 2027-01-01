@@ -78,15 +78,45 @@ pub struct Info { pub kind: u32, pub params: u32, pub param_count: u32, pub body
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub struct Part { pub kind: u32, pub value: u32, pub count: u32 }
+/// What is known of a thing, as in `kernels/solve.h`
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Fact { pub flags: u32, pub params: u32, pub consts: u32, pub parent: u32, pub conds: u32, pub cond_count: u32, pub list: u32, pub list_count: u32, pub value: u32 }
+impl Default for Fact { fn default() -> Fact { Fact { flags: 0, params: 0, consts: 0, parent: NONE, conds: 0, cond_count: 0, list: 0, list_count: 0, value: NONE } } }
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Impl { pub fact: u32, pub of: u32, pub bound: u32, pub key: u32, pub negative: u32 }
+/// Whether all types in signatures have this trait, or what their associated type is
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Question { pub of: u32, pub assoc: u32 }
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct Checked { pub node: u32, pub part: u32, pub flags: u32, pub bits: [u32; 4], pub types: u32, pub type_count: u32 }
+/// The traits, impls and others of other crates, and questions about the types of this one
+#[derive(Clone, Default)]
+pub struct ForeignWorld { pub parts: Vec<Part>, pub facts: Vec<Fact>, pub lists: Vec<u32>, pub impls: Vec<Impl>, pub lang: Vec<u32>, pub questions: Vec<Question> }
+#[repr(C)]
+struct Asked { parts: *const Part, facts: *const Fact, lists: *const u32, impls: *const Impl, lang: *const u32, questions: *const Question, part_count: u32, list_count: u32, impl_count: u32, question_count: u32,
+    to: *mut std::ffi::c_void, parts_to: *mut std::ffi::c_void, keep: extern "C" fn(*mut std::ffi::c_void, *const Checked, u32), keep_parts: extern "C" fn(*mut std::ffi::c_void, *const Part, u32) }
+extern "C" fn keep_checked(to: *mut std::ffi::c_void, c: *const Checked, count: u32) { unsafe { (*to.cast::<Vec<Checked>>()).extend_from_slice(std::slice::from_raw_parts(c, count as usize)) } }
+
 /// What the types in signatures need from other crates. info: for each thing
 #[derive(Clone, Default)]
-pub struct ForeignTypes { pub info: Vec<Info>, pub defaults: Vec<u32>, pub supers: Vec<u32>, pub terms: Vec<Term>, pub args: Vec<u32> }
+pub struct ForeignTypes { pub info: Vec<Info>, pub defaults: Vec<u32>, pub supers: Vec<u32>, pub terms: Vec<Term>, pub args: Vec<u32>, pub world: ForeignWorld }
 #[repr(C)]
-struct Lowered { info: *const Info, defaults: *const u32, supers: *const u32, terms: *const Term, term_count: u32, arg_count: u32, args: *const u32, at: *mut u32, to: *mut std::ffi::c_void, keep: extern "C" fn(*mut std::ffi::c_void, *const Part, u32) }
+struct Lowered { asked: *const Asked, info: *const Info, defaults: *const u32, supers: *const u32, terms: *const Term, term_count: u32, arg_count: u32, args: *const u32, at: *mut u32, to: *mut std::ffi::c_void, keep: extern "C" fn(*mut std::ffi::c_void, *const Part, u32) }
 extern "C" fn keep(to: *mut std::ffi::c_void, parts: *const Part, count: u32) { if count > 0 { unsafe { (*to.cast::<Vec<Part>>()).extend_from_slice(std::slice::from_raw_parts(parts, count as usize)) } } }
 #[repr(C)]
 #[derive(Copy, Clone)]
 struct GpuTypes { rank: u64, param_at: u64, made_head: u64, made_next: u64, bound_head: u64, bound_next: u64, node_of: u64, param_node: u64, info: u64, defaults: u64, supers: u64, first_node: u32, first_extra: u32, answers: u64, terms: u64 }
+
+/// The same in `kernels/names.cu`
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct SolveInput { parts: u64, facts: u64, fact_at: u64, foreign: u32, pad: u32, lists: u64, impls: u64, head: u64, next: u64, trait_head: u64, trait_next: u64, buckets: u32, pad2: u32, lang: u64, written: u64, written_at: u64, first_part: u32, first_list: u32, first_impl: u32, items: u32 }
+/// `Room::words`, in bytes: what one thread needs to solve
+const fn check_room(size: usize) -> usize { 4 * ((768 * 4 + 1024 + 256 * 3 + 64 * 4 + 32 * 3 + 32 * 2 + 256 * 3) * size + 16 * 12) }
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -115,6 +145,8 @@ pub struct Resolved {
     pub bindings: Vec<Binding>, pub bodies: Vec<Answer>,
     /// The signatures of items and fields, and where that of each node starts
     pub signatures: Vec<Part>, pub signature_at: Vec<u32>,
+    /// The answers to the questions of `ForeignWorld`
+    pub checked: Vec<Checked>, pub checked_parts: Vec<Part>,
 }
 
 impl Resolved {
@@ -166,7 +198,7 @@ pub fn resolve_cpu(text: &Text, words: &[Word], from: usize, crates: &[Crate], f
     unsafe { cpu_lists(&names, head.as_mut_ptr(), next.as_mut_ptr(), globs.as_mut_ptr()) }
     let none = Meaning { res: [NONE; 3], vis: [NONE; 3] };
     let modules = scopes.iter().enumerate().skip(root as usize).filter(|s| s.1.thing != NONE).map(|(i, s)| (s.thing, i as u32)).collect();
-    let mut out = Resolved { modules, items, item_scope, own_scope, scopes, meanings: vec![none; entries.len()], entries, answers: vec![], rounds: 0, rules: vec![NONE; words.len()], bindings: vec![], bodies: vec![], signatures: vec![], signature_at: vec![] };
+    let mut out = Resolved { modules, items, item_scope, own_scope, scopes, meanings: vec![none; entries.len()], entries, answers: vec![], rounds: 0, rules: vec![NONE; words.len()], bindings: vec![], bodies: vec![], signatures: vec![], signature_at: vec![], checked: vec![], checked_parts: vec![] };
     let inside = Around { items: out.items.as_ptr(), around: around.as_ptr(), count: out.items.len() as u32, at: scope_at.as_ptr(), root };
     let run = |queries: &[Query], meanings: &mut [Meaning], rules: &mut [u32]| {
         let (mut answers, mut several) = (vec![none; queries.len()], vec![0; queries.len()]);
@@ -191,7 +223,10 @@ pub fn resolve_cpu(text: &Text, words: &[Word], from: usize, crates: &[Crate], f
         (out.bindings, out.bodies) = (vec![Binding::default(); count], vec![Answer::default(); count]);
         let roots = [&foreign.crate_root[..], &[root]].concat();
         out.signature_at = vec![0; count + 1];
-        let types = types.map(|t| Lowered { info: t.info.as_ptr(), defaults: t.defaults.as_ptr(), supers: t.supers.as_ptr(), terms: t.terms.as_ptr(), term_count: t.terms.len() as u32,
+        let asked = types.filter(|t| !t.world.questions.is_empty()).map(|t| &t.world).map(|w| Asked { parts: w.parts.as_ptr(), facts: w.facts.as_ptr(), lists: w.lists.as_ptr(), impls: w.impls.as_ptr(), lang: w.lang.as_ptr(), questions: w.questions.as_ptr(),
+            part_count: w.parts.len() as u32, list_count: w.lists.len() as u32, impl_count: w.impls.len() as u32, question_count: w.questions.len() as u32,
+            to: (&raw mut out.checked).cast(), parts_to: (&raw mut out.checked_parts).cast(), keep: keep_checked, keep_parts: keep });
+        let types = types.map(|t| Lowered { asked: asked.as_ref().map_or(std::ptr::null(), |a| a), info: t.info.as_ptr(), defaults: t.defaults.as_ptr(), supers: t.supers.as_ptr(), terms: t.terms.as_ptr(), term_count: t.terms.len() as u32,
             arg_count: t.args.len() as u32, args: t.args.as_ptr(), at: out.signature_at.as_mut_ptr(), to: (&raw mut out.signatures).cast(), keep });
         unsafe {
             cpu_bodies(text.bytes.as_ptr(), words.as_ptr(), n, crates.as_ptr(), crates.len() as u32, roots.as_ptr(), &names, out.meanings.as_ptr(), &inside, &input,
@@ -208,9 +243,9 @@ static NAMES: Program = Program {
     name: "names",
     source: include_str!("../kernels/names.cu"),
     headers: &[("lexer.h", include_str!("../kernels/lexer.h")), ("items.h", include_str!("../kernels/items.h")), ("syntax.h", include_str!("../kernels/syntax.h")),
-        ("macros.h", include_str!("../kernels/macros.h")), ("resolve.h", include_str!("../kernels/resolve.h")), ("bodies.h", include_str!("../kernels/bodies.h")), ("types.h", include_str!("../kernels/types.h")), ("chain.h", include_str!("../kernels/chain.h")), SCAN],
+        ("macros.h", include_str!("../kernels/macros.h")), ("resolve.h", include_str!("../kernels/resolve.h")), ("bodies.h", include_str!("../kernels/bodies.h")), ("types.h", include_str!("../kernels/types.h")), ("solve.h", include_str!("../kernels/solve.h")), ("chain.h", include_str!("../kernels/chain.h")), SCAN],
     kernels: &["l_exits", "l_files", "l_roots", "l_places", "l_follow", "l_entries", "l_starts", "l_list", "i_next", "i_real", "i_items",
-        "n_steps", "n_in_modules", "n_in_bodies", "n_blocks", "n_is_item", "n_items", "n_ends", "n_largest", "n_around", "n_is_scope", "n_scopes", "n_visible", "n_collect", "n_lists", "n_definitions", "n_macros", "n_resolve", "n_answer", "n_calls", "b_parents", "b_owners", "b_constants", "b_bindings", "b_answers", "t_is_param", "t_params", "t_bounds", "t_order", "t_lower", "t_write",
+        "n_steps", "n_in_modules", "n_in_bodies", "n_blocks", "n_is_item", "n_items", "n_ends", "n_largest", "n_around", "n_is_scope", "n_scopes", "n_visible", "n_collect", "n_lists", "n_definitions", "n_macros", "n_resolve", "n_answer", "n_calls", "b_parents", "b_owners", "b_constants", "b_bindings", "b_answers", "t_is_param", "t_params", "t_bounds", "t_order", "t_lower", "t_write", "s_count", "s_fill", "s_sort", "s_tables", "s_check",
         "k_scan_reduce", "k_scan_totals", "k_scan_apply"],
 };
 
@@ -322,7 +357,7 @@ impl GpuNames {
         let rules = g.alloc(4 * n)?;
         g.run("n_calls", n, &[input, known, depth, from as u64, items, around, k, scope_at, root as u64, rules, left])?;
         if g.download::<u32>(left, 1)?[0] != 0 { return Ok(None) }
-        let (mut bindings, mut stands, mut signatures, mut signature_at) = (vec![], vec![], vec![], vec![]);
+        let (mut bindings, mut stands, mut signatures, mut signature_at, mut checked, mut checked_parts) = (vec![], vec![], vec![], vec![], vec![], vec![]);
         if let Some(Bodies { syntax, marks, types }) = bodies {
             let nodes = syntax.nodes.len();
             let buckets = nodes.next_power_of_two();
@@ -368,6 +403,51 @@ impl GpuNames {
                 let out = g.alloc(size_of::<Part>() * size.max(1))?;
                 g.run("t_write", nodes, &[list, nodes as u64, first_node as u64, terms, args, term_at, x.first_extra as u64, at, out])?;
                 (signatures, signature_at) = (g.download(out, size)?, g.download(at, nodes + 1)?);
+                let f = &types.world;
+                if !f.questions.is_empty() {
+                    // Facts and impls of this crate, after those of others
+                    fn room<T: Copy>(g: &Gpu, v: &[T], more: usize) -> R<u64> { let p = g.alloc((size_of::<T>() * (v.len() + more)).max(1))?; g.upload(p, v)?; Ok(p) }
+                    let parts = room(g, &f.parts, size)?;
+                    g.upload(parts + size_of_val(&f.parts[..]) as u64, &signatures)?;
+                    let (facts, fact_at, lang) = (room(g, &f.facts, count)?, none(n)?, put(g, &f.lang)?);
+                    let mut s = SolveInput { parts, facts, fact_at, foreign: things as u32, pad: 0, lists: 0, impls: 0, head: 0, next: 0, trait_head: 0, trait_next: 0, buckets: 1, pad2: 0, lang, written: out, written_at: at,
+                        first_part: f.parts.len() as u32, first_list: f.lists.len() as u32, first_impl: f.impls.len() as u32, items: count as u32 };
+                    let si = put(g, &[s])?;
+                    let (sizes, impl_at, check_at, filled) = (g.zeros(2 * count + 1)?, g.zeros(nodes + 1)?, g.zeros(nodes + 1)?, g.zeros(2 * count + 1)?);
+                    g.run("s_count", nodes, &[input, known, b, t, si, sizes, impl_at, check_at, left])?;
+                    let (more, new, jobs) = (total(sizes, 2 * count)?, total(impl_at, nodes)?, total(check_at, nodes)?);
+                    let impls = f.impls.len() + new;
+                    s.buckets = impls.next_power_of_two() as u32;
+                    (s.lists, s.impls) = (room(g, &f.lists, more)?, room(g, &f.impls, new)?);
+                    (s.head, s.next, s.trait_head, s.trait_next) = (none(s.buckets as usize)?, none(impls)?, none(s.buckets as usize)?, none(impls)?);
+                    g.upload(si, &[s])?;
+                    let list = g.alloc(8 * jobs.max(1))?;
+                    g.run("s_fill", nodes, &[input, known, b, t, si, sizes, filled, impl_at, check_at, facts, fact_at, s.lists, s.impls, list, left])?;
+                    if g.download::<u32>(left, 1)?[0] != 0 { return Ok(None) }
+                    g.run("s_sort", count, &[si, sizes, s.lists])?;
+                    g.run("s_tables", impls, &[si, impls as u64, s.head, s.next, s.trait_head, s.trait_next])?;
+                    // A kernel must not run for too long where the GPU also draws the screen.
+                    const WORKERS: [(usize, usize); 2] = [(8192, 2), (1024, 16)]; // and the size of their rooms
+                    const AT_ONCE: usize = 16384;
+                    let (rooms, questions, answers) = (g.alloc(WORKERS.map(|(n, size)| n * check_room(size)).into_iter().max().unwrap())?, put(g, &f.questions)?, g.alloc(size_of::<Checked>() * jobs.max(1))?);
+                    let mut size = 64 * jobs + 4096;
+                    loop {
+                        let (to, state) = (g.alloc(size_of::<Part>() * size)?, g.zeros(3)?);
+                        for (again, (workers, room_size)) in WORKERS.into_iter().enumerate() {
+                        if again > 0 && g.download::<u32>(state + 8, 1)?[0] == 0 { break }
+                        for from in (0..jobs).step_by(AT_ONCE) {
+                            let end = (from + AT_ONCE).min(jobs);
+                            g.upload(state, &[from as u32])?;
+                            g.run("s_check", workers, &[input, known, b, t, si, list, end as u64, questions, f.questions.len() as u64, rooms, room_size as u64, again as u64, state, answers, to, size as u64, workers as u64])?;
+                            g.download::<u32>(state, 1)?;
+                        }
+                        }
+                        let used = g.download::<u32>(state + 4, 1)?[0] as usize;
+                        if used > size { size = used; continue }
+                        (checked, checked_parts) = (g.download(answers, jobs)?, g.download(to, used)?);
+                        break
+                    }
+                }
             }
         }
         let scopes: Vec<Scope> = g.download(scopes, scope_count)?;
@@ -376,7 +456,7 @@ impl GpuNames {
             items: g.download(items, count)?, item_scope: g.download(item_scope, count)?, own_scope: g.download(own_scope, count)?,
             modules: scopes.iter().enumerate().skip(root).filter(|s| s.1.thing != NONE).map(|(i, s)| (s.thing, i as u32)).collect(), scopes,
             entries: g.download(entries, all)?, meanings: g.download(known, all)?,
-            answers: g.download::<Meaning>(answers, asked)?.into_iter().zip(g.download::<u32>(several, asked)?).collect(), rounds, bindings, bodies: stands, signatures, signature_at,
+            answers: g.download::<Meaning>(answers, asked)?.into_iter().zip(g.download::<u32>(several, asked)?).collect(), rounds, bindings, bodies: stands, signatures, signature_at, checked, checked_parts,
         }))
     }
 }

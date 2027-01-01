@@ -20,8 +20,9 @@ enum TermKind : u32 {
     TY_PROJECTION,                 // value: the associated type. args: TY_BOUND, and the parameters of its own
     TY_IMPL,                       // args: the type, and the trait
     TY_VARIADIC,
-    TY_CONDITION,                  // what a bound says. value: whether it is ?Trait. args: TY_BOUND, and TY_EQUAL for its associated types
+    TY_CONDITION,                  // what a bound says. value: 1 for ?Trait, 4 if everything with this trait fulfills it as well. args: TY_BOUND, and TY_EQUAL for its associated types
     TY_EQUAL,                      // args: TY_PROJECTION, and what it is
+    TY_PATTERN,                    // a type that leaves out some values. value: a hash of which. args: the type. Only in other crates
     // Not in the results:
     TY_SAME,                       // args: what it is
     TY_WITH,                       // args: a term, and one whose args are its parameters
@@ -468,7 +469,16 @@ struct Types : Bodies {
         }
         u32 k = from(j) - 1;
         while (invisible(at(k))) k--;
-        put(place, TY_CONDITION, at(k) == '?', out, count);
+        put(place, TY_CONDITION, (at(k) == '?') | (implied(j) ? 4u : 0u), out, count);
+    }
+    // Whether this is in a bound about `Self` of a trait, as in `trait A: Iterator<Item: Copy>`
+    LX bool implied(u32 j) const {
+        u32 s = subject(j);
+        if (s == NONE || kind(s) != N_BOUND) return false;
+        while (s != NONE && kind(s) == N_BOUND) s = subject(s);
+        if (s == NONE || kind(s) == N_ITEM) return is_trait(s);
+        const u32 p = is_type(kind(s)) ? peel(s) : NONE;
+        return p != NONE && kind(p) == Y_PATH && is_trait(key_of(p));
     }
     // The name that the = at word k is for, as in `Name<'a> = T`
     LX u32 name_before(u32 k) const {

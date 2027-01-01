@@ -313,8 +313,8 @@ First collect all item signatures, then check bodies in parallel, one per warp:
 - [x] `T::Name` through bounds and the traits that they need
 - [x] Conditions of `where` and other bounds
 - [x] Defaults, aliases and needed traits of other crates, from rustc's metadata
-- [ ] Tables of all impls, with those of other crates and `#[derive]` (works in the CPU build)
-- [ ] Trait solving: which types have which traits, and what associated types are (works in the CPU build)
+- [x] Tables of all impls, with those of other crates and the derives of the standard library
+- [x] Trait solving: which types have which traits, and what associated types are
 - [ ] The type behind `impl Trait`, and its auto traits
 - [ ] Evaluating constants in types, such as array lengths
 - [ ] Bodies: inference variables, literals, operators and patterns
@@ -345,7 +345,15 @@ What other crates have, such as defaults, aliases and the traits that a trait ne
 | `rayon` | **22 ms** | **22 ms** |
 | `zerocopy` | **58 ms** | 74 ms |
 
-Next are the impls of every trait on the GPU, and then bodies.
+**Traits** are solved in `kernels/solve.h`. Impls of this and other crates are in one table by trait and type, and `#[derive(Clone)]` adds to it without being expanded. Each thread has its own room for terms, variables and goals:
+
+1. A goal is `Vec<T>: Clone`, or `<I as Iterator>::Item` with the type that it has to be. Goals are in a list that is gone through until nothing changes. A goal with one candidate is replaced by what that needs.
+2. With several candidates, each is tried with a list of its own, and undone. rustc's rules then decide between those that are left.
+3. What exceeds a limit has no answer. Threads start with little room, and the few types that need more are done again with more.
+
+`tests/names.sh` asks for every type in every signature which of 33 traits it has, such as `Copy`, `Send` and `Iterator`, and what its associated types are. For the 96 crates, the 2.7 million pairs of a type and a trait are the same as rustc's. Less than 1% of the questions have no answer, mostly about `impl Trait`.
+
+Next are the types behind `impl Trait`, and then bodies.
 
 Known dependencies between bodies: `impl Trait` return types, auto-trait leakage through them, and constants used in types. These need ordering or deferral.
 

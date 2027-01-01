@@ -1,6 +1,6 @@
 #include <cstring>
 // The lexer for the CPU, for differential testing.
-#include "types.h"
+#include "solve.h"
 #include <vector>
 
 // Reads n bytes, the last of which ends a file. out has room for a token per byte.
@@ -300,7 +300,69 @@ extern "C" u32 cpu_resolve(const u8* s, const Word* words, u32 n, const Crate* c
 struct BodiesInput { const Node* nodes; const u32* groups; u32 node_count, group_count, shift, pad; const Mark* marks; const u32* foreign_constant; };
 // What each node of the syntax tree stands for. The bindings are for the GPU to compare.
 // What cpu_bodies makes of types. Both lists start with those of other crates.
-struct Lowered { const Info* info; const u32 *defaults, *supers; const Term* terms; u32 term_count, arg_count; const u32* args; u32* at; void* to; void (*keep)(void* to, const Part* out, u32 count); };
+// solve.h: the world of other crates, and questions about the types of this one
+struct Asked {
+    const Part* parts; const Fact* facts; const u32* lists; const Impl* impls; const u32* lang; const Question* questions; u32 part_count, list_count, impl_count, question_count;
+    void *to, *parts_to; void (*keep)(void* to, const Checked* c, u32 count); void (*keep_parts)(void* to, const Part* p, u32 count);
+};
+static void check_types(const Types& types, const std::vector<Part>& written, const u32* written_at, const Asked& o) {
+    LocalFacts r;
+    (Types&)r = types;
+    const u32 foreign = r.t.foreign, items = r.around.count, nodes = r.node_count;
+    std::vector<Part> parts(o.parts, o.parts + o.part_count); parts.insert(parts.end(), written.begin(), written.end());
+    std::vector<Fact> facts(o.facts, o.facts + foreign); facts.resize(foreign + items);
+    std::vector<u32> lists(o.lists, o.lists + o.list_count), fact_at(r.n, NONE);
+    std::vector<Impl> impls(o.impls, o.impls + o.impl_count);
+    r.written = written.data(); r.written_at = written_at; r.first_part = o.part_count; r.foreign_facts = o.facts;
+    std::vector<std::vector<u32>> conds(items), members(items);
+    for (u32 j = 0; j < nodes; j++) {
+        const u32 c = r.condition_of(j), m = r.member_of(j);
+        if (c != NONE) conds[c].push_back(r.place(j));
+        if (m != NONE) { u32 x[2]; r.member(j, x); members[m].insert(members[m].end(), x, x + r.member_size(j)); }
+        if (r.kind(j) != N_ITEM || r.which[j] == NONE) continue;
+        const u32 i = r.which[j];
+        facts[foreign + i] = r.fact(j);
+        if (r.around.items[i].name != NONE) fact_at[r.around.items[i].name] = foreign + i;
+        const u32 more = r.impls_of(j, nullptr);
+        impls.resize(impls.size() + more);
+        r.impls_of(j, impls.data() + impls.size() - more);
+    }
+    for (u32 i = 0; i < items; i++) {
+        Fact& f = facts[foreign + i];
+        f.conds = (u32)lists.size(); f.cond_count = (u32)conds[i].size(); lists.insert(lists.end(), conds[i].begin(), conds[i].end());
+        f.list = (u32)lists.size(); f.list_count = (u32)members[i].size(); lists.insert(lists.end(), members[i].begin(), members[i].end());
+    }
+    for (u32 i = 0; i < items; i++) if (!(facts[foreign + i].flags & W_ADT)) facts[foreign + i].list_count /= 2;
+    u32 buckets = 1;
+    while (buckets < impls.size()) buckets *= 2;
+    std::vector<u32> head(buckets, NONE), next(impls.size()), trait_head(buckets, NONE), trait_next(impls.size());
+    for (u32 i = (u32)impls.size(); i--;) {
+        u32 &a = head[impl_bucket(impls[i].trait, impls[i].key, buckets)], &b = trait_head[impl_bucket(impls[i].trait, 0, buckets)];
+        next[i] = a; a = i; trait_next[i] = b; b = i;
+    }
+    const World world = {parts.data(), facts.data(), fact_at.data(), foreign, lists.data(), impls.data(), head.data(), next.data(), trait_head.data(), trait_next.data(), buckets, o.lang};
+    std::vector<u32> memory(Room::words(BIG_ROOM));
+    Room room;
+    room.place(memory.data(), BIG_ROOM);
+    Checker x;
+    u32 all = 0;
+    for (u32 j = 0; j < nodes; j++) {
+        const u32 count = r.checked_parts(j);
+        if (!count) continue;
+        x.start(world, &room);
+        x.environment(r.fact_of(r.kind(j) == N_ITEM ? j : r.owner[j]));
+        x.no_environment = x.over;
+        for (u32 k = 0; k < count; k++) {
+            Checked c = {j, k, 0, {}, all, 0};
+            u32 at;
+            x.parts_of(r.place(j), k, at, r.item_kind(j) == I_FN);
+            c.type_count = x.check(at, o.questions, o.question_count, c, room.out, room.out_room());
+            all += c.type_count;
+            o.keep(o.to, &c, 1); o.keep_parts(o.parts_to, room.out, c.type_count);
+        }
+    }
+}
+struct Lowered { const Asked* asked; const Info* info; const u32 *defaults, *supers; const Term* terms; u32 term_count, arg_count; const u32* args; u32* at; void* to; void (*keep)(void* to, const Part* out, u32 count); };
 static bool lower_types(const Bodies& b, const Answer* answers, const u32* node_of, const Lowered& o) {
     const u32 count = b.node_count;
     Types r;
@@ -330,6 +392,7 @@ static bool lower_types(const Bodies& b, const Answer* answers, const u32* node_
         out.resize(at);
     }
     o.keep(o.to, out.data(), (u32)out.size());
+    if (o.asked && !r.left) check_types(r, out, o.at, *o.asked);
     return r.left;
 }
 extern "C" void cpu_bodies(const u8* s, const Word* words, u32 n, const Crate* crates, u32 crate_count, const u32* crate_root, const Names* t, const Meaning* known, const Around* around,
