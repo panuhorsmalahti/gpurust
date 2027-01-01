@@ -166,6 +166,8 @@ impl Writer<'_> {
         if let Some(&n) = self.declared.get(&t) {
             return n;
         }
+        // The type of a function can contain itself: `fn f() -> impl Copy { f }`
+        self.declared.insert(t, VOID);
         let d = &self.d.types.list[t as usize];
         let n = match &d.kind {
             Kind::Unknown => 0,

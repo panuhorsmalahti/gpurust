@@ -340,7 +340,11 @@ The one that fails, `codegen/issue-28950.rs`, creates an array in a `vec!` that 
 
 `tests/ui-fulldeps` has programs that use the compiler as a library. `tests/ui.py --suite ui-fulldeps` runs it: on Windows, 49 of 49 pass, also with `--optimize`.
 
-Not run yet: `codegen-units` and `debuginfo`.
+`tests/debuginfo` drives a debugger and checks what it prints. `tests/debuginfo.py` runs it with GDB on Linux, where 132 of 132 pass, and with CDB on Windows, where 39 of 39 pass. Without CDB, it builds a small replacement from `tests/cdb.cpp`, which runs the commands in the debugger engine that comes with Windows. Three tests are excluded: `opt/dead_refs.rs` needs variables in optimized builds, and both variants of `macro-stepping.rs` expect `next` to stop twice in one `println!`, which comes from how LLVM orders blocks. `pretty-std/main.rs` on Linux and `type-names.rs` on Windows also fail with LLVM under this runner. Others need another platform, or a newer or older debugger.
+
+On Linux, `tests/incremental` passes 174 of 174, `tests/ui-fulldeps` 50 of 50, and `tests/run-make` 373 of 375. There, `complex-abi` passes 256-bit vectors by value, and `embed-source-dwarf` wants the source code in the debug info.
+
+Not run yet: `codegen-units`.
 
 - **Differential, per stage:** compare every GPU stage with `cpu-ref` or rustc.
 - **End to end:** run rustc's run-pass UI tests, then the test suites of popular crates.
@@ -371,7 +375,7 @@ Not run yet: `codegen-units` and `debuginfo`.
 
 The measurements in section 8 fail the gate for debug builds: the stages planned next (M2, M4) cover 5% and 0.2% of the time. Release builds gain the most. The order of what follows:
 
-1. **The other suites of `rust-lang/rust/tests`** that reach code generation, such as `codegen-units` and `debuginfo`. The latter needs debug info for variables and types.
+1. **The last suite of `rust-lang/rust/tests`** that reaches code generation: `codegen-units`.
 2. **Better release builds** (section 5.2): loads of values that do not change, and a data-parallel design for the passes.
 3. **Type checking** (M5), which is where most of the time goes. High risk.
 4. **Linux support** (section 16): test on a Linux machine with an NVIDIA GPU. This needs hardware.
@@ -389,7 +393,9 @@ The measurements in section 8 fail the gate for debug builds: the stages planned
 | `src/abi.rs` | CPU: assigns arguments to registers and stack slots, for Win64 and System V |
 | `src/x86.rs` | CPU: table of vector instructions |
 | `src/asm.rs` | CPU: inline and global assembly, and rare LLVM intrinsics |
-| `src/debug.rs` | CPU: line tables, in DWARF and in CodeView |
+| `src/debug.rs` | CPU: collects lines, inlined calls and variables for the debug info |
+| `src/types.rs` | CPU: describes types for the debug info |
+| `src/dwarf.rs`, `src/codeview.rs` | CPU: write the debug info for Linux and for Windows |
 | `src/eh.rs` | CPU: Linux unwind and exception tables, from the record offsets the GPU computes |
 | `src/coff.rs`, `src/elf.rs` | CPU: object file writers; the first also makes the Windows unwind tables |
 | `kernels/codegen.h` | x86-64 encoder, shared by the GPU and the CPU reference |
@@ -411,7 +417,7 @@ Threads exchange records within a block before encoding, so that neighbouring la
 
 **LLVM's remaining roles.** The installed `rustc` assembles inline assembly, and compiles calls to LLVM intrinsics that `src/x86.rs` has no instruction for.
 
-**Not supported yet:** debug info for variables and types, 128-bit atomics, LTO (ignored with a warning), stack protectors on Windows (ignored with a warning), sanitizers, and the calling conventions of interrupts and of other languages' runtimes.
+**Not supported yet:** debug info for variables in optimized builds, 128-bit atomics, LTO (ignored with a warning), stack protectors on Windows (ignored with a warning), sanitizers, and the calling conventions of interrupts and of other languages' runtimes.
 
 **Usage:** see [README.md](README.md). `gpurust` and `cargo gpurust` wrap `rustc` and `cargo` with the backend flags. `GPURUST_BACKEND` selects `gpu` (default), `cpu`, or `verify`, which runs both and requires identical output. `tests/run.sh` compares program behaviour with LLVM builds.
 

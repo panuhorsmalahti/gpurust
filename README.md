@@ -132,7 +132,7 @@ flowchart LR
 - **Only code generation runs on the GPU.** `rustc` still does the rest of the work on the CPU.
 - **Small gains so far.** Debug builds of a program with many popular crates take about 7% less time than with LLVM. Code generation is a small part of those builds, and the CPU version of the encoder is just as fast on them.
 - **Programs run slower than with LLVM.** Release builds have basic optimizations, which run on the CPU. Small benchmarks take 1 to 4 times as long as with LLVM's `-O`, and debug builds 1 to 2.5 times as long as LLVM's debug builds.
-- **Debug info has line numbers only.** Backtraces and breakpoints work, but debuggers cannot show variables.
+- **Debuggers show variables in debug builds only.** Release builds have just line numbers. So that debuggers find them, variables stay in memory in debug builds; `debug = "line-tables-only"` in the profile gives faster programs.
 - **No optimization across crates.** Builds that ask for LTO work, but get a warning and no LTO.
 - **Some work still goes to LLVM.** Inline assembly is assembled by the installed `rustc`, and so are rare CPU instructions such as AVX-512.
 - **Windows and Linux on x86-64, NVIDIA only.** Only one GPU has been tested, on Windows. Linux programs are tested with the same encoder running on the CPU, not yet on a Linux machine with a GPU.
@@ -149,7 +149,7 @@ flowchart LR
 - [ ] The other suites of `rust-lang/rust/tests` that reach code generation
 - [x] Unwinding, thread-locals, SIMD and inline assembly
 - [x] Popular crates such as `serde`, `tokio`, `regex` and `rayon`
-- [x] Line numbers in backtraces and debuggers
+- [x] Line numbers in backtraces, and variables and types in debuggers (GDB, and CDB on Windows)
 - [x] Register allocation
 - [x] First benchmarks against LLVM and Cranelift (`scripts/bench.sh`)
 - [x] Basic optimizations for release builds, on the CPU
