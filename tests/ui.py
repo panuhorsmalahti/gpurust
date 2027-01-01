@@ -82,8 +82,9 @@ def run(cmd, env, cwd, timeout, **options):
         return "timeout", "", ""
 
 
-def build(src, rev, d, dest, gpu, env, test_dir, aux_name=None):
-    """Compiles one crate and, first, its auxiliary crates. Returns (code, stderr)."""
+def build(src, rev, d, dest, gpu, env, test_dir, aux_name=None, extra=(), out=None):
+    """Compiles one crate and, first, its auxiliary crates. Returns (code, stderr). The output of the
+    compiler for the crate itself is added to the list `out`."""
     dest.mkdir(parents=True, exist_ok=True)
     externs = []
     auxes = [(a, None, False) for a in d["aux-build"]] + [(a, "", True) for a in d["proc-macro"]]
@@ -107,7 +108,7 @@ def build(src, rev, d, dest, gpu, env, test_dir, aux_name=None):
     if rev:
         cfg = rev.replace("-", "_")
         cmd += ["--cfg", cfg, f"--check-cfg=cfg(test,FALSE,{cfg})"]
-    cmd += common_flags(d) + externs
+    cmd += common_flags(d) + externs + list(extra)
     if "extern crate libc" in src.read_text(encoding="utf-8", errors="replace"):
         cmd += ["--extern", f"libc={LIBC}"]
         if LIBC.with_suffix(".rmeta").exists():  # the rlib may hold only a stub of the metadata
@@ -121,7 +122,9 @@ def build(src, rev, d, dest, gpu, env, test_dir, aux_name=None):
     if gpu:
         cmd.append(f"-Zcodegen-backend={DLL}")
     env = dict(env, **dict(v.split("=", 1) for v in d["rustc-env"] if "=" in v))
-    code, _, err = run(cmd, env, ROOT / ".toolchain/rust", 180)
+    code, text, err = run(cmd, env, ROOT / ".toolchain/rust", 180)
+    if out is not None:
+        out.append(text)
     return code, err
 
 

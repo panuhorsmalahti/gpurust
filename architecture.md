@@ -344,7 +344,7 @@ The one that fails, `codegen/issue-28950.rs`, creates an array in a `vec!` that 
 
 On Linux, `tests/incremental` passes 174 of 174, `tests/ui-fulldeps` 50 of 50, and `tests/run-make` 373 of 375. There, `complex-abi` passes 256-bit vectors by value, and `embed-source-dwarf` wants the source code in the debug info.
 
-Not run yet: `codegen-units`.
+`tests/codegen-units` checks which functions the compiler generates code for, and how it divides them. `tests/codegen_units.py` runs it: on Windows, 46 of 46 pass, and one is for Linux.
 
 - **Differential, per stage:** compare every GPU stage with `cpu-ref` or rustc.
 - **End to end:** run rustc's run-pass UI tests, then the test suites of popular crates.
@@ -375,7 +375,7 @@ Not run yet: `codegen-units`.
 
 The measurements in section 8 fail the gate for debug builds: the stages planned next (M2, M4) cover 5% and 0.2% of the time. Release builds gain the most. The order of what follows:
 
-1. **The last suite of `rust-lang/rust/tests`** that reaches code generation: `codegen-units`.
+1. **The last failures in `rust-lang/rust/tests`** on Linux (section 11).
 2. **Better release builds** (section 5.2): loads of values that do not change, and a data-parallel design for the passes.
 3. **Type checking** (M5), which is where most of the time goes. High risk.
 4. **Linux support** (section 16): test on a Linux machine with an NVIDIA GPU. This needs hardware.
