@@ -19,6 +19,9 @@ fn main() {
     let g = included::A;
     assert!(a[0] == 2 && b == (2, 1, 1), "{c}");
     let v = std::vec![1; 2];
+    macros_dep::check!(a[0] == 2);
+    println!("{} {:?}", vec![1].len(), { macro_rules! within { () => { vec![2] }; } within!() });
+    if a[1] == 0 { unreachable!("zero {}", std::concat!("a", 1)) }
     let h = (macros_dep::matches!(1), own::made_two!());
     macro_rules! again { () => { 1 }; }
     let i = again!();

@@ -439,11 +439,13 @@ struct Expander {
 // order of the source, so scopes are ranges of words, also for macros that other macros define.
 #define W_LEFT 450u // instead of the ! of calls that cannot be expanded here
 
-struct Macro { u32 rules, name, from, to, exported; }; // the brackets with the rules, its name, and where it is known
+// The brackets with the rules, its name, and where it is known. Of kernels/builtin.rs, also the editions: 1 before 2021, 2 since 2021
+struct Macro { u32 rules, name, from, to, exported, editions; };
 struct Expansion { u32 start, args, rules, outcome, size; };
 
-// Where its text starts, which is with its name
-struct Crate { u32 start, edition, name_size; };
+// Where its text starts, which is with its name, and whether it uses core instead of std
+struct Crate { u32 start, edition, name_size, no_std; };
+enum : u32 { CORE, STD }; // the first crates. alloc is part of core here.
 
 struct Rounds : Outline {
     const u8* s;
@@ -511,11 +513,12 @@ struct Rounds : Outline {
             u32 k = i; // before pub
             if (k && at(k - 1) == ')' && w[k - 1].partner != NONE) k = w[k - 1].partner;
             const bool pub = k && at(k - 1) == K_PUB;
-            return {attribute(pub ? k - 1 : i, "rustc_builtin_macro") ? NONE : i + 2, i + 1, 0, 0, pub};
+            return {attribute(pub ? k - 1 : i, "rustc_builtin_macro") ? NONE : i + 2, i + 1, 0, 0, pub, 0};
         }
         const u32 last = w[i + 3].partner;
-        if (attribute(i, "rustc_builtin_macro")) return {NONE, i + 2, 0, 0, attribute(i, "macro_export")};
-        return {i + 3, i + 2, last, scope(last + 1), attribute(i, "macro_export")};
+        if (attribute(i, "rustc_builtin_macro")) return {NONE, i + 2, 0, 0, attribute(i, "macro_export"), 0};
+        const u32 editions = attribute(i, "before_2021") ? 1 : attribute(i, "since_2021") ? 2 : 0;
+        return {i + 3, i + 2, last, scope(last + 1), attribute(i, "macro_export"), editions};
     }
     LX bool same(u32 a, u32 b) const {
         const u32 size = w[a].end - w[a].start;
@@ -524,17 +527,31 @@ struct Rounds : Outline {
         return true;
     }
     // The crate that word k comes from. $crate means this one.
-    LX u32 crate_of(u32 k) const {
+    LX u32 crate_of(u32 k) const { return crate_at(w[k].start); }
+    // The edition that decides what panic!, unreachable! and assert! at i are. Those that debug_assert! and assert! make follow
+    // the call of these.
+    LX u32 panic_edition(u32 i, u32 k) const {
+        u32 c = crate_of(i);
+        const bool inner = k == i ? text(k, "panic") : text(k, "assert");
+        for (u32 j = i; inner && c <= STD && j;) {
+            j--;
+            if (closes(at(j)) && w[j].partner != NONE) j = w[j].partner;
+            else if (at(j) == G_RESULT) c = crate_of(j); // has the start of the call
+        }
+        return crates[c].edition;
+    }
+    LX u32 crate_at(u32 start) const {
         u32 lo = 0, hi = crate_count;
-        while (hi - lo > 1) { const u32 m = (lo + hi) / 2; if (crates[m].start <= w[k].start) lo = m; else hi = m; }
+        while (hi - lo > 1) { const u32 m = (lo + hi) / 2; if (crates[m].start <= start) lo = m; else hi = m; }
         return lo;
     }
     // The crate that a path starts with whose first word is k, or NONE if that is something else
     LX u32 crate_named(u32 k) const {
         if (at(k) == K_CRATE) return crate_of(k);
-        if (text(k, "std") || text(k, "core") || text(k, "alloc")) return 0;
+        if (text(k, "core") || text(k, "alloc")) return CORE;
+        if (text(k, "std")) return STD;
         const u32 size = w[k].end - w[k].start;
-        for (u32 c = crate_count; --c;) {
+        for (u32 c = crate_count; --c > STD;) {
             if (crates[c].name_size != size) continue;
             u32 j = 0;
             while (j < size && s[crates[c].start + j] == s[w[k].start + j]) j++;
@@ -544,7 +561,7 @@ struct Rounds : Outline {
     }
     // The rules for the call at i, whose name is at k, or NONE. Macros of the same scope hide earlier ones. Without any, this
     // should follow paths and imports. Instead, it takes the macro of that name that the crate itself has, or else the one of
-    // the standard library, which are crate 0, or else of another crate. None if there are several.
+    // the standard library, or else of another crate. None if there are several.
     LX u32 find(u32 i, u32 k, const Macro* macros, u32 count) const {
         const u32 own = crate_count - 1, want = k == i ? NONE : crate_named(path_sep(i) ? i + 2 : i);
         u32 best = 0, best_rules = NONE;
@@ -552,11 +569,12 @@ struct Rounds : Outline {
             const Macro& m = macros[j];
             if (!same(m.name, k)) continue;
             if (k == i && m.from < i && i < m.to) return m.rules;
+            if (m.editions && (m.editions == 2) != (panic_edition(i, k) >= 2021)) continue;
             const u32 c = crate_of(m.name);
             if (c == own ? want != NONE && want != own : !m.exported) continue;
-            const u32 rank = c == want ? 4 : c == own ? 3 : c == 0 ? 2 : 1;
+            const u32 rank = c == want ? 5 : c == own ? 4 : c > STD ? 1 : (c == CORE) == !!crates[own].no_std ? 3 : 2;
             if (rank > best) { best = rank; best_rules = m.rules; }
-            else if (rank == best && c != 0) best_rules = NONE;
+            else if (rank == best && c > STD) best_rules = NONE;
         }
         return best_rules;
     }

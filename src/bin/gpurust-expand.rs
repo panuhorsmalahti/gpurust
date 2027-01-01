@@ -72,14 +72,28 @@ struct Source { name: String, root: PathBuf, edition: u32, set: Vec<u8> }
 struct Counts { files: usize, calls: usize, rounds: usize, left: usize }
 
 /// The macros of other crates, and then the crate that is expanded
-struct World { text: Text, words: Vec<Word>, crates: Vec<Crate>, gpu: Option<GpuMacros> }
+struct World { text: Text, builtin: [std::ops::Range<u32>; 2], words: Vec<Word>, crates: Vec<Crate>, gpu: Option<GpuMacros> }
 
 impl World {
-    fn new(library: &[PathBuf], cpu: bool) -> World {
-        let texts: Vec<String> = library.iter().filter_map(|p| read(p)).collect();
+    /// library: files with macros, and crates (lib.rs) whose macros have to be expanded
+    fn new(library: &[PathBuf], cpu: bool, set: &[u8]) -> World {
+        let (roots, files): (Vec<&PathBuf>, Vec<&PathBuf>) = library.iter().partition(|p| p.ends_with("lib.rs"));
+        let (std, core): (Vec<&PathBuf>, Vec<&PathBuf>) = files.into_iter().partition(|p| p.components().any(|c| c.as_os_str() == "std"));
+        let mut texts: Vec<String> = core.iter().filter_map(|p| read(p)).collect();
+        texts.push(BUILTIN[0].into());
+        let first = texts.len();
+        texts.extend(std.iter().filter_map(|p| read(p)));
+        texts.push(BUILTIN[1].into());
         let text = Text::new(&texts.iter().map(|t| &t[..]).collect::<Vec<_>>());
-        let words = if texts.is_empty() { vec![] } else { words(&text) };
-        World { text, words, crates: vec![Crate { start: 0, edition: 2024, name_size: 0 }], gpu: (!cpu).then(|| GpuMacros::new().unwrap_or_else(|e| fail(e))) }
+        let start = |k: usize| text.starts.get(k).copied().unwrap_or(text.bytes.len() as u32);
+        let builtin = [start(first - 1)..start(first), start(texts.len() - 1)..start(texts.len())];
+        let crates = [0, start(first)].map(|start| Crate { start, edition: 2024, ..Default::default() }).to_vec();
+        let mut world = World { words: words(&text), text, builtin, crates, gpu: (!cpu).then(|| GpuMacros::new().unwrap_or_else(|e| fail(e))) };
+        for root in roots {
+            let name = root.ancestors().nth(2).and_then(|p| p.file_name()).map_or(String::new(), |n| n.to_string_lossy().into());
+            world.depend(&Source { name, root: root.clone(), edition: 2024, set: set.to_vec() });
+        }
+        world
     }
 
     /// Expands all calls of a crate, and those in the results. Returns where its words start. `expanded` gets every call and its result.
@@ -90,7 +104,7 @@ impl World {
         let (start, _) = append(&mut self.text, &source.name, |_| vec![]);
         let (_, file) = append(&mut self.text, &read(&source.root).unwrap_or_else(|| fail(format!("{} is missing", source.root.display()))), |t| words(&Text::new(&[t])));
         self.words.extend(file.iter().map(|w| Word { partner: if w.partner == u32::MAX { w.partner } else { w.partner + from as u32 }, ..*w }));
-        self.crates.push(Crate { start, edition: source.edition, name_size: source.name.len() as u32 });
+        self.crates.push(Crate { start, edition: source.edition, name_size: source.name.len() as u32, no_std: 0 });
         let mut n = Counts { files: 1, ..Default::default() };
         let mut conditions = 0;
         while n.rounds < 128 {
@@ -101,6 +115,11 @@ impl World {
             }
             self.words = kept;
             conditions = conditions.max(unclear);
+            // #![no_std]
+            let code = |i: usize, c: char| self.words.get(i).is_some_and(|w| w.code == c as u32);
+            let inner = (from..self.words.len()).filter(|i| code(*i, '#') && code(i + 1, '!') && code(i + 2, '['));
+            let no_std = { inner }.any(|i| token_text(&self.text, &self.words[i + 3]) == "no_std");
+            self.crates.last_mut().unwrap().no_std = no_std as u32;
             let loaded = modules.load(&mut self.text, &mut self.words, from, |t| words(&Text::new(&[t])));
             n.files += loaded;
             if loaded > 0 { continue }
@@ -119,6 +138,8 @@ impl World {
                 }
                 let at = (c.start as i64 + shift) as usize + 1;
                 shift += c.size as i64 + 2 - (last as i64 - c.start as i64 + 1);
+                let rules = self.words[c.rules as usize].start;
+                if self.builtin.iter().any(|b| b.contains(&rules)) { continue } // rustc does not show these
                 let key = format!("{}!{{{}}}", token_text(&self.text, &self.words[args - 2]), concat(&self.text, &self.words[args + 1..last]));
                 expanded(key, concat(&self.text, &next[at..at + c.size as usize]));
                 n.calls += 1;
@@ -224,7 +245,7 @@ fn main() {
         let mut library = vec![];
         args.for_each(|a| find(Path::new(&a), &mut library));
         let (crates, name) = (Compiled::read(base.parent().unwrap()), base.file_name().unwrap().to_string_lossy());
-        let (mut world, mut needed) = (World::new(&library, cpu), vec![]);
+        let (mut world, mut needed) = (World::new(&library, cpu, &crates.source(&name).set), vec![]);
         crates.needs(&name, &mut needed);
         for n in &needed { world.depend(&crates.source(n)) }
         rounds(&read(&base.with_extension("json")).unwrap_or_default(), world, &crates.source(&name))
@@ -236,7 +257,8 @@ fn main() {
     args.for_each(|a| find(Path::new(&a), &mut list));
     if all_rounds {
         let root = list.remove(0);
-        rounds(&String::from_utf8_lossy(&trace), World::new(&list, cpu), &Source { name: root.file_stem().unwrap().to_string_lossy().into(), root, edition, set: cfg_set(std::env::var("CFG").unwrap_or_default().lines()) })
+        let set = cfg_set(std::env::var("CFG").unwrap_or_default().lines());
+        rounds(&String::from_utf8_lossy(&trace), World::new(&list, cpu, &set), &Source { name: root.file_stem().unwrap().to_string_lossy().into(), root, edition, set })
     }
     let mut texts: Vec<String> = list.iter().filter_map(|p| read(p)).collect();
     let first = texts.len();

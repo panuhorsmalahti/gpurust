@@ -44,11 +44,14 @@ pub fn cfg_cpu(text: &Text, words: &[Word], from: u32, set: &[u8]) -> (Vec<Word>
 #[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
 pub struct Expansion { pub start: u32, pub args: u32, pub rules: u32, pub outcome: u32, pub size: u32 }
 
-/// The part of the text that is a crate: where it starts, which is with its name, its edition, and the size of its name. The first is the standard library, and the last is the
-/// one that is expanded.
+/// Rules for macros that are built into rustc, for the end of core and of std
+pub const BUILTIN: [&str; 2] = [concat!(include_str!("../kernels/builtin_panic.rs"), include_str!("../kernels/builtin.rs")), include_str!("../kernels/builtin_panic.rs")];
+
+/// The part of the text that is a crate: where it starts, which is with its name, its edition, the size of its name, and whether it uses core instead of std. The first are core (with alloc) and std,
+/// and the last is the one that is expanded.
 #[repr(C)]
 #[derive(Copy, Clone, Default, Debug)]
-pub struct Crate { pub start: u32, pub edition: u32, pub name_size: u32 }
+pub struct Crate { pub start: u32, pub edition: u32, pub name_size: u32, pub no_std: u32 }
 
 /// Replaces all calls from word `from` on whose macro is known and that are not inside of others.
 pub fn round_cpu(text: &Text, words: &[Word], from: u32, crates: &[Crate]) -> (Vec<Word>, Vec<Expansion>) {
@@ -178,7 +181,7 @@ impl GpuMacros {
         g.scan(depth, n + 1, sum)?;
         g.run("r_definitions", n, &[s, w, len, depth, is])?;
         let count = total(is, n)?;
-        let macros = g.alloc(20 * count.max(1))?;
+        let macros = g.alloc(24 * count.max(1))?;
         g.run("r_macros", n, &[s, w, len, is, macros])?;
         let crate_list = g.alloc(size_of_val(crates))?;
         g.upload(crate_list, crates)?;
