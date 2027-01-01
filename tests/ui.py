@@ -25,8 +25,10 @@ else:
     DYLIB = ("lib", ".so")
     PLATFORM |= {"linux", "unix", "gnu", "elf", "x86_64-unknown-linux-gnu"}
 EXTRA = []
-# Tests of behaviour that Rust does not promise and that depends on LLVM. Keep the reasons specific.
+# Tests of behaviour that Rust does not promise and that depends on LLVM, or that LLVM fails at random.
+# Keep the reasons specific.
 EXCLUDED = {
+    "consts/chained-constants-stackoverflow.rs": "rustc reports overflowing queries at random, also with LLVM",
     "statics/const_generics.rs#opt": "expects LLVM's -O to lose track of an address; the test says this is not guaranteed",
 }
 DIRECTIVE = re.compile(r"^\s*//@\s*(?:\[([^\]]*)\]\s*)?([A-Za-z0-9_-]+)(?:\s*:\s*|\s+|$)(.*)$")

@@ -1,4 +1,5 @@
-// only-linux
+// needs-unwind
+// LLVM's version crashes, on Windows always and on Linux with -O3.
 // Tail calls between functions with different numbers of arguments, which the callee removes.
 #![feature(explicit_tail_calls, rust_tail_cc)]
 #![allow(incomplete_features)]
