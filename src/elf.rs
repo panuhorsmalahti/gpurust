@@ -13,6 +13,9 @@ const A: u64 = 2;
 const X: u64 = 4;
 const INFO_LINK: u64 = 0x40;
 const TLS: u64 = 0x400;
+const STRINGS: u64 = 0x30;
+const LINK_ORDER: u64 = 0x80;
+const RETAIN: u64 = 0x20_0000;
 /// Marks a relocation target as a section number instead of a symbol.
 const SECTION: u32 = 1 << 31;
 
@@ -52,23 +55,30 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
         Section::default(),
         // Without this section the linker would make the stack executable.
         Section { name: ".note.GNU-stack".into(), ty: PROGBITS, align: 1, ..Default::default() },
+        Section { name: ".comment".into(), ty: PROGBITS, flags: STRINGS, entsize: 1, align: 1, bytes: format!("\0{}\0", m.producer).into(), ..Default::default() },
     ];
     // Where each defined symbol lives: (section, offset, size, type).
     let mut defs: Vec<Option<(u16, u64, u64, u8)>> = vec![None; m.syms.len()];
     // One section per function lets the linker drop unused ones and align the rest. Section
     // numbers are 16 bits, so very large units share a single section instead.
     let split = m.funcs.len() + m.data.len() < 20_000;
-    let mut text = vec![];
+    let (mut text, mut shared) = (vec![], None);
     let starts = code.func_offsets();
     let ends = starts.iter().skip(1).copied().chain([code.bytes.len() as u32]);
     let mut relocs = code.relocs.iter().peekable();
     for (i, (&start, end)) in starts.iter().zip(ends).enumerate() {
         let (sym, align) = (m.func_syms[i], m.func_align[i].max(16) as u64);
-        if split || i == 0 {
-            let name = if split { format!(".text.{}", m.syms[sym as usize].name) } else { ".text".into() };
-            secs.push(Section { name, ty: PROGBITS, flags: A | X, ..Default::default() });
-        }
-        let index = secs.len() - 1;
+        let own = m.func_section[i].clone().or_else(|| (split && m.function_sections).then(|| format!(".text.{}", m.syms[sym as usize].name)));
+        let index = match shared {
+            Some(s) if own.is_none() => s,
+            _ => {
+                if own.is_none() {
+                    shared = Some(secs.len());
+                }
+                secs.push(Section { name: own.unwrap_or(".text".into()), ty: PROGBITS, flags: A | X, ..Default::default() });
+                secs.len() - 1
+            }
+        };
         let s = &mut secs[index];
         s.align = s.align.max(align);
         let at = s.bytes.len().next_multiple_of(align as usize);
@@ -92,22 +102,32 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
     }
     debug_assert!(relocs.next().is_none());
 
-    let t = eh::tables(m, code);
-    let n = secs.len() as u32;
-    let (except, personality) = (n + 1, n + 2);
-    let relocs = t.frame_relocs.iter().map(|&(off, target)| {
-        let (sec, addend) = match target {
-            eh::Target::Func(i) => (text[i].0, text[i].1),
-            eh::Target::Lsda(at) => (except, at),
-            eh::Target::Personality => (personality, 0),
-        };
-        (off as u64, SECTION | sec, R_PC32, addend as i64)
-    });
-    secs.push(Section { name: ".eh_frame".into(), ty: 0x7000_0001, flags: A, align: 8, relocs: relocs.collect(), bytes: t.frame, ..Default::default() });
-    if let Some(p) = m.personality {
-        secs.push(Section { name: ".gcc_except_table".into(), ty: PROGBITS, flags: A, align: 4, bytes: t.lsda, ..Default::default() });
-        // Reached through a pointer, because the function may live in a shared library.
-        secs.push(Section { name: ".data.rel.ro".into(), ty: PROGBITS, flags: A | W, align: 8, bytes: vec![0; 8], relocs: vec![(0, p, R_64, 0)], ..Default::default() });
+    if m.stack_sizes {
+        for (&(section, at, _), f) in text.iter().zip(&code.funcs) {
+            let mut bytes = vec![0; 8];
+            eh::uleb(&mut bytes, f.frame_size + 8); // and the saved rbp
+            let relocs = vec![(0, SECTION | section, R_64, at as i64)];
+            secs.push(Section { name: ".stack_sizes".into(), ty: PROGBITS, flags: LINK_ORDER, link: section, align: 1, bytes, relocs, ..Default::default() });
+        }
+    }
+    if m.unwind_tables {
+        let t = eh::tables(m, code);
+        let n = secs.len() as u32;
+        let (except, personality) = (n + 1, n + 2);
+        let relocs = t.frame_relocs.iter().map(|&(off, target)| {
+            let (sec, addend) = match target {
+                eh::Target::Func(i) => (text[i].0, text[i].1),
+                eh::Target::Lsda(at) => (except, at),
+                eh::Target::Personality => (personality, 0),
+            };
+            (off as u64, SECTION | sec, R_PC32, addend as i64)
+        });
+        secs.push(Section { name: ".eh_frame".into(), ty: 0x7000_0001, flags: A, align: 8, relocs: relocs.collect(), bytes: t.frame, ..Default::default() });
+        if let Some(p) = m.personality {
+            secs.push(Section { name: ".gcc_except_table".into(), ty: PROGBITS, flags: A, align: 4, bytes: t.lsda, ..Default::default() });
+            // Reached through a pointer, because the function may live in a shared library.
+            secs.push(Section { name: ".data.rel.ro".into(), ty: PROGBITS, flags: A | W, align: 8, bytes: vec![0; 8], relocs: vec![(0, p, R_64, 0)], ..Default::default() });
+        }
     }
     let mut by_name: BTreeMap<(String, u64), usize> = BTreeMap::new();
     for d in &m.data {
@@ -117,9 +137,9 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
         let default = if tls { ".tdata" } else if d.writable { ".data" } else if relro { ".data.rel.ro" } else { ".rodata" };
         let name = d.section.clone().unwrap_or(default.into());
         let ty = section_type(&name);
-        let flags = A | if d.writable || relro || tls || (14..=16).contains(&ty) { W } else { 0 } | if tls { TLS } else { 0 };
+        let flags = A | if d.writable || relro || tls || (14..=16).contains(&ty) { W } else { 0 } | if tls { TLS } else { 0 } | if d.retain { RETAIN } else { 0 };
         // The linker can only leave out whole sections, and what they refer to.
-        let own = split && d.section.is_none() && (!d.relocs.is_empty() || m.syms[d.sym as usize].linkage != Linkage::Local);
+        let own = split && d.section.is_none() && (d.retain || !d.relocs.is_empty() || m.syms[d.sym as usize].linkage != Linkage::Local);
         let name = if own { format!("{name}.{}", m.syms[d.sym as usize].name) } else { name };
         let i = *by_name.entry((name.clone(), flags)).or_insert_with(|| {
             secs.push(Section { name, ty, flags, align: 1, ..Default::default() });
@@ -234,6 +254,9 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
         out.extend_from_slice(&s.entsize.to_le_bytes());
     }
     out[..20].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 62, 0]);
+    if m.data.iter().any(|d| d.retain) {
+        out[7] = 3; // uses a GNU extension
+    }
     out[20] = 1;
     out[40..48].copy_from_slice(&shoff.to_le_bytes());
     out[52..54].copy_from_slice(&64u16.to_le_bytes());

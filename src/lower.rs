@@ -149,8 +149,17 @@ impl<'tcx> ModCx<'tcx> {
             DebugInfo::None | DebugInfo::LineDirectivesOnly => None,
             _ => Some(crate::debug::Debug::new(tcx)),
         };
-        let m = Module { linux: tcx.sess.target.os == Os::Linux, debug, ..Default::default() };
         let unwinds = tcx.sess.panic_strategy() == PanicStrategy::Unwind;
+        let options = &tcx.sess.opts.unstable_opts;
+        let m = Module {
+            linux: tcx.sess.target.os == Os::Linux,
+            debug,
+            producer: format!("rustc version {} with gpurust", tcx.sess.cfg_version),
+            function_sections: options.function_sections.unwrap_or(tcx.sess.target.function_sections),
+            unwind_tables: unwinds || tcx.sess.must_emit_unwind_tables(),
+            stack_sizes: options.emit_stack_sizes,
+            ..Default::default()
+        };
         ModCx { tcx, m, unwinds, names: Default::default(), allocs: Default::default(), todo: vec![], asm_count: 0, private_naked: vec![] }
     }
 
@@ -256,7 +265,7 @@ impl<'tcx> ModCx<'tcx> {
             if linkage == rustc_attr_ir::Linkage::ExternalWeak {
                 self.m.syms[target as usize].linkage = Linkage::WeakImport;
             }
-            self.m.data.push(Data { sym: s, aliases: vec![], bytes: vec![0; 8], align: 8, writable: false, section: None, relocs: vec![(0, target)] });
+            self.m.data.push(Data { sym: s, aliases: vec![], bytes: vec![0; 8], align: 8, writable: false, section: None, retain: false, relocs: vec![(0, target)] });
             return s;
         }
         let tls = attrs.flags.contains(CodegenFnAttrFlags::THREAD_LOCAL);
@@ -294,7 +303,7 @@ impl<'tcx> ModCx<'tcx> {
             }
             let p = self.sym(&format!("__imp_{name}"));
             self.m.syms[p as usize].linkage = linkage;
-            self.m.data.push(Data { sym: p, aliases: vec![], bytes: vec![0; 8], align: 8, writable: false, section: None, relocs: vec![(0, s)] });
+            self.m.data.push(Data { sym: p, aliases: vec![], bytes: vec![0; 8], align: 8, writable: false, section: None, retain: false, relocs: vec![(0, s)] });
         }
     }
 
@@ -332,6 +341,7 @@ impl<'tcx> ModCx<'tcx> {
             align: alloc.align.bytes() as u32,
             writable: alloc.mutability.is_mut(),
             section,
+            retain: false,
             relocs,
         });
     }
@@ -339,9 +349,11 @@ impl<'tcx> ModCx<'tcx> {
     pub fn define_static(&mut self, def: DefId, linkage: Linkage) {
         let sym = self.static_sym(def);
         self.m.syms[sym as usize].linkage = linkage;
-        let section = self.tcx.codegen_fn_attrs(def).link_section.map(|s| s.as_str().to_owned());
+        let attrs = self.tcx.codegen_fn_attrs(def);
+        let section = attrs.link_section.map(|s| s.as_str().to_owned());
         if let Ok(alloc) = self.tcx.eval_static_initializer(def) {
             self.define_data(sym, alloc.inner(), section);
+            self.m.data.last_mut().unwrap().retain = attrs.flags.contains(CodegenFnAttrFlags::USED_LINKER);
         }
     }
 
@@ -523,6 +535,7 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
         });
         cx.m.func_syms.push(sym);
         cx.m.func_align.push(1);
+        cx.m.func_section.push(None);
         cx.m.inline.push(Inline::Small);
         cx.m.statements.push((cx.m.ops.len() as u32, 0));
         cx.m.funclets.push(u32::MAX);

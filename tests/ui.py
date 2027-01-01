@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs the executable tests of rust-lang/rust's tests/ui with the GPU backend.
 
-Usage: python tests/ui.py [--jobs N] [--shard I/N] [--optimize] [filter...]
+Usage: python tests/ui.py [--jobs N] [--shard I/N] [--optimize] [--suite NAME] [filter...]
        python tests/ui.py --report results.json...
 Fetch the tests first with scripts/fetch-rust-tests.sh.
 
@@ -130,6 +130,9 @@ def attempt(src, rev, d, dest, gpu, env):
     if code != 0:
         return {"stage": "compile", "code": code, "err": err}
     env = dict(env, **dict(v.split("=", 1) for v in d["exec-env"] if "=" in v))
+    if UI.name == "ui-fulldeps":  # the compiler's own libraries
+        path, libs = ("PATH", "bin") if os.name == "nt" else ("LD_LIBRARY_PATH", "lib")
+        env[path] = os.pathsep.join(filter(None, [os.path.join(SYSROOT, libs), env.get(path)]))
     args = " ".join(d["run-flags"]).split()
     code, out, err = run([dest / "a.exe", *args], env, dest, 60)
     return {"stage": "run", "code": code, "out": out, "err": err}
@@ -208,9 +211,9 @@ def report(results):
 
 def prepare():
     """Settings and libraries that all tests need."""
-    global CHANNEL, LIBC
+    global CHANNEL, LIBC, SYSROOT
     CHANNEL = re.search(r'channel = "([^"]+)"', (ROOT / "rust-toolchain.toml").read_text())[1]
-    sysroot = subprocess.run(["rustc", "--print", "sysroot"], capture_output=True, text=True, check=True, cwd=ROOT).stdout.strip()
+    SYSROOT = subprocess.run(["rustc", "--print", "sysroot"], capture_output=True, text=True, check=True, cwd=ROOT).stdout.strip()
     if os.name == "nt":
         ctypes.windll.kernel32.SetErrorMode(0x8003)  # crashing tests must not open dialogs
     (OUT / "native").mkdir(parents=True, exist_ok=True)
@@ -227,16 +230,18 @@ def prepare():
 
 
 def main():
-    global OUT, EXTRA
+    global OUT, EXTRA, UI, SRC_BASE
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--jobs", type=int, default=6)
     ap.add_argument("--shard", default="1/1", help="I/N: run every Nth test, starting at the Ith")
     ap.add_argument("--report", action="store_true", help="summarize result files instead of running tests")
     ap.add_argument("--optimize", action="store_true", help="build with -Copt-level=2, still with debug assertions")
+    ap.add_argument("--suite", default="ui", help="ui, or ui-fulldeps: programs that use the compiler as a library")
     ap.add_argument("filter", nargs="*")
     a = ap.parse_args()
     if a.report:
         return report([r for f in a.filter for r in json.loads(Path(f).read_text())])
+    UI = SRC_BASE = UI.parent / a.suite
     if a.optimize:
         OUT = ROOT / "target/ui-opt"
         EXTRA = ["-Copt-level=2", "-Cdebug-assertions=on"]

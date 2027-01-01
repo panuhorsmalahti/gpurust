@@ -45,20 +45,27 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
     let starts = code.func_offsets();
     let ends = starts.iter().skip(1).copied().chain([code.bytes.len() as u32]);
     let mut relocs = code.relocs.iter().peekable();
-    let mut text = vec![];
+    let (mut text, mut shared) = (vec![], None);
     for (i, (&start, end)) in starts.iter().zip(ends).enumerate() {
-        if split || i == 0 {
-            secs.push(Section { name: ".text".into(), flags: TEXT | comdat, align: 16, ..Default::default() });
-        }
-        let index = secs.len() as i16;
-        let s = secs.last_mut().unwrap();
+        let custom = m.func_section[i].clone();
+        let index = match shared {
+            Some(s) if custom.is_none() => s,
+            _ => {
+                if !split && custom.is_none() {
+                    shared = Some(secs.len());
+                }
+                secs.push(Section { name: custom.unwrap_or(".text".into()), flags: TEXT | comdat, align: 16, ..Default::default() });
+                secs.len() - 1
+            }
+        };
+        let s = &mut secs[index];
         let align = m.func_align[i].max(16);
         s.align = s.align.max(align);
         let at = s.bytes.len().next_multiple_of(align as usize);
         s.bytes.resize(at, 0xCC);
         s.bytes.extend_from_slice(&code.bytes[start as usize..end as usize]);
-        defs[m.func_syms[i] as usize] = Some((index, at as u32, true));
-        text.push((index as usize - 1, at as u32));
+        defs[m.func_syms[i] as usize] = Some((index as i16 + 1, at as u32, true));
+        text.push((index, at as u32));
         // Relocations are ordered by offset, like the functions.
         while let Some(r) = relocs.next_if(|r| r.off < end) {
             s.relocs.push((at as u32 + r.off - start, Symbol(r.sym), if r.kind == REL_SECREL { SECREL } else { REL32 }));
@@ -94,7 +101,7 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
         let name = d.section.clone().unwrap_or(if m.syms[d.sym as usize].tls { ".tls$" } else if d.writable { ".data" } else { ".rdata" }.into());
         let writable = d.writable || m.syms[d.sym as usize].tls;
         let linkage = m.syms[d.sym as usize].linkage;
-        let own = split && d.section.is_none() && (!d.relocs.is_empty() || linkage != Linkage::Local);
+        let own = split && d.section.is_none() && !d.retain && (!d.relocs.is_empty() || linkage != Linkage::Local);
         let i = *by_name.entry((name.clone(), writable, own.then_some(d.sym))).or_insert_with(|| {
             let flags = if writable { DATA } else { RDATA } | if own { COMDAT } else { 0 };
             secs.push(Section { name, flags, align: 1, ..Default::default() });

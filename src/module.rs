@@ -46,6 +46,8 @@ pub struct Data {
     pub align: u32,
     pub writable: bool,
     pub section: Option<String>,
+    /// The linker must keep it even if nothing refers to it.
+    pub retain: bool,
     /// (offset, target symbol); the addend is already stored in `bytes`.
     pub relocs: Vec<(u32, u32)>,
 }
@@ -57,6 +59,12 @@ pub struct Module {
     pub unit: String,
     /// Linux (ELF, System V) rather than Windows (COFF, Win64).
     pub linux: bool,
+    /// The compiler, as noted in ELF objects.
+    pub producer: String,
+    /// Linux: whether to give every function a section of its own, and which tables to add.
+    pub function_sections: bool,
+    pub unwind_tables: bool,
+    pub stack_sizes: bool,
     pub ops: Vec<Op>,
     pub locals: Vec<Local>,
     pub funcs: Vec<Func>,
@@ -64,6 +72,8 @@ pub struct Module {
     pub func_syms: Vec<u32>,
     /// Requested alignment of each function, parallel to `funcs`.
     pub func_align: Vec<u32>,
+    /// Requested section of each function, parallel to `funcs`.
+    pub func_section: Vec<Option<String>>,
     /// Which functions to merge into their callers, parallel to `funcs`.
     pub inline: Vec<Inline>,
     /// Where each statement starts: first record, and the scope of its slots.

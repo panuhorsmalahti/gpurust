@@ -49,7 +49,7 @@ use rustc_data_structures::unord::UnordSet;
 use rustc_middle::dep_graph::IncrCompSession;
 use rustc_middle::ty::TyCtxt;
 use rustc_session::{CodegenBackendInit, EarlySession, Session};
-use rustc_session::config::{CFGuard, CFProtection, InstrumentMcount, LtoCli, PrintRequest};
+use rustc_session::config::{CFGuard, CFProtection, DebugInfoCompression, InstrumentMcount, LtoCli, PrintRequest};
 use rustc_session::output::OutputType;
 use rustc_span::{Symbol, sym};
 use rustc_target::spec::{Arch, Os, Target};
@@ -144,6 +144,14 @@ impl CodegenBackend for GpuBackend {
             if on {
                 tcx.dcx().warn(format!("rustc_codegen_gpu does not support `{option}` yet, so it has no effect"));
             }
+        }
+        let compression = match unstable.debuginfo_compression {
+            DebugInfoCompression::None => None,
+            DebugInfoCompression::Zlib => Some("zlib"),
+            DebugInfoCompression::Zstd => Some("zstd"),
+        };
+        if let Some(c) = compression && tcx.sess.target.os == Os::Linux {
+            tcx.dcx().warn(format!("unsupported debuginfo compression algorithm {c} - will fall back to uncompressed debuginfo"));
         }
         gpu::prepare();
         Box::new(rustc_codegen_ssa::base::codegen_crate(GpuDriver, tcx))

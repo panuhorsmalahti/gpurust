@@ -88,6 +88,7 @@ fn lower_cgu(tcx: TyCtxt<'_>, name: Symbol) -> Module {
                 lower_fn(&mut cx, i, link(data.linkage));
                 if let Some(a) = cx.m.func_align.get_mut(at) {
                     *a = align;
+                    cx.m.func_section[at] = tcx.codegen_instance_attrs(i.def).link_section.map(|s| s.as_str().to_owned());
                     if cx.m.inline[at] != Inline::Never {
                         cx.m.inline[at] = match tcx.codegen_instance_attrs(i.def).inline {
                             InlineAttr::Never => Inline::Never,

@@ -20,6 +20,7 @@ EXCLUDED = {
     "pgo-gen": PGO,
     "pgo-gen-lto": PGO,
     "track-pgo-dep-info": PGO,
+    "linker-plugin-lto-fat": "link-time optimization by LLVM",
     "rustdoc/flag-namespaces-from-rustc": "compares the list of LLVM's passes with rustdoc's, which uses LLVM",
 }
 # What the backend says when a test asks for something that only LLVM has.
@@ -72,6 +73,9 @@ def prepare():
     libs = f"{sysroot}/lib/rustlib/{target}/lib"
     ENV = {k.upper() if os.name == "nt" else k: v for k, v in os.environ.items() if not k.startswith(("RUST", "CARGO"))}
     ENV.update(c_compiler())
+    flags = "-nologo" if os.name == "nt" else "-ffunction-sections -fdata-sections -fPIC -m64"
+    if not (RUST / "library").exists():  # some tests build parts of the standard library
+        shutil.copytree(f"{sysroot}/lib/rustlib/src/rust/library", RUST / "library")
     ENV.update(
         LD_LIB_PATH_ENVVAR=PATH,
         HOST_RUSTC_DYLIB_PATH=f"{sysroot}/{'bin' if os.name == 'nt' else 'lib'}",
@@ -84,8 +88,8 @@ def prepare():
         RUSTDOC=f"{sysroot}/bin/rustdoc{EXE}",
         LLVM_COMPONENTS="x86",
         LLVM_BIN_DIR=f"{sysroot}/lib/rustlib/{target}/bin",
-        CC_DEFAULT_FLAGS="-nologo" if os.name == "nt" else "",
-        CXX_DEFAULT_FLAGS="-nologo" if os.name == "nt" else "",
+        CC_DEFAULT_FLAGS=flags,
+        CXX_DEFAULT_FLAGS=flags,
         __BOOTSTRAP_JOBS="2",
     )
     ENV[PATH] = os.pathsep.join(filter(None, [libs, ENV.get(PATH)]))

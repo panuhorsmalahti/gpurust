@@ -18,7 +18,7 @@ pub struct Tables {
     pub lsda: Vec<u8>,
 }
 
-fn uleb(out: &mut Vec<u8>, mut v: u32) {
+pub fn uleb(out: &mut Vec<u8>, mut v: u32) {
     while v >= 0x80 {
         out.push(v as u8 | 0x80);
         v >>= 7;
