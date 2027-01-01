@@ -11,11 +11,12 @@ enum AnswerKind : u32 {
     A_SELF, A_SELF_CTOR,    // `Self`, as a type or a constructor: the number of the item that it is about
     A_TYPE_ONLY,            // <T>::name, where only the type of T tells what it is
     A_LABEL,                // the node of the loop or block
+    A_STATIC,               // 'static
 };
 // rest: how many names at the end of the path need the types of those before them
 struct Answer { u32 kind, value, rest; };
 
-enum BindingKind : u32 { B_NONE, B_LOCAL = 1, B_TYPE = 2, B_CONST = 4, B_LABEL = 8 };
+enum BindingKind : u32 { B_NONE, B_LOCAL = 1, B_TYPE = 2, B_CONST = 4, B_LABEL = 8, B_LIFETIME = 16 };
 // Visible from word `from` to before word `to`. item: the node of the item it is in
 struct Binding { u64 name; u32 kind, mark, from, to, word, item; };
 
@@ -81,6 +82,28 @@ struct Bodies : Resolver {
         for (u32 p = parent[j]; p != NONE; p = parent[p]) if (kind(p) == N_GROUP && at(from(p)) == '{') return to(p);
         return 0;
     }
+    // The < in front of the parameter at word k
+    LX u32 generics_of(u32 k) const {
+        for (u32 inside = 0; k--;) {
+            if (closes(at(k)) && w[k].partner != NONE) k = w[k].partner;
+            else if (angle_ends(k)) inside++;
+            else if (at(k) == '<' && !inside--) return k;
+        }
+        return 1;
+    }
+    // Where the bound or the part of a `where` ends that starts with for<..>, whose < is at `open`
+    LX u32 bound_end(u32 open) const {
+        const u32 b = open > 1 ? at(open - 2) : 0;
+        const bool all = b == K_WHERE || b == ',';
+        u32 none, k = skip_angles(open, none);
+        for (u32 inside = 0; k < n; k = after(k)) {
+            const u32 c = at(k);
+            if (c == '<') inside++;
+            else if (angle_ends(k)) { if (!inside--) break; }
+            else if (!inside && (c == ',' || c == ';' || c == '{' || c == '=' || (c == '+' && !all) || (closes(c) && !invisible(c)))) break;
+        }
+        return k;
+    }
     // The binding that node j makes, if any
     LX Binding binding(u32 j) const {
         Binding b = {0, B_NONE, 0, 0, 0, NONE, NONE};
@@ -110,11 +133,14 @@ struct Bodies : Resolver {
             b.word = to(j) - 1;
             param(j, b);
             if (b.to) b.kind = B_LOCAL;
-        } else if (k == N_GENERIC && at(from(j)) != T_LIFETIME) {
+        } else if (k == N_GENERIC) {
             while (p != NONE && kind(p) == N_GROUP) p = parent[p];
-            if (p == NONE || kind(p) != N_ITEM) return b;
-            b.word = from(j); b.from = from(p); b.to = to(p);
-            b.kind = at(from(j) - 1) == K_CONST ? B_CONST : B_TYPE;
+            if (p == NONE) return b;
+            b.word = from(j);
+            const u32 open = generics_of(b.word);
+            if (at(open - 1) != K_FOR || kind(p) == Y_FN || kind(p) == Y_OBJECT || kind(p) == E_CLOSURE) { b.from = from(p); b.to = to(p); }
+            else { b.from = open; b.to = bound_end(open); }
+            b.kind = at(b.word) == T_LIFETIME ? B_LIFETIME : at(b.word - 1) == K_CONST ? B_CONST : B_TYPE;
         } else if ((k == E_LOOP || k == E_WHILE || k == E_FOR || k == E_BLOCK) && at(from(j)) == T_LIFETIME) {
             b.word = from(j); b.from = from(j); b.to = to(j); b.kind = B_LABEL;
         }
@@ -318,7 +344,13 @@ struct Bodies : Resolver {
     LX Answer answer(u32 j) {
         switch (kind(j)) {
         case E_PATH: case P_PATH: case P_TUPLE_STRUCT: return path_at(from(j), j, S_VALUE);
-        case Y_PATH: case E_STRUCT: case P_STRUCT: return path_at(from(j), j, S_TYPE);
+        case N_LIFETIME: {
+            const u32 i = from(j);
+            if (text(i, "'static")) return {A_STATIC, 0, 0};
+            const u32 b = visible(i, 0, i, j, B_LIFETIME);
+            return b == NONE ? Answer{A_NONE, 0, 0} : Answer{A_PARAM, bindings[b].word, 0};
+        }
+        case Y_PATH: case N_BOUND: case E_STRUCT: case P_STRUCT: return path_at(from(j), j, S_TYPE);
         case P_IDENT: {
             if (constant[j]) return single(from(j), j, S_VALUE, false);
             if (bindings[j].kind == B_NONE) return {A_NONE, 0, 0};

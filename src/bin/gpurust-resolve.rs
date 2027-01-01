@@ -183,12 +183,28 @@ impl Compare {
         let (tree, no_std) = {
             let (resolver, krate) = (tcx.resolver_for_lowering().0.borrow(), tcx.resolver_for_lowering().1.borrow());
             let labels: rustc_data_structures::unord::UnordMap<_, _> = resolver.owners.items().flat_map(|(_, o)| o.label_res_map.items().map(|(a, b)| (*a, *b))).collect();
+            let lifetimes: rustc_data_structures::unord::UnordMap<_, _> = resolver.owners.items().flat_map(|(_, o)| o.lifetimes_res_map.items().map(|(a, b)| (*a, *b))).collect();
+            let params: rustc_data_structures::unord::UnordMap<_, _> = resolver.owners.items().flat_map(|(_, o)| o.node_id_to_def_id.items().map(|(a, b)| (b.to_def_id(), *a))).collect();
+            // The item that has a parameter
+            let around = |id| {
+                let mut of = tcx.parent(id);
+                while matches!(tcx.def_kind(of), DefKind::Closure | DefKind::AnonConst | DefKind::OpaqueTy | DefKind::Field | DefKind::Variant) { of = tcx.parent(of) }
+                owner(of)
+            };
+            let param_name = |id, numbers: &HashMap<_, String>| params.get(&id).and_then(|p| numbers.get(p)).cloned().unwrap_or("?".into());
             let means = |id, numbers: &HashMap<_, String>| {
                 if let Some(to) = labels.get(&id) { return format!("={}", numbers.get(to).map_or("?", |s| s)) }
+                match lifetimes.get(&id) {
+                    Some(rustc_middle::middle::resolve::LifetimeRes::Static) => return "=static+0".into(),
+                    Some(rustc_middle::middle::resolve::LifetimeRes::Param { param, .. }) => {
+                        return format!("={} of {}+0", param_name(param.to_def_id(), numbers), around(param.to_def_id()))
+                    }
+                    _ => {}
+                }
                 let Some(r) = resolver.partial_res_map.get(&id) else { return String::new() };
                 let what = match r.base_res() {
                     Res::Local(id) => numbers.get(&id).cloned().unwrap_or("self".into()),
-                    Res::Def(DefKind::TyParam | DefKind::ConstParam, id) => format!("{} of {}", tcx.item_name(id), owner(tcx.parent(id))),
+                    Res::Def(DefKind::TyParam | DefKind::ConstParam, id) => format!("{} of {}", param_name(id, numbers), around(id)),
                     Res::SelfTyParam { trait_ } => format!("Self of {}", owner(trait_)),
                     Res::SelfTyAlias { alias_to, .. } => format!("Self of {}", owner(alias_to)),
                     Res::SelfCtor(of) => format!("constructor of {}", owner(of)),
@@ -313,19 +329,33 @@ impl Compare {
         // Variables and labels are counted in each item with a tree of its own.
         let mut numbers: HashMap<u32, String> = HashMap::new();
         let tops: BTreeSet<u32> = parsed.1.iter().map(|i| i.start).collect();
-        let mut names: Vec<(u32, u32, u32)> = nodes.iter().enumerate().filter_map(|(j, n)| match n.kind {
-            71 => { let mut w = n.start; while matches!(&word(w + from as u32)[..], "mut" | "ref") { w += 1 } Some((w, w + from as u32, 0)) }
-            12 | 13 | 14 | 17 if word(n.start + from as u32).starts_with('\'') => Some((n.start, n.start + from as u32, j as u32 + 1)),
+        // Whether a parameter is in a `where`: nothing between them can have braces.
+        let in_where = |w: u32| {
+            let mut k = w as usize + from;
+            while k > from {
+                k -= 1;
+                let x = world.words[k];
+                if x.partner < k as u32 { k = x.partner as usize; if world.words[k].code == '{' as u32 { return false } continue }
+                if x.code == '{' as u32 || x.code == ';' as u32 { return false }
+                if token_text(&world.text, &x) == "where" { return true }
+            }
+            false
+        };
+        // Kind of number, place, the word that it is known by, and for labels the node
+        let mut names: Vec<(usize, u32, u32, u32)> = nodes.iter().enumerate().filter_map(|(j, n)| match n.kind {
+            71 => { let mut w = n.start; while matches!(&word(w + from as u32)[..], "mut" | "ref") { w += 1 } Some((0, w, w + from as u32, 0)) }
+            12 | 13 | 14 | 17 if word(n.start + from as u32).starts_with('\'') => Some((0, n.start, n.start + from as u32, j as u32 + 1)),
+            96 => Some((if in_where(n.start) { 2 } else { 1 }, n.start, n.start + from as u32, 0)),
             _ => None,
         }).collect();
         names.sort();
         let mut label: HashMap<u32, u32> = HashMap::new();
         let (mut top, mut k) = (None, 0);
-        for (at, w, node) in names {
-            let t = tops.range(..=at).next_back();
+        for (kind, at, w, node) in names {
+            let t = Some((kind, tops.range(..=at).next_back()));
             if t != top { top = t; k = 0 }
             k += 1;
-            numbers.insert(w, format!("{}#{k}", word(w)));
+            numbers.insert(w, format!("{}#{}{k}", word(w), ["", "p", "w"][kind]));
             if node > 0 { label.insert(node - 1, w); }
         }
         let means = |j: u32| {
@@ -335,10 +365,11 @@ impl Compare {
                 1 if in_body.contains(&a.value) => format!("in a body: {}{}", word((a.value - things) / 2), if (a.value - things) % 2 == 1 { "()" } else { "" }),
                 1 => what(a.value),
                 2 => numbers.get(&a.value).cloned().unwrap_or("self".into()),
-                3 => format!("{} of {}", word(a.value), owner_of.get(&a.value).map_or("?".into(), |o| item_name(item_of[&(nodes[*o as usize].start + from as u32)]))),
+                3 => format!("{} of {}", numbers[&a.value], owner_of.get(&a.value).map_or("?".into(), |o| item_name(item_of[&(nodes[*o as usize].start + from as u32)]))),
                 4 => format!("Self of {}", item_name(&r.items[a.value as usize])),
                 5 => format!("constructor of {}", item_name(&r.items[a.value as usize])),
                 6 => "type".into(),
+                8 => "static".into(),
                 _ => return format!("={}", numbers[&label[&a.value]]),
             };
             format!("={what_is}+{}", a.rest)

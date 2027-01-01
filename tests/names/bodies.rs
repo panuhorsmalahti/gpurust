@@ -1,4 +1,5 @@
 // What names in bodies stand for. tests/names.sh compares each of them with rustc.
+#![feature(closure_lifetime_binder)]
 #![allow(dead_code, unused, non_upper_case_globals, non_camel_case_types, non_local_definitions)]
 use std::{str, u8};
 const LIMIT: i32 = 3;
@@ -111,4 +112,21 @@ fn hygiene() -> i32 {
     let [d, e] = [3, 4];
     a + b + c + x + both!(d, e)
 }
+// Lifetimes and bounds
+struct Text<'a, 'b: 'a, T: ?Sized + 'a = str> { a: &'a T, b: &'b T, c: &'static str }
+trait Reads<'a> { type Out<'b> where Self: 'b; fn read<'c>(&'c self, x: &'a u8) -> Self::Out<'c>; }
+impl<'a, 'b, T: Clone> Reads<'a> for Text<'a, 'b, T> { type Out<'x> = &'x T where Self: 'x; fn read<'c>(&'c self, x: &'a u8) -> &'c T { let y: &'c T = self.a; y } }
+fn binders<'a, T: for<'x> Fn(&'x u8) -> &'x u8 + Copy, U>(t: T, u: &'a U) -> impl Fn(&'a u8) + use<'a, T, U>
+where for<'x> &'x U: Clone + PartialEq<&'x U>, U: std::fmt::Debug + for<'y> Reads<'y>, 'a: 'a, for<'z> T: Fn(&'z u8) -> &'z u8,
+{
+    let f: for<'x, 'y> fn(&'x u8, &'y u8) -> &'x u8 = |x, _| x;
+    let d: &dyn for<'x> Fn(&'x u8) -> Option<&'x u8> = &|x| Some(x);
+    let c = for<'x> |x: &'x u8| -> &'x u8 { x };
+    let b: Box<dyn Iterator<Item = &'a u8> + Send + 'a>;
+    fn inner<'a>(x: &'a u8) -> &'a u8 { x }
+    |_| ()
+}
+macro_rules! traits { ($t:ty, $($l:lifetime)*) => { impl<$($l)*> Clone for Life<$($l)*> where $t: Copy { fn clone(&self) -> Self { loop {} } } }; }
+struct Life<'a>(&'a u8);
+traits!(u8, 'a);
 fn main() { shadows(1, (2, 3)); hygiene(); }

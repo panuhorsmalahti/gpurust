@@ -121,9 +121,9 @@ impl std::fmt::Display for Branch {
 }
 
 /// Collects nodes with what they cover, or as one Branch per item that is not inside of others' code, if `deep`.
-/// numbers: the variables and labels, by their order in the item. means: what the path of a node stands for
+/// numbers: the variables and labels, by their order in the item, and its parameters, where those in `where` have their own numbers. means: what the path of a node stands for
 #[derive(Default)]
-struct Nodes<'a> { base: u32, out: Tree, deep: bool, open: Vec<Vec<Branch>>, body: u32, items: Vec<Branch>, numbers: HashMap<NodeId, String>, count: usize, means: Option<&'a Means<'a>> }
+struct Nodes<'a> { base: u32, out: Tree, deep: bool, open: Vec<Vec<Branch>>, body: u32, items: Vec<Branch>, numbers: HashMap<NodeId, String>, count: [usize; 3], in_where: bool, means: Option<&'a Means<'a>> }
 type Means<'a> = dyn Fn(NodeId, &HashMap<NodeId, String>) -> String + 'a;
 
 /// What a literal is, or the result of macros that are built into rustc and do not format anything: mostly literals, too
@@ -145,7 +145,8 @@ fn path_of(q: &Option<Box<rustc_ast::QSelf>>, p: &rustc_ast::Path) -> String { p
 
 impl Nodes<'_> {
     fn meaning(&self, id: NodeId) -> String { self.means.map_or(String::new(), |m| m(id, &self.numbers)) }
-    fn number(&mut self, id: NodeId, name: &str) { self.count += 1; self.numbers.insert(id, format!("{name}#{}", self.count)); }
+    fn number(&mut self, id: NodeId, name: &str) { self.numbered(id, name, 0) }
+    fn numbered(&mut self, id: NodeId, name: &str, kind: usize) { self.count[kind] += 1; self.numbers.insert(id, format!("{name}#{}{}", ["", "p", "w"][kind], self.count[kind])); }
     fn add(&mut self, kind: u32, span: rustc_span::Span, name: String, walk: impl FnOnce(&mut Self)) {
         if !self.deep { self.out.push((kind, span.lo().0 - self.base, span.hi().0 - self.base)); return walk(self) }
         self.open.push(vec![]);
@@ -222,6 +223,7 @@ impl<'a> rustc_ast::visit::Visitor<'a> for Nodes<'_> {
         self.add(93, p.span, String::new(), |s| {
             // Types that are not written
             if p.is_self() {
+                if let rustc_ast::TyKind::Ref(Some(l), t, _) | rustc_ast::TyKind::PinnedRef(Some(l), t, _) = &p.ty.kind && t.kind.is_implicit_self() { s.visit_lifetime(l, rustc_ast::visit::LifetimeCtxt::Ref) }
                 if p.ty.span.lo() > p.pat.span.lo() && !p.ty.kind.is_implicit_self() && p.ty.span.lo() >= p.pat.span.hi() { s.visit_ty(&p.ty) }
                 return
             }
@@ -231,7 +233,10 @@ impl<'a> rustc_ast::visit::Visitor<'a> for Nodes<'_> {
     }
     fn visit_field_def(&mut self, f: &'a rustc_ast::FieldDef) { self.add(94, f.span, String::new(), |s| rustc_ast::visit::walk_field_def(s, f)) }
     fn visit_variant(&mut self, v: &'a rustc_ast::Variant) { self.add(95, v.span, String::new(), |s| rustc_ast::visit::walk_variant(s, v)) }
-    fn visit_generic_param(&mut self, p: &'a rustc_ast::GenericParam) { self.add(96, p.ident.span, p.ident.name.to_string(), |s| rustc_ast::visit::walk_generic_param(s, p)) }
+    fn visit_where_predicate(&mut self, p: &'a rustc_ast::WherePredicate) { let x = std::mem::replace(&mut self.in_where, true); rustc_ast::visit::walk_where_predicate(self, p); self.in_where = x }
+    fn visit_generic_param(&mut self, p: &'a rustc_ast::GenericParam) {
+        self.numbered(p.id, p.ident.as_str(), if self.in_where { 2 } else { 1 });
+        self.add(96, p.ident.span, p.ident.name.to_string(), |s| rustc_ast::visit::walk_generic_param(s, p)) }
     fn visit_item(&mut self, i: &'a rustc_ast::Item) { self.item(i.span, |s| rustc_ast::visit::walk_item(s, i)) }
     fn visit_foreign_item(&mut self, i: &'a rustc_ast::ForeignItem) { self.item(i.span, |s| rustc_ast::visit::walk_item(s, i)) }
     fn visit_assoc_item(&mut self, i: &'a rustc_ast::AssocItem, c: rustc_ast::visit::AssocCtxt) { self.item(i.span, |s| rustc_ast::visit::walk_assoc_item(s, i, c)) }
@@ -239,6 +244,8 @@ impl<'a> rustc_ast::visit::Visitor<'a> for Nodes<'_> {
         if let rustc_ast::StmtKind::MacCall(m) = &s.kind { self.add(98, m.mac.span(), String::new(), |_| ()) }
         rustc_ast::visit::walk_stmt(self, s)
     }
+    fn visit_trait_ref(&mut self, t: &'a rustc_ast::TraitRef) { self.add(101, t.path.span, path(&t.path, 0) + &self.meaning(t.ref_id), |s| rustc_ast::visit::walk_trait_ref(s, t)) }
+    fn visit_lifetime(&mut self, l: &'a rustc_ast::Lifetime, _: rustc_ast::visit::LifetimeCtxt) { self.add(102, l.ident.span, l.ident.name.to_string() + &self.meaning(l.id), |_| ()) }
     fn visit_use_tree(&mut self, u: &'a rustc_ast::UseTree) {
         use rustc_ast::UseTreeKind as K;
         let hi = match &u.kind { K::Simple(Some(name)) => name.span, K::Simple(None) => u.prefix.span, K::Nested { span, .. } | K::Glob(span) => *span };
@@ -279,7 +286,7 @@ impl Builder<'_> {
             let n = self.syntax.nodes[k as usize];
             if n.kind == 100 { out.extend(self.group(n.first as usize)); continue }
             let mut inside = self.inside(n.first, k);
-            let means = if matches!(n.kind, 27 | 29 | 30 | 33 | 57 | 71 | 72 | 73 | 75) { (self.means)(k) } else { String::new() };
+            let means = if matches!(n.kind, 27 | 29 | 30 | 33 | 57 | 71 | 72 | 73 | 75 | 101 | 102) { (self.means)(k) } else { String::new() };
             k = n.first;
             let name = match n.kind {
                 8 => LITERAL.into(),
@@ -289,9 +296,10 @@ impl Builder<'_> {
                 40 => LITERAL.into(),
                 23 if self.words[n.end as usize - 1].code == '.' as u32 => format!("23 {}", self.word(n.end).split('.').next().unwrap()),
                 23 => format!("23 {}", self.word(n.end - 1).rsplit('.').next().unwrap()),
-                27 | 57 | 72 | 73 | 75 => { let p = self.path(n.start, n.end) + &means; if p.is_empty() { n.kind.to_string() } else { format!("{} {p}", n.kind) } }
+                27 | 57 | 72 | 73 | 75 | 101 => { let p = self.path(n.start, n.end) + &means; if p.is_empty() { n.kind.to_string() } else { format!("{} {p}", n.kind) } }
                 71 => { let mut w = n.start; while matches!(&self.text.bytes[self.words[w as usize].start as usize..self.words[w as usize].end as usize], b"mut" | b"ref") { w += 1 } format!("71 {}{means}", self.word(w)) }
                 29 | 30 | 33 if !means.is_empty() => format!("{} {means}", n.kind),
+                102 => format!("102 {}{means}", self.word(n.start)),
                 96 => format!("96 {}", self.word(n.start)),
                 _ => n.kind.to_string(),
             };

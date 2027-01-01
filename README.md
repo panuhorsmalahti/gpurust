@@ -163,8 +163,8 @@ flowchart LR
 - [x] [Parsing](architecture.md#62-parsing) what is inside of items on the GPU, into the same syntax tree as rustc's
 - [x] [Expanding `macro_rules!` calls](architecture.md#63-macro-expansion-and-name-resolution) on the GPU, following paths and imports to the macros of this and other crates, and with `panic!`, `assert!` and others that are built into rustc
 - [x] [Resolving imports](architecture.md#63-macro-expansion-and-name-resolution) on the GPU: what every name in every module is, in every round of the expansion, with the same results as rustc for 96 crates
-- [x] [Resolving paths, variables and labels](architecture.md#63-macro-expansion-and-name-resolution) in code on the GPU, with the hygiene of macros and the same results as rustc for 96 crates
-- [ ] Finding all syntax errors, lifetimes, and proc macros on the GPU
+- [x] [Resolving paths, variables, labels and lifetimes](architecture.md#63-macro-expansion-and-name-resolution) in code on the GPU, with the hygiene of macros and the same results as rustc for 96 crates
+- [ ] Finding all syntax errors, and proc macros on the GPU
 - [ ] Type checking and borrow checking on the GPU
 - [ ] macOS on Apple Silicon, using Metal
 

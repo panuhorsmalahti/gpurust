@@ -22,6 +22,8 @@ enum NodeKind : u32 {
     // Others
     N_BLOCK = 90, N_LOCAL, N_ARM, N_PARAM, N_FIELD, N_VARIANT, N_GENERIC, N_ITEM, N_MACRO_STATEMENT, N_USE,
     N_GROUP, // what is in the brackets that start at word `start`
+    N_BOUND, // the path of a trait
+    N_LIFETIME, // where it is used
 };
 // What is in brackets
 enum Inside : u32 {
@@ -33,6 +35,7 @@ enum Inside : u32 {
     IN_FORMAT, // arguments of format_args!
     IN_MADE_EXPR, IN_MADE_TYPE, IN_MADE_PAT, IN_MADE_STATEMENTS, // what a macro call became, where such a thing is expected
     IN_MADE_PATH, // $p:path, and $t:ty where a path has to be
+    IN_TRAIT,     // $t:ty or what a macro call became, where a trait has to be
 };
 // Words, and the first node inside of this one. So the nodes from there up to this one are its tree. `end` is the word
 // after it, except for x.0 in x.0.1, which ends in the middle of word `end`. For N_GROUP, `end` is what is inside, and `first` the number of the group, which has its own nodes.
@@ -81,6 +84,7 @@ struct Parser : Outline {
         last_kind = kind;
     }
     LX void done(u32 kind, u32 from, u32 first) { node(kind, from, end(), first); }
+    LX bool lifetime() { if (!is(T_LIFETIME)) return false; i++; done(N_LIFETIME, i - 1, node_count); return true; }
     // Steps over the brackets at i.
     LX void group(u32 inside) {
         if (!opens(c()) || w[i].partner == NONE) { fail(); return; }
@@ -243,7 +247,7 @@ struct Parser : Outline {
             expect('<');
             while (!bad && !is('>')) {
                 skip_attributes();
-                if (is(T_LIFETIME)) i++;
+                if (lifetime()) {}
                 else if (value(i)) { RUN(R_VALUE, 0); }
                 else {
                     // name = type, name: bounds, or name<..> with either
@@ -295,8 +299,8 @@ struct Parser : Outline {
         switch (f.line) {
         case 0:
             while (starts_bound()) {
-                if (is(T_LIFETIME)) i++;
-                else if (is(K_USE)) { i++; expect('<'); while (!bad && !is('>')) { if (is(T_LIFETIME) || path_name(c())) i++; else fail(); if (!eat(',')) break; } expect('>'); }
+                if (lifetime()) {}
+                else if (is(K_USE)) { i++; expect('<'); while (!bad && !is('>')) { if (lifetime()) {} else if (path_name(c())) i++; else fail(); if (!eat(',')) break; } expect('>'); }
                 else if (is('(')) group(IN_BOUND);
                 else {
                     if (is(K_FOR)) { i++; RUN(R_GENERICS, 0); }
@@ -306,7 +310,9 @@ struct Parser : Outline {
                     if (is(K_ASYNC)) i++;
                     if (is('?') || is('!')) i++;
                     if (is(K_FOR)) { i++; RUN(R_GENERICS, 0); }
+                    f.k = i; f.x = node_count;
                     RUN(R_PATH, 1);
+                    done(N_BOUND, f.k, f.x);
                 }
                 if (bad || f.flags || !is('+') || two(i, '+', '=')) break;
                 i++;
@@ -362,7 +368,7 @@ struct Parser : Outline {
         if (!eat(K_WHERE)) return;
         while (!bad) {
             skip_attributes();
-            if (is(T_LIFETIME)) { i++; expect(':'); bounds(); }
+            if (lifetime()) { expect(':'); bounds(); }
             else if (is('{') || is(';') || is('=') || is(T_END) || closes(c())) return;
             else { if (is(K_FOR) && at(i + 1) == '<') { i++; generics(); } type(true); expect(':'); bounds(); }
             if (!eat(',')) return;
@@ -381,7 +387,7 @@ struct Parser : Outline {
             else if (f.k == '!') { i++; done(Y_NEVER, f.from, f.first); }
             else if (f.k == '*') { i++; if (!eat(K_CONST)) expect(K_MUT); RUN(R_TYPE, 0); done(Y_POINTER, f.from, f.first); }
             else if (f.k == '[') group(IN_TYPE_ARRAY);
-            else if (f.k == '&') { i++; if (is(T_LIFETIME)) i++; eat(K_MUT); RUN(R_TYPE, 0); done(Y_REF, f.from, f.first); }
+            else if (f.k == '&') { i++; lifetime(); eat(K_MUT); RUN(R_TYPE, 0); done(Y_REF, f.from, f.first); }
             else if (f.k == K_UNDERSCORE) { i++; done(Y_INFER, f.from, f.first); }
             else if (f.k == K_IMPL) { i++; RUN(R_BOUNDS, !f.flags); if (!f.flags && is('+')) fail(); done(Y_IMPL, f.from, f.first); }
             else if (f.k == K_DYN) {
@@ -404,10 +410,12 @@ struct Parser : Outline {
                     if (two(i, '-', '>')) { i += 2; RUN(R_TYPE, 0); }
                     done(Y_FN, f.from, f.first);
                 } else {
+                    f.k = f.k == K_FOR; f.x = i; f.flags |= node_count << 1;
                     RUN(R_PATH, 1);
                     if (is('!') && opens(at(i + 1))) { i++; skip_group(); done(Y_MACRO, f.from, f.first); }
-                    else if (f.k == K_FOR || (f.flags && is('+') && !two(i, '+', '='))) {
-                        if (f.flags && eat('+')) RUN(R_BOUNDS, 0);
+                    else if (f.k || ((f.flags & 1) && is('+') && !two(i, '+', '='))) {
+                        done(N_BOUND, f.x, f.flags >> 1);
+                        if ((f.flags & 1) && eat('+')) RUN(R_BOUNDS, 0);
                         done(Y_OBJECT, f.from, f.first);
                     } else done(Y_PATH, f.from, f.first);
                 }
@@ -867,6 +875,7 @@ struct Parser : Outline {
         if (at(k) == '&') { k++; if (at(k) == T_LIFETIME) k++; if (at(k) == K_PIN) k += 1; }
         if (at(k) == K_MUT || (at(k) == K_CONST && at(k - 1) == K_PIN)) k++;
         if (at(k) == K_SELF && !path_sep(k + 1)) {
+            for (u32 j = i; j < k; j++) if (at(j) == T_LIFETIME) node(N_LIFETIME, j, j + 1, node_count);
             i = k + 1;
             const u32 to = end();
             if (eat(':')) type(true);
@@ -891,6 +900,7 @@ struct Parser : Outline {
         case IN_STATEMENTS: case IN_MADE_STATEMENTS: statements(); return;
         case IN_MADE_EXPR: expr(ANY, 0); eat(';'); return;
         case IN_MADE_TYPE: type(true); return;
+        case IN_TRAIT: type(true); make_trait(); return;
         case IN_MADE_PATH: run_routine(R_PATH, 1); return;
         case IN_MADE_PAT: pattern(); return;
         case IN_ITEMS:
@@ -1002,6 +1012,13 @@ struct Parser : Outline {
         return a == '#' || a == '>' || a == K_CONST || ((a == T_LIFETIME || name(a)) && (b == '>' || b == ',' || b == '=' || (b == ':' && !path_sep(i + 2))));
     }
     // nested: what is in modules and the like is not parsed as items of their own.
+    // The last type is the trait.
+    LX void make_trait() {
+        if (bad || !nodes) return;
+        Node& x = nodes[node_count - 1];
+        if (x.kind == N_GROUP) { x.end = IN_TRAIT; if (groups) groups[group_count - 1].inside = IN_TRAIT; }
+        else if (x.kind == Y_PATH) x.kind = N_BOUND;
+    }
     LX void item_inside(const Item& it, bool nested) {
         const u32 from = it.start, first = node_count, last = it.last + 1;
         if (it.name != NONE) i = it.name + 1;
@@ -1060,7 +1077,7 @@ struct Parser : Outline {
             const u32 k = i;
             type(true);
             // The trait is not a type.
-            if (eat(K_FOR)) { if (k == i - 1) fail(); node_count--; type(true); }
+            if (eat(K_FOR)) { if (k == i - 1) fail(); make_trait(); type(true); }
             where();
             if (nested) group(IN_ITEMS); else i = last;
             break;

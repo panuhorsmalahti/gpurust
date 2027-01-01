@@ -252,7 +252,7 @@ Speed: the GPU is slower so far, with about 390 ms to match and count the 25,736
 
 **What macros became is parsed** by the parser of section 6.2, as one more kind of brackets. What is expected in them depends on the place of the call: an expression, a type, a pattern, statements or items. `m!(..);` and `m! {..}` become any number of statements, as rustc decides that before it expands them. Nodes refer to words instead of bytes, because the same bytes of a macro can become many things.
 
-`tests/names.sh` compares the syntax trees of expanded crates with rustc's: the kinds of all nodes, what is inside of what, and the names in paths, patterns and fields. For the 96 crates of `tests/crates`, all 1,571,368 nodes are the same. Most UI tests that differ need macro features that are missing here, or `reuse`.
+`tests/names.sh` compares the syntax trees of expanded crates with rustc's: the kinds of all nodes, what is inside of what, and the names in paths, patterns and fields. For the 96 crates of `tests/crates`, all 1,630,149 nodes are the same. Most UI tests that differ need macro features that are missing here, or `reuse`.
 
 Speed: the GPU is slower here too, as every level of brackets takes about 1 ms, and macros add levels. `tokio` takes 42 ms, and 10 ms on one core of the CPU.
 
@@ -278,12 +278,12 @@ A lookup follows the glob imports of a module, instead of copying all names into
 **Paths in code** are resolved in `kernels/bodies.h` after the last round. A usual compiler walks through a function and keeps a stack of what is visible. Here, every node of the syntax tree with a path gets its answer on its own:
 
 1. Nodes tell those inside of them who is around them.
-2. Each variable, parameter and label becomes a name and an interval of words where it is visible: a `let` from its end to the end of the block, `if let` in the rest of the condition and the block, and so on. A name in a pattern can also be a constant, so those are looked up first.
+2. Each variable, label and parameter, also of `for<'a>`, becomes a name and an interval of words where it is visible: a `let` from its end to the end of the block, `if let` in the rest of the condition and the block, and so on. A name in a pattern can also be a constant, so those are looked up first.
 3. Each path looks for the interval around it with its first name that starts last. Blocks with items of that name come in between, and then the module follows as for imports. The rest of a path goes through modules, enums and traits. What is left needs types, like `len` in `Vec::len`.
 
 **Hygiene** is a number per word, its mark: which call wrote it, and which mark the word had in the macro. Variables and labels have to have the same mark as their uses. If a name that a macro wrote has no such variable, it is looked up again from the place where the macro is defined, with the mark that it had there.
 
-`tests/names.sh` compares what each path, variable and label stands for with rustc's, as part of the syntax trees. For the 96 crates above, all 623,372 are the same, and all trees of 1,121 of the 1,206 UI tests. Three tests differ only here, because they need hygiene of `macro` instead of `macro_rules!`, parameters in `for<T>`, or an import that rustc warns about.
+`tests/names.sh` compares what each path, variable, label and lifetime stands for with rustc's, including traits in bounds,, as part of the syntax trees. For the 96 crates above, all 679,113 are the same, and all trees of 1,121 of the 1,206 UI tests. Three tests differ only here: two need the hygiene of `macro` instead of `macro_rules!`, and one has an import that rustc warns about.
 
 | All names, paths and imports once | GPU | One core of the CPU |
 |---|---|---|
@@ -292,7 +292,7 @@ A lookup follows the glob imports of a module, instead of copying all names into
 | `rayon` | **14 ms** | 15 ms |
 | `zerocopy` | **40 ms** | 49 ms |
 
-Not done yet: lifetimes, paths in bounds, variables in the text of `format!("{x}")`, evaluating macros that are built into rustc, proc macros (step 3), and hygiene of `macro`.
+Not done yet: variables in the text of `format!("{x}")`, evaluating macros that are built into rustc, proc macros (step 3), and hygiene of `macro`.
 
 Crates that rely heavily on proc macros pay one CPU-GPU round trip per round, so batching matters.
 
