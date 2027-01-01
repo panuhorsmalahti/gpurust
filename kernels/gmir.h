@@ -107,7 +107,7 @@ struct Op {
 // share memory with those of other statements: scope is 1 + the first slot of the statement.
 // Slots for pairs of scalars come in two parts, where the second one is `glued`: in memory, it directly
 // follows the first. `width` is the size of the scalar in a slot, which is all that a register keeps.
-// The optimizer may have chosen a register, `reg`, already.
+// The optimizer may have chosen a register, `reg`, already: 1 to 15, or 16 and up for xmm0 and up.
 struct Local { u32 size, scope, func; u8 log_align, width, glued, reg; };
 
 enum : u32 { REGS_CHOSEN = 0x100 };

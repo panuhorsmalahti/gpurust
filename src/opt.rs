@@ -1337,16 +1337,20 @@ const WIN_SAVED: [u8; 7] = [3, 6, 7, 12, 13, 14, 15];
 const SYSV_SAVED: [u8; 5] = [3, 12, 13, 14, 15];
 const WIN_FREE: [u8; 4] = [8, 9, 10, 11];
 const SYSV_FREE: [u8; 6] = [6, 7, 8, 9, 10, 11];
+/// Vector registers count from 16. Windows functions preserve most of them, which would cost too much.
+const WIN_FLOAT: [u8; 2] = [19, 20];
+const SYSV_FLOAT: [u8; 12] = [19, 20, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31];
 
 /// Which of the other registers, as a bit mask, a record changes.
-fn spoils(o: &Op) -> u16 {
+fn spoils(o: &Op) -> u32 {
     match o.op {
         op::NOP | op::CONST | op::COPY | op::LOAD | op::STORE | op::LEA | op::SYMADDR | op::CMP | op::UN | op::EXT | op::SELECT
         | op::JMP | op::BRZ | op::BRNZ | op::BREQ | op::RETGET | op::RETSET | op::RET | op::TRAP | op::FENCE | op::PAUSE
         | op::SETAL | op::FBIN | op::FCMP | op::FSQRT | op::I2F | op::F2I | op::F2F => 0,
         op::BIN | op::OVF if o.w <= 8 => 0,
         // Those of parameters are in use from the start of the function.
-        op::ARG | op::PARAM => if o.f & (F_STACK | F_FLOAT) != 0 { 0 } else { 1 << o.cc },
+        op::ARG | op::PARAM => if o.f & F_STACK != 0 { 0 } else { 1 << waits_in(o) },
+        op::VEC => if o.w <= 16 { 0 } else { !0 },
         _ => !0,
     }
 }
@@ -1366,6 +1370,24 @@ fn fits(o: &Op, f: Field) -> bool {
     }
 }
 
+/// Register of an argument or parameter.
+fn waits_in(o: &Op) -> u8 { o.cc + 16 * (o.f & F_FLOAT != 0) as u8 }
+
+/// Same as `fits` for vector registers, and whether the record does arithmetic there.
+fn fits_float(o: &Op, f: Field) -> (bool, bool) {
+    if o.f & F_MEM != 0 { return (false, false) }
+    let size = o.w == 4 || o.w == 8;
+    match o.op {
+        op::CONST => (size, false),
+        op::COPY | op::LOAD | op::STORE => (!(o.op != op::COPY && f == Field::A) && (o.c == 4 || o.c == 8), false),
+        op::FBIN | op::FSQRT | op::F2F => (size, true),
+        op::FCMP | op::F2I => (size && f != Field::Dst, true),
+        op::I2F => (f == Field::Dst, true),
+        op::ARG | op::RETSET | op::PARAM | op::RETGET => (size && o.f & F_FLOAT != 0 && o.f & F_STACK == 0, false),
+        _ => (false, false),
+    }
+}
+
 /// Gives registers to the most used variables. Returns what goes into `Func::regs`, or None if the
 /// function is too large to know lifetimes. The frame pass then decides.
 fn assign_registers(b: &mut Body, win: bool) -> Option<u32> {
@@ -1380,6 +1402,8 @@ fn assign_registers(b: &mut Body, win: bool) -> Option<u32> {
         if is_branch(&r.o) && r.o.c as usize <= i { depth[r.o.c as usize] += 1; depth[i + 1] -= 1 }
     }
     let mut ok: Vec<bool> = (0..b.slots.len()).map(|s| life.tracked[s] && scalar(b.slots[s].size)).collect();
+    let mut float = ok.clone();
+    let mut arithmetic = vec![false; b.slots.len()];
     let mut weight = vec![0u32; b.slots.len()];
     // First and last reference, and how many.
     let mut seen = vec![(u32::MAX, 0u32, 0u32); b.slots.len()];
@@ -1391,23 +1415,28 @@ fn assign_registers(b: &mut Body, win: bool) -> Option<u32> {
             let (s, off) = get(&r.o, f);
             let s = s as usize;
             ok[s] &= fits(&r.o, f) && off == 0;
+            let (can, does) = fits_float(&r.o, f);
+            float[s] &= can && off == 0;
+            arithmetic[s] |= does;
             weight[s] = weight[s].saturating_add(1 << (3 * level.min(5)));
             seen[s] = (seen[s].0.min(i as u32), i as u32, seen[s].2 + 1);
         }
     }
     // How many records up to each one spoil a register.
-    let free: &[u8] = if win { &WIN_FREE } else { &SYSV_FREE };
+    let whole = if win { WIN_FREE.len() } else { SYSV_FREE.len() };
+    let free: Vec<u8> = if win { [&WIN_FREE[..], &WIN_FLOAT].concat() } else { [&SYSV_FREE[..], &SYSV_FLOAT].concat() };
     let saved: &[u8] = if win { &WIN_SAVED } else { &SYSV_SAVED };
     let spoiled: Vec<Vec<u32>> = free.iter().map(|r| {
         let mut k = 0;
-        std::iter::once(0).chain(b.recs.iter().map(|x| { k += (spoils(&x.o) >> r & 1) as u32; k })).collect()
+        std::iter::once(0).chain(b.recs.iter().map(|x| { k += spoils(&x.o) >> r & 1; k })).collect()
     }).collect();
 
     let mut list: Vec<usize> = (0..b.slots.len()).filter(|&s| {
         b.slots[s].width = if ok[s] { b.slots[s].size as u8 } else { 0 };
         b.slots[s].reg = 0;
         // What one record passes to the next needs no place at all.
-        ok[s] && seen[s].2 >= 2 && !(seen[s].2 == 2 && seen[s].1 - seen[s].0 == 1)
+        float[s] &= arithmetic[s];
+        float[s] || ok[s] && seen[s].2 >= 2 && !(seen[s].2 == 2 && seen[s].1 - seen[s].0 == 1)
     }).collect();
     list.sort_by_key(|&s| (std::cmp::Reverse(weight[s]), s));
     let mut taken: Vec<Vec<(u32, u32)>> = vec![vec![]; free.len() + saved.len()];
@@ -1421,7 +1450,7 @@ fn assign_registers(b: &mut Body, win: bool) -> Option<u32> {
             }
             _ => continue,
         };
-        if r.o.f & (F_STACK | F_FLOAT) == 0 && let Some(k) = free.iter().position(|x| *x == r.o.cc) { taken[k].push(span) }
+        if r.o.f & F_STACK == 0 && let Some(k) = free.iter().position(|x| *x == waits_in(&r.o)) { taken[k].push(span) }
     }
     let mut used = 0;
     for s in list {
@@ -1435,7 +1464,8 @@ fn assign_registers(b: &mut Body, win: bool) -> Option<u32> {
             let (from, to) = (x.0.div_ceil(2), (x.1 + 1) / 2);
             from >= to || spoiled[r][from as usize] == spoiled[r][to as usize]
         });
-        let choice = (0..free.len()).find(|&r| kept(r) && fits(&taken[r])).or_else(|| (0..saved.len()).find(|&r| {
+        let range = if float[s] { whole..free.len() } else { 0..whole };
+        let choice = range.into_iter().find(|&r| kept(r) && fits(&taken[r])).or_else(|| (0..saved.len()).filter(|_| !float[s]).find(|&r| {
             // Another register must pay for saving and restoring it.
             (r < used || weight[s] >= 4) && fits(&taken[free.len() + r])
         }).map(|r| { used = used.max(r + 1); free.len() + r }));
