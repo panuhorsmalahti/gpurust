@@ -193,6 +193,7 @@ Also implemented, in `kernels/items.h`: **the items of a file**, with their kind
 Also implemented, in `kernels/syntax.h`: **everything inside of items**, which is signatures, types, patterns, statements and expressions, as a flat syntax tree:
 
 - Every pair of brackets is parsed by its own thread. The thread of the brackets around it says what to expect there, like arguments, match arms or fields. So the GPU goes through one level of brackets after the other, first to count the nodes and then to write them.
+- Long lists are split into parts first, at places where an element surely ends, like a `;` in a block. Otherwise everything on a level would wait for the longest one.
 - Inside of a pair, all other pairs are only single steps. What remains is rarely nested deeply: operators, generic arguments, and chains like `if a {} else if b {}`.
 - Threads on a GPU have little space for recursion (and none in Metal), so the parser has none. Its routines are written like functions that call each other, but keep their variables on a small stack of their own. Whatever is nested too deeply for it is left to rustc.
 - A node has a kind, the bytes that it covers, and its first inner node. Inner nodes come before outer ones.
@@ -202,7 +203,7 @@ Also implemented, in `kernels/syntax.h`: **everything inside of items**, which i
 Not done yet:
 
 - **Errors.** Most files with errors are noticed and left to rustc, but not all: 165 files of Rust's test suite are not. Examples are wrong escapes in strings and keywords in the wrong order. Builds need this before they can use the parser.
-- **Speed.** A single thread parses each pair of brackets, so that a long list takes long. The kernels take about 340 ms for the source of rustc (36 MB), twice as long as one core of the CPU.
+- **Speed.** The kernels take about 250 ms for the source of rustc (36 MB), longer than the 180 ms of one core of the CPU. Threads next to each other parse different things, so they mostly wait for each other.
 
 ### 6.3 Macro expansion and name resolution
 

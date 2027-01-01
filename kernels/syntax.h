@@ -27,11 +27,16 @@ enum Inside : u32 {
     IN_ITEM, // not brackets, but the item that starts here
     IN_BLOCK, IN_ARGS, IN_PAREN, IN_ARRAY, IN_INDEX, IN_ARMS, IN_FIELD_VALUES, IN_TYPE_PAREN, IN_TYPE_ARRAY, IN_BOUND,
     IN_PAT_PAREN, IN_PATS, IN_PAT_FIELDS, IN_PARAMS, IN_TYPE_PARAMS, IN_FIELDS, IN_TUPLE_FIELDS, IN_VARIANTS, IN_USE, IN_ITEMS,
+    IN_STATEMENTS, // part of a block
 };
 // Bytes, and the first node inside of this one. So the nodes from there up to this one are its tree. For
 // N_GROUP, `end` is what is inside, and `first` the number of the group, which has its own nodes.
 struct Node { u32 kind, start, end, first; };
-struct Group { u32 open, inside; };
+struct Group { u32 open, inside, from, to; }; // the bracket, and the words to parse
+// Long lists are first split into parts, as the longest one decides how long all others have to wait on the GPU.
+#define LONG 256u         // together with what is inside
+#define LONG_WORDS 192u
+#define PART_WORDS 64u
 
 // Where an expression is
 enum { NO_STRUCT = 1, STATEMENT = 2, CONDITION = 4 /* which can have let */, HAS_LET = 8 };
@@ -44,6 +49,7 @@ enum { ANY, ASSIGN, RANGE, OR, AND, COMPARE, BIT_OR, BIT_XOR, BIT_AND, SHIFT, SU
 struct Parser : Outline {
     const u8* s;
     u32 i;
+    u32 to; // where the group ends
     bool bad;
     u32 last_kind; // of node
     u32 chain[MAX_CHAIN][2], chained; // where each `if` starts that is not complete
@@ -71,10 +77,47 @@ struct Parser : Outline {
     // Steps over the brackets at i.
     LX void group(u32 inside) {
         if (!opens(c()) || w[i].partner == NONE) { fail(); return; }
-        node(N_GROUP, i, inside, group_count);
-        if (groups) groups[group_count] = {i, inside};
+        const u32 to = w[i].partner;
+        if (to - i > LONG_WORDS && (inside == IN_BLOCK || inside == IN_ARRAY || inside == IN_ARGS || inside == IN_ARMS || inside == IN_FIELDS)) inside |= LONG;
+        part(i, inside, i + 1, to);
+        i = to + 1;
+    }
+    LX void part(u32 open, u32 inside, u32 from, u32 to) {
+        node(N_GROUP, open, inside, group_count);
+        if (groups) groups[group_count] = {open, inside, from, to};
         group_count++;
-        i = w[i].partner + 1;
+    }
+    // Whether a part of the list surely ends after word k. `safe`: whether no generic arguments or closure can be open.
+    LX bool ends_part(u32 kind, u32 k, bool& safe) const {
+        const u32 a = at(k), b = at(k + 1);
+        if (a == '<' || a == '|') safe = false;
+        switch (kind) {
+        // Keywords that can only start a statement there. Statements check that the one before is complete.
+        case IN_BLOCK: return a == ';' || (a == '}' && (b == K_LET || b == K_IF || b == K_MATCH || b == K_WHILE || b == K_LOOP || b == K_RETURN));
+        case IN_ARMS:
+            if (two(k, '=', '>')) safe = true;
+            if (a != '}' || b == ',' || !two(w[k].partner - 2, '=', '>')) return a == ',' && (safe || (at(k - 1) == '}' && two(w[k - 1].partner - 2, '=', '>')));
+            return true;
+        case IN_FIELDS: return a == ',' && (b == K_PUB || b == '#' || b == W_DOC || (name(b) && at(k + 2) == ':' && !path_sep(k + 2)));
+        default: return a == ',' && safe;
+        }
+    }
+    // Whether the list could be split
+    LX bool split(const Group& g) {
+        const u32 kind = g.inside & ~LONG;
+        bool safe = true;
+        u32 from = i, parts = kind;
+        if (kind == IN_ARRAY) parts = IN_ARGS;
+        for (; i < g.to; i = after(i)) {
+            if (kind == IN_ARRAY && is(';')) return false;
+            const u32 last = after(i) - 1; // word of a list
+            if (last + 1 < g.to && (!ends_part(kind, last, safe) || last + 1 - from < PART_WORDS)) continue;
+            part(g.open, parts, from, last + 1);
+            from = last + 1;
+            if (kind == IN_BLOCK) parts = IN_STATEMENTS;
+        }
+        if (kind == IN_ARRAY) node(E_ARRAY, w[g.open].start, w[g.to].end, 0);
+        return true;
     }
     LX void skip_group() { if (!opens(c()) || w[i].partner == NONE) fail(); else i = w[i].partner + 1; }
     LX void skip_attributes() { i = attributes(i); }
@@ -89,7 +132,7 @@ struct Parser : Outline {
     LX bool ends_after_attributes() {
         const u32 k = i;
         skip_attributes();
-        if (!closes(c()) && !is(T_END)) return bad;
+        if (i < to) return bad;
         if (i != k) fail();
         return true;
     }
@@ -683,7 +726,7 @@ struct Parser : Outline {
 #undef END
 
     // --- what is in brackets ---
-    LX bool at_end() const { return bad || closes(c()) || c() == T_END; }
+    LX bool at_end() const { return bad || i >= to; }
     LX void statements() {
         while (!at_end()) {
             if (eat(';')) continue;
@@ -715,7 +758,7 @@ struct Parser : Outline {
             i = outer; // operators include the attributes
             whole = expr(ANY, STATEMENT);
             if (eat(';')) continue;
-            if (!whole && !at_end()) fail();
+            if (!whole && (!at_end() || !closes(at(to)))) fail(); // the end can also be that of a part
         }
     }
 
@@ -768,11 +811,12 @@ struct Parser : Outline {
     }
     // Everything in the brackets at `open`, where i is after it.
     LX void contents(u32 inside) {
-        const u32 open = i - 1, from = w[open].start;
+        const u32 open = i - 1, from = w[open].start; // only for whole groups
         u32 count = 0;
         bool comma = true;
         switch (inside) {
         case IN_BLOCK: inner_attributes(); statements(); return;
+        case IN_STATEMENTS: statements(); return;
         case IN_ITEMS:
             while (!at_end()) { Item it; read(i, it); if (it.kind == I_NONE) { inner_attributes(); break; } if (it.kind == I_UNKNOWN) { fail(); break; } item_inside(it, true); }
             return;
@@ -953,8 +997,13 @@ struct Parser : Outline {
             item_inside(it, false);
             return !bad;
         }
-        begin(g.open + 1);
-        contents(g.inside);
-        return !bad && i == w[g.open].partner;
+        begin(g.from);
+        to = g.to;
+        if (g.inside & LONG) {
+            if (split(g)) return !bad;
+            begin(g.from);
+        }
+        contents(g.inside & ~LONG);
+        return !bad && i == to;
     }
 };

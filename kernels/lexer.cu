@@ -219,7 +219,7 @@ extern "C" __global__ void i_items(const Word* words, u32 n, const u32* list, u3
 
 // What is inside of items (syntax.h). Runs twice for every level of brackets: to count, where `nodes` is
 // null, and to write.
-extern "C" __global__ void p_items(const Item* items, u32 n, Group* groups) { const u32 i = self(); if (i < n) groups[i] = {items[i].start, IN_ITEM}; }
+extern "C" __global__ void p_items(const Item* items, u32 n, Group* groups) { const u32 i = self(); if (i < n) groups[i] = {items[i].start, IN_ITEM, items[i].start, NONE}; }
 
 extern "C" __global__ void p_parse(const u8* s, const Word* words, u32 n, const Group* groups, u32 count, u32* node_at, u32* inside_at, u32* bad,
                                    Node* nodes, Group* inside, u32 node_base, u32 group_base) {

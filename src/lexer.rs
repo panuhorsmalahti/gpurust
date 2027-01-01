@@ -117,8 +117,8 @@ pub fn items_cpu(text: &Text, tokens: &[Token], brackets: &Brackets) -> (Vec<Wor
 pub fn syntax_cpu(text: &Text, words: &[Word], items: &[Item]) -> Syntax {
     let room = 8 * words.len() + 16;
     let (mut nodes, mut bad) = (Vec::with_capacity(room), vec![0; words.len()]);
-    // Every pair of brackets is in at most one group.
-    let (mut groups, mut count) = (Vec::with_capacity(words.len() + items.len()), 0);
+    // Every pair of brackets is in at most one group, and in parts of at least 64 words.
+    let (mut groups, mut count) = (Vec::with_capacity(2 * words.len() + items.len()), 0);
     unsafe {
         let n = cpu_syntax(text.bytes.as_ptr(), words.as_ptr(), words.len() as u32, items.as_ptr(), items.len() as u32, nodes.as_mut_ptr(), room as u32, bad.as_mut_ptr(),
             groups.as_mut_ptr(), &mut count);
@@ -230,7 +230,7 @@ impl GpuLexer {
 
         // What is inside of items, one level of brackets after the other
         let bad_syntax = g.zeros(words)?;
-        let (mut group, mut count) = (g.alloc(8 * items)?, items);
+        let (mut group, mut count) = (g.alloc(16 * items)?, items);
         g.run("p_items", items, &[item, items as u64, group])?;
         let (mut levels, mut node_base, mut group_base) = (vec![], 0, 0);
         while count > 0 {
@@ -242,7 +242,7 @@ impl GpuLexer {
             g.scan(group_at, count + 1, sums + 4)?;
             let found = g.download::<u32>(sums, 2)?;
             let (nodes, inside) = (found[0] as usize, found[1] as usize);
-            let (node, later) = (g.alloc(size_of::<Node>() * nodes)?, g.alloc(8 * inside)?);
+            let (node, later) = (g.alloc(size_of::<Node>() * nodes)?, g.alloc(16 * inside)?);
             parse([node, later, node_base, group_base + count as u64])?;
             levels.push((node, nodes, node_at, count, node_base as u32));
             node_base += nodes as u64;

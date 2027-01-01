@@ -61,7 +61,7 @@ extern "C" u32 cpu_items(const Word* words, u32 n, Item* items) {
 extern "C" u32 cpu_syntax(const u8* s, const Word* words, u32 n, const Item* items, u32 item_count, Node* nodes, u32 room, u32* bad,
                           u32* group_nodes, u32* group_total) {
     std::vector<Group> now, later;
-    for (u32 i = 0; i < item_count; i++) now.push_back({items[i].start, IN_ITEM});
+    for (u32 i = 0; i < item_count; i++) now.push_back({items[i].start, IN_ITEM, items[i].start, NONE});
     u32 count = 0, before = 0; // groups of earlier levels
     while (!now.empty()) {
         later.clear();
