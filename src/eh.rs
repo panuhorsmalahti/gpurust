@@ -112,6 +112,10 @@ pub fn tables(m: &Module, code: &Code) -> Tables {
         }
         // Every function starts with `push rbp` (1 byte) and `mov rbp, rsp` (3 bytes).
         f.extend_from_slice(&[0x41, 0x0e, 16, 0x86, 2, 0x43, 0x0d, 6]);
+        // Then it saves the registers that it uses, right below rbp.
+        for i in 0..code.funcs[i].regs as u8 {
+            f.extend_from_slice(&[0x80 | [3, 12, 13, 14, 15][i as usize], 3 + i]);
+        }
         close(f, at);
     }
     t

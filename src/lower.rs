@@ -482,6 +482,8 @@ pub struct Raw<'a, 'tcx> {
     callee_conv: Conv,
     /// Set for a tail call: the size of the argument area it can use. Cleared if that is too small.
     tail_area: Option<u32>,
+    /// The statement that new slots belong to, or 0 for those that outlive statements.
+    scope: u32,
 }
 
 impl<'a, 'tcx> Raw<'a, 'tcx> {
@@ -490,6 +492,7 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
         cx.m.funcs.push(Func {
             op_start: cx.m.ops.len() as u32,
             local_start: cx.m.locals.len() as u32,
+            win: !cx.m.linux as u32,
             ..Default::default()
         });
         cx.m.func_syms.push(sym);
@@ -497,7 +500,7 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
         cx.m.funclets.push(u32::MAX);
         let first_call = cx.m.calls.len();
         let conv = if cx.m.linux { Conv::SysV } else { Conv::Win64 };
-        let mut r = Raw { cx, fidx, labels: vec![], first_call, pad: None, conv, callee_conv: conv, tail_area: None };
+        let mut r = Raw { cx, fidx, labels: vec![], first_call, pad: None, conv, callee_conv: conv, tail_area: None, scope: 0 };
         r.op(Op { op: op::FUNC, c: fidx as u32, a: u32::MAX, ..Default::default() });
         r
     }
@@ -524,6 +527,33 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
                 o.f |= if i < funclet { F_RSP } else { F_RBX };
             }
         }
+        for &l in &self.labels {
+            if l != u32::MAX && let Some(o) = m.ops.get_mut(l as usize) {
+                o.f |= F_TARGET;
+            }
+        }
+        let (f, aligned) = (self.fidx as u32, m.locals[m.funcs[self.fidx].local_start as usize..].iter().any(|l| l.align > 16));
+        let mut foreign = false;
+        for (i, o) in m.ops.iter_mut().enumerate().skip(start) {
+            match o.op {
+                op::RET => o.c = f,
+                op::TAIL => o.b = f,
+                op::SAVE => foreign = true,
+                _ => {}
+            }
+            if i >= m.funclets[self.fidx] as usize {
+                o.f |= F_MEM;
+            }
+        }
+        // Variables stay in memory where registers would be in the way: of calls to functions that
+        // preserve fewer, of incoming arguments, and of exceptions that Windows stops here.
+        let reserved = m.funcs[self.fidx].reserved != 0;
+        m.funcs[self.fidx].regs = match (m.linux, self.conv) {
+            _ if aligned || foreign || reserved => 0,
+            (true, _) => 5,
+            (false, Conv::SysV) => 0,
+            (false, _) => 7,
+        };
         for c in &mut m.calls[self.first_call..] {
             if c.pad != u32::MAX {
                 c.pad = self.labels[c.pad as usize];
@@ -552,7 +582,7 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
         let Ok(size) = u32::try_from(size) else {
             self.cx.tcx.dcx().fatal("rustc_codegen_gpu: stack slot larger than 4 GiB")
         };
-        self.cx.m.locals.push(gmir::Local { size, align: align as u32 });
+        self.cx.m.locals.push(gmir::Local { size, align: align as u32, scope: self.scope });
         self.cx.m.locals.len() as u32 - 1
     }
     fn tmp(&mut self, size: u64) -> S {
@@ -1944,7 +1974,9 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         if let Some(e) = self.exc {
             return e;
         }
+        let scope = std::mem::take(&mut self.r.scope);
         let e = self.tmp(8);
+        self.r.scope = scope;
         self.exc = Some(e);
         e
     }
@@ -2032,11 +2064,13 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         let l = self.block(bb);
         self.place_label(l);
         for s in &data.statements {
+            self.r.scope += 1;
             self.span = s.source_info.span;
             self.mark_line(s.source_info);
             self.statement(s);
         }
         let t = &data.terminator;
+        self.r.scope += 1;
         self.span = t.source_info.span;
         self.mark_line(t.source_info);
         self.r.pad = t.unwind().and_then(|u| self.pad_for(*u));
@@ -2048,6 +2082,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
     fn landing_pads(&mut self, funclet: u32) {
         for (u, _, l) in std::mem::take(&mut self.pads) {
             self.place_label(l);
+            self.r.scope += 1;
             match u {
                 UnwindAction::Cleanup(bb) => {
                     let l = self.block(bb);

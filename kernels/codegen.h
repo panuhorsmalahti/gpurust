@@ -3,7 +3,7 @@
 #pragma once
 #include "gmir.h"
 
-enum Reg { RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11 };
+enum Reg { RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15 };
 
 // With p == nullptr this only measures. Both passes therefore run identical logic.
 struct Enc {
@@ -138,7 +138,117 @@ HD void bin_regs(Enc& e, u32 k, u32 w, bool sg) {
     }
 }
 
-struct Frame { const u32* off; const Func* funcs; const u32* op_off; };
+// Registers that functions preserve for their callers, and that can therefore hold variables.
+enum { MAX_REGS = 7, SAVE_AREA = 64 };
+HD u32 saved_reg(bool win, u32 i) {
+    if (win) return i == 0 ? RBX : i == 1 ? RSI : i == 2 ? RDI : R12 + (i - 3);
+    return i == 0 ? (u32)RBX : R12 + (i - 1);
+}
+
+// off: where each slot is, relative to the base register; a positive value in a frame based on rbp
+// is a register number instead. uses: number of references to each slot, or NOT_PLAIN.
+struct Frame { const u32* off; const Func* funcs; const u32* op_off; const u32* uses; };
+enum : u32 { NOT_PLAIN = 0x80000000u };
+
+// --- which slots a record refers to ---
+
+// `plain` references read or write a whole integer register of w bytes. Anything else, like taking
+// the address, keeps the slot in memory.
+struct Ref { u32 slot, off, w; bool write, plain; };
+
+HD bool one_reg(u32 w) { return w == 1 || w == 2 || w == 4 || w == 8; }
+
+// Reference number i of a record, or false after the last.
+HD bool slot_ref(const Op& o, u32 i, Ref& r) {
+    const Ref dst = {o.dst, o.doff, o.w, true, one_reg(o.w)};
+    const Ref a = {o.a, o.aoff, o.w, false, one_reg(o.w)};
+    const Ref b = {o.b, o.boff, o.w, false, one_reg(o.w)};
+    const Ref none = {0, 0, 0, false, false};
+#define WITH(ref, width) (r = ref, r.w = (width), r.plain = one_reg(r.w), true)
+#define MEMORY(ref) (r = ref, r.plain = false, true)
+    switch (o.op) {
+    case OP_NOP: case OP_FUNC: case OP_RET: case OP_CALL: case OP_JMP: case OP_TRAP: case OP_FENCE: case OP_PAUSE:
+    case OP_SETAL: case OP_FUNCLET: case OP_FUNCRET: case OP_THUNK:
+        r = none;
+        return false;
+    case OP_CONST: return i == 0 && WITH(dst, o.w);
+    case OP_COPY: return i == 0 ? WITH(a, o.c) : i == 1 && WITH(dst, o.c);
+    case OP_LOAD: return i == 0 ? WITH(a, 8) : i == 1 && WITH(dst, o.c);
+    case OP_STORE: return i == 0 ? WITH(a, 8) : i == 1 && WITH(b, o.c);
+    case OP_LEA:
+        if (o.f & F_STACK) return i == 0 && WITH(dst, 8);
+        return i == 0 ? MEMORY(a) : i == 1 && WITH(dst, 8);
+    case OP_SYMADDR:
+        if (o.cc == S_SECREL) return i == 0 ? WITH(a, 4) : i == 1 && WITH(dst, 8);
+        return i == 0 && WITH(dst, 8);
+    case OP_BIN:
+    case OP_CMP:
+    case OP_OVF:
+        if (i == 0) return WITH(a, o.w);
+        if (i == 1) {
+            if (o.op == OP_OVF) return MEMORY(dst);
+            return WITH(dst, o.op == OP_CMP ? 1 : o.w);
+        }
+        return i == 2 && !(o.f & F_BIMM) && WITH(b, o.w);
+    case OP_UN: return i == 0 ? WITH(a, o.w) : i == 1 && WITH(dst, o.cc >= U_CLZ && o.cc <= U_POPCNT && o.w <= 8 ? 4 : o.w);
+    case OP_EXT: return i == 0 ? WITH(a, o.w) : i == 1 && WITH(dst, o.cc);
+    case OP_SELECT: {
+        const Ref c = {o.c, 0, 1, false, true};
+        return i == 0 ? WITH(a, o.w) : i == 1 ? WITH(dst, o.w) : i == 2 ? WITH(b, o.w) : i == 3 && WITH(c, 1);
+    }
+    case OP_BRZ: case OP_BRNZ: case OP_BREQ: return i == 0 && WITH(a, o.w);
+    case OP_ARG:
+    case OP_RETSET: return i == 0 && ((o.f & F_FLOAT) ? MEMORY(a) : WITH(a, o.w));
+    case OP_PARAM:
+    case OP_RETGET: return i == 0 && ((o.f & F_FLOAT) ? MEMORY(dst) : WITH(dst, o.w));
+    case OP_CALLP: return i == 0 && WITH(a, 8);
+    case OP_TAIL: return i == 0 && o.cc && WITH(a, 8);
+    case OP_FCMP: return i == 0 ? MEMORY(a) : i == 1 ? WITH(dst, 1) : i == 2 && MEMORY(b);
+    case OP_I2F: return i == 0 ? WITH(a, o.w) : i == 1 && MEMORY(dst);
+    case OP_F2I: return i == 0 ? MEMORY(a) : i == 1 && WITH(dst, o.cc);
+    default: {
+        const Ref c = {o.c, 0, 16, false, false};
+        const bool has_c = o.op == OP_CAS || (o.op == OP_VEC && (((u64)o.imm >> V_HASC | (u64)o.imm >> V_LENS) & 1));
+        return i == 0 ? MEMORY(a) : i == 1 ? MEMORY(dst) : i == 2 ? MEMORY(b) : i == 3 && has_c && MEMORY(c);
+    }
+    }
+#undef WITH
+#undef MEMORY
+}
+
+// Whether a record ends with rax holding the value that it stored to `r`.
+HD bool leaves_result(const Op& o, Ref& r) {
+    switch (o.op) {
+    case OP_CONST: return slot_ref(o, 0, r) && r.plain;
+    case OP_RETGET: return o.cc == 0 && slot_ref(o, 0, r) && r.plain;
+    case OP_SYMADDR: return slot_ref(o, o.cc == S_SECREL ? 1 : 0, r);
+    case OP_LEA: return slot_ref(o, (o.f & F_STACK) ? 0 : 1, r);
+    case OP_COPY: case OP_LOAD: case OP_BIN: case OP_CMP: case OP_UN: case OP_EXT: case OP_SELECT: case OP_FCMP: case OP_F2I:
+        return slot_ref(o, 1, r) && r.plain;
+    case OP_OVF: r.slot = o.dst; r.off = o.doff; r.w = o.w; return o.w <= 8;
+    default: return false;
+    }
+}
+
+// Whether a record can take its operand a (or b) from rax.
+HD bool takes_result(const Op& o, bool second, Ref& r) {
+    switch (o.op) {
+    case OP_BIN: case OP_OVF: case OP_CMP: case OP_SELECT:
+        return slot_ref(o, second ? 2 : 0, r) && r.plain;
+    case OP_STORE: return slot_ref(o, second ? 1 : 0, r) && r.plain;
+    case OP_COPY: case OP_LOAD: case OP_UN: case OP_EXT: case OP_BRZ: case OP_BRNZ: case OP_BREQ: case OP_ARG: case OP_RETSET:
+    case OP_CALLP: case OP_TAIL: case OP_I2F:
+        return !second && slot_ref(o, 0, r) && r.plain;
+    default: return false;
+    }
+}
+
+// Whether record i takes operand a (or b) straight from record i - 1, without reading the slot.
+HD bool forwards(const Op* ops, u32 i, bool second) {
+    Ref from, to;
+    return i > 0 && !(ops[i].f & F_TARGET) && leaves_result(ops[i - 1], from) && takes_result(ops[i], second, to)
+        && from.slot == to.slot && from.off == to.off && to.w <= from.w;
+}
 
 // Register that the slots of a record are relative to: the function's rbp, unless its frame has
 // slots with an alignment that the distance to rbp cannot express.
@@ -192,11 +302,64 @@ HD void bin128(Enc& e, const Op& o, i32 D, i32 A, i32 B) {
     e.st(RAX, 8, SB, D); e.st(RDX, 8, SB, D + 8);
 }
 
-HD void encode(Enc& e, const Op& o, u32 idx, const Frame& fr) {
+// Register that holds a slot, or 0.
+HD u32 slot_reg(const Frame& fr, const Op& o, u32 s) {
+    return !(o.f & (F_RSP | F_RBX)) && (i32)fr.off[s] > 0 ? fr.off[s] : 0;
+}
+
+HD void leave_frame(Enc& e, const Func& f) {
+    for (u32 i = 0; i < f.regs; i++) e.ld(saved_reg(f.win, i), 8, false, RBP, -8 * (i32)(i + 1));
+    e.rm(0, 1, 0x8D, RSP, RBP, 0);       // lea rsp, [rbp]
+    e.b(0x5D);                           // pop rbp
+}
+
+HD void encode(Enc& e, const Op* ops, u32 n, u32 idx, const Frame& fr) {
+    const Op& o = ops[idx];
     const bool sg = o.f & F_SIGNED;
     const u32 w = o.w;
+    const bool fa = forwards(ops, idx, false), fb = !fa && forwards(ops, idx, true);
+    // The result needs no slot if the next record takes it and nothing else refers to it.
+    Ref out;
+    const bool skip = leaves_result(o, out) && idx + 1 < n && (forwards(ops, idx + 1, false) || forwards(ops, idx + 1, true))
+        && fr.uses[out.slot] == 2;
+    // Loads a plain operand from a slot, or from the register that stands for it.
+    auto get = [&](u32 r, u32 size, bool sx, u32 s, u32 at) {
+        const u32 from = slot_reg(fr, o, s);
+        if (!from) e.ld(r, size, sx, SB, (i32)(fr.off[s] + at));
+        else if (size == 1) e.rr(0, sx, sx ? 0x0FBE : 0x0FB6, r, from, true);
+        else if (size == 2) e.rr(0, sx, sx ? 0x0FBF : 0x0FB7, r, from);
+        else if (size == 4) e.rr(0, sx, sx ? 0x63 : 0x8B, r, from);
+        else e.rr(0, 1, 0x8B, r, from);
+    };
+    auto pass = [&](u32 r, u32 size, bool sx) { // rax to r
+        if (size < 8) {
+            if (size == 1) e.rr(0, sx, sx ? 0x0FBE : 0x0FB6, r, RAX);
+            else if (size == 2) e.rr(0, sx, sx ? 0x0FBF : 0x0FB7, r, RAX);
+            else e.rr(0, sx, sx ? 0x63 : 0x8B, r, RAX);
+        } else if (r != RAX) e.rr(0, 1, 0x8B, r, RAX);
+    };
+    auto get_a = [&](u32 r, u32 size, bool sx) { if (fa) pass(r, size, sx); else get(r, size, sx, o.a, o.aoff); };
+    auto get_b = [&](u32 r, u32 size, bool sx) { if (fb) pass(r, size, sx); else get(r, size, sx, o.b, o.boff); };
+    auto put = [&](u32 r, u32 size) { // the result
+        if (r == RAX && skip) return;
+        const u32 to = slot_reg(fr, o, o.dst);
+        if (to) e.rr(0, size == 8, 0x8B, to, r);
+        else e.st(r, size, SB, (i32)(fr.off[o.dst] + o.doff));
+    };
+    // rax = a, rcx = b or the immediate
+    auto get_both = [&]() {
+        if (fb) { get_b(RCX, w, sg); get_a(RAX, w, sg); return; }
+        get_a(RAX, w, sg);
+        if (o.f & F_BIMM) e.movi(RCX, o.imm); else get_b(RCX, w, sg);
+    };
+    // Register with the pointer in a. Leaves rax alone unless the pointer comes from there.
+    auto pointer = [&]() -> u32 {
+        const u32 in = slot_reg(fr, o, o.a);
+        if (in && !fa) return in;
+        get_a(RCX, 8, false);
+        return RCX;
+    };
 #define SLOT(s, off_) ((i32)(fr.off[s] + (off_)))
-#define LOAD_B(r) do { if (o.f & F_BIMM) e.movi(r, o.imm); else e.ld(r, w, sg, SB, SLOT(o.b, o.boff)); } while (0)
     switch (o.op) {
     case OP_FUNC: {
         const Func& f = fr.funcs[o.c];
@@ -217,17 +380,19 @@ HD void encode(Enc& e, const Op& o, u32 idx, const Frame& fr) {
             e.rr(0, 1, 0x29, RAX, RSP);
         } else e.alui(5, 1, RSP, (i32)f.frame_size);
         if (f.max_align > 16) e.alui(4, 1, RSP, -(i32)f.max_align);
+        for (u32 i = 0; i < f.regs; i++) e.st(saved_reg(f.win, i), 8, RBP, -8 * (i32)(i + 1));
         break;
     }
     case OP_RET:
-        e.rm(0, 1, 0x8D, RSP, RBP, 0);   // lea rsp, [rbp]
-        e.b(0x5D); e.b(0xC3);
+        leave_frame(e, fr.funcs[o.c]);
+        e.b(0xC3);
         break;
     case OP_FUNCLET: {
         const Func& f = fr.funcs[o.c];
         e.b(0x55); e.b(0x53);            // push rbp; push rbx
         e.alui(5, 1, RSP, (i32)funclet_area(f));
-        e.rr(0, 1, 0x89, RDX, RBP);
+        // Windows identifies a frame by the address that its unwind table is relative to.
+        e.rm(0, 1, 0x8D, RBP, RDX, f.regs ? SAVE_AREA : 0);
         if (f.max_align > 16) {
             e.rm(0, 1, 0x8D, RBX, RDX, -(i32)f.frame_size);
             e.alui(4, 1, RBX, -(i32)f.max_align);
@@ -246,28 +411,33 @@ HD void encode(Enc& e, const Op& o, u32 idx, const Frame& fr) {
         break;
     }
     case OP_CONST:
-        e.movi(RAX, o.imm); e.st(RAX, w, SB, SLOT(o.dst, o.doff));
+        e.movi(RAX, o.imm);
+        put(RAX, w);
         break;
     case OP_COPY:
-        copy_bytes(e, SB, SLOT(o.dst, o.doff), SB, SLOT(o.a, o.aoff), o.c);
+        if (one_reg(o.c)) { get_a(RAX, o.c, false); put(RAX, o.c); }
+        else copy_bytes(e, SB, SLOT(o.dst, o.doff), SB, SLOT(o.a, o.aoff), o.c);
         break;
     case OP_LOAD:
-        e.ld(RCX, 8, false, SB, SLOT(o.a, o.aoff));
-        copy_bytes(e, SB, SLOT(o.dst, o.doff), RCX, (i32)o.imm, o.c);
+        if (one_reg(o.c)) { e.ld(RAX, o.c, false, pointer(), (i32)o.imm); put(RAX, o.c); }
+        else copy_bytes(e, SB, SLOT(o.dst, o.doff), pointer(), (i32)o.imm, o.c);
         break;
     case OP_STORE:
-        e.ld(RCX, 8, false, SB, SLOT(o.a, o.aoff));
-        copy_bytes(e, RCX, (i32)o.imm, SB, SLOT(o.b, o.boff), o.c);
+        if (one_reg(o.c)) {
+            const u32 p = pointer(), in = slot_reg(fr, o, o.b);
+            if (!in && !fb) get_b(RAX, o.c, false);
+            e.st(in && !fb ? in : RAX, o.c, p, (i32)o.imm);
+        } else copy_bytes(e, pointer(), (i32)o.imm, SB, SLOT(o.b, o.boff), o.c);
         break;
     case OP_LEA:
         if (o.f & F_STACK) e.rm(0, 1, 0x8D, RAX, o.cc ? RSP : RBP, (i32)o.c);
         else e.rm(0, 1, 0x8D, RAX, SB, SLOT(o.a, o.aoff));
-        e.st(RAX, 8, SB, SLOT(o.dst, o.doff));
+        put(RAX, 8);
         break;
     case OP_SYMADDR:
         if (o.cc == S_DIRECT) { e.b(0x48); e.b(0x8D); e.b(0x05); e.rel(REL_PC, o.c, (i32)o.imm); } // lea rax, [rip+sym]
         else if (o.cc == S_SECREL) { // Windows thread-locals: the thread's block for this module, plus an offset
-            e.ld(RCX, 4, false, SB, SLOT(o.a, o.aoff));
+            get_a(RCX, 4, false);
             e.b(0x65); e.b(0x48); e.b(0x8B); e.b(0x04); e.b(0x25); e.d(0x58); // mov rax, gs:[0x58]
             e.b(0x48); e.b(0x8B); e.b(0x04); e.b(0xC8);                       // mov rax, [rax+rcx*8]
             e.b(0x48); e.b(0x05); e.rel(REL_SECREL, o.c, (i32)o.imm);         // add rax, sym@secrel
@@ -279,14 +449,13 @@ HD void encode(Enc& e, const Op& o, u32 idx, const Frame& fr) {
             }
             if (o.imm) e.alui(0, 1, RAX, (i32)o.imm);
         }
-        e.st(RAX, 8, SB, SLOT(o.dst, o.doff));
+        put(RAX, 8);
         break;
     case OP_BIN:
         if (w == 16) { bin128(e, o, SLOT(o.dst, o.doff), SLOT(o.a, o.aoff), (o.f & F_BIMM) ? 0 : SLOT(o.b, o.boff)); break; }
-        e.ld(RAX, w, sg, SB, SLOT(o.a, o.aoff));
-        LOAD_B(RCX);
+        get_both();
         bin_regs(e, o.cc, w, sg);
-        e.st(RAX, w, SB, SLOT(o.dst, o.doff));
+        put(RAX, w);
         break;
     case OP_OVF:
         if (w == 16) {
@@ -294,8 +463,7 @@ HD void encode(Enc& e, const Op& o, u32 idx, const Frame& fr) {
             e.st(RCX, 1, SB, SLOT(o.dst, o.c));
             break;
         }
-        e.ld(RAX, w, sg, SB, SLOT(o.a, o.aoff));
-        LOAD_B(RCX);
+        get_both();
         if (w == 8) {
             if (o.cc == B_MUL && !sg) { e.rr(0, 1, 0xF7, 4, RCX); e.setcc(0x0, RCX); }
             else { bin_regs(e, o.cc, w, sg); e.setcc((sg || o.cc == B_MUL) ? 0x0 : 0x2, RCX); }
@@ -326,12 +494,11 @@ HD void encode(Enc& e, const Op& o, u32 idx, const Frame& fr) {
                 e.rm(0, 1, 0x1B, RDX, SB, SLOT(b, bo + 8));
             }
         } else {
-            e.ld(RAX, w, sg, SB, SLOT(o.a, o.aoff));
-            LOAD_B(RCX);
+            get_both();
             e.rr(0, 1, 0x39, RCX, RAX);
         }
         e.setcc(cond_code(k, sg), RAX);
-        e.st(RAX, 1, SB, SLOT(o.dst, o.doff));
+        put(RAX, 1);
         break;
     }
     case OP_UN: {
@@ -347,7 +514,7 @@ HD void encode(Enc& e, const Op& o, u32 idx, const Frame& fr) {
             e.st(RAX, 8, SB, D); e.st(RDX, 8, SB, D + 8);
             break;
         }
-        e.ld(RAX, w, false, SB, A);
+        get_a(RAX, w, false);
         switch (o.cc) {
         case U_NEG: e.rr(0, 1, 0xF7, 3, RAX); break;
         case U_NOT: e.rr(0, 1, 0xF7, 2, RAX); break;
@@ -387,12 +554,12 @@ HD void encode(Enc& e, const Op& o, u32 idx, const Frame& fr) {
             break;
         }
         // Counting ops produce a u32 regardless of the operand width.
-        e.st(RAX, (o.cc == U_CLZ || o.cc == U_CTZ || o.cc == U_POPCNT) ? 4 : w, SB, D);
+        put(RAX, (o.cc == U_CLZ || o.cc == U_CTZ || o.cc == U_POPCNT) ? 4 : w);
         break;
     }
     case OP_EXT:
-        e.ld(RAX, w >= 8 ? 8 : w, sg, SB, SLOT(o.a, o.aoff));
-        e.st(RAX, o.cc >= 8 ? 8 : o.cc, SB, SLOT(o.dst, o.doff));
+        get_a(RAX, w >= 8 ? 8 : w, sg);
+        put(RAX, o.cc >= 8 ? 8 : o.cc);
         if (o.cc == 16) {
             if (w == 16) e.ld(RAX, 8, false, SB, SLOT(o.a, o.aoff + 8));
             else if (sg) e.shi(7, 1, RAX, 63);
@@ -403,12 +570,18 @@ HD void encode(Enc& e, const Op& o, u32 idx, const Frame& fr) {
     case OP_SELECT:
         for (u32 i = 0; i < w; i += 8) {
             u32 ww = w > 8 ? 8 : w;
-            e.ld(RAX, ww, false, SB, SLOT(o.a, o.aoff + i));
-            e.ld(RCX, ww, false, SB, SLOT(o.b, o.boff + i));
-            e.ld(RDX, 1, false, SB, SLOT(o.c, 0));
+            if (w > 8) {
+                e.ld(RAX, 8, false, SB, SLOT(o.a, o.aoff + i));
+                e.ld(RCX, 8, false, SB, SLOT(o.b, o.boff + i));
+            } else {
+                if (fb) get_b(RCX, ww, false);
+                get_a(RAX, ww, false);
+                if (!fb) get_b(RCX, ww, false);
+            }
+            get(RDX, 1, false, o.c, 0);
             e.rr(0, 0, 0x85, RDX, RDX);
             e.rr(0, 1, 0x0F44, RAX, RCX);
-            e.st(RAX, ww, SB, SLOT(o.dst, o.doff + i));
+            if (w > 8) e.st(RAX, 8, SB, SLOT(o.dst, o.doff + i)); else put(RAX, ww);
         }
         break;
     case OP_JMP:
@@ -417,7 +590,7 @@ HD void encode(Enc& e, const Op& o, u32 idx, const Frame& fr) {
     case OP_BRZ:
     case OP_BRNZ:
     case OP_BREQ: {
-        e.ld(RAX, w >= 8 ? 8 : w, false, SB, SLOT(o.a, o.aoff));
+        get_a(RAX, w >= 8 ? 8 : w, false);
         if (o.op == OP_BREQ) { e.movi(RCX, o.imm); e.rr(0, 1, 0x39, RCX, RAX); }
         else e.rr(0, 1, 0x85, RAX, RAX);
         i32 t = fr.op_off ? (i32)(fr.op_off[o.c] - fr.op_off[idx] - (e.n + 6)) : 0;
@@ -427,37 +600,42 @@ HD void encode(Enc& e, const Op& o, u32 idx, const Frame& fr) {
     case OP_ARG: {
         i32 A = SLOT(o.a, o.aoff);
         if (o.f & F_STACK) {
-            for (u32 i = 0; i < w; i += 8) { e.ld(RAX, w > 8 ? 8 : w, sg, SB, A + i); e.st(RAX, 8, o.cc ? RBP : RSP, (i32)(o.c + i)); }
+            if (w <= 8) { get_a(RAX, w, sg); e.st(RAX, 8, o.cc ? RBP : RSP, (i32)o.c); }
+            else for (u32 i = 0; i < w; i += 8) { e.ld(RAX, 8, sg, SB, A + i); e.st(RAX, 8, o.cc ? RBP : RSP, (i32)(o.c + i)); }
         } else if (o.f & F_FLOAT) {
             if (w == 16) e.rm(0, 0, 0x0F10, o.cc, SB, A); else e.sse(w, 0x0F10, o.cc, SB, A);
-        } else e.ld(o.cc, w, sg, SB, A);
+        } else get_a(o.cc, w, sg);
         break;
     }
     case OP_CALL: e.b(0xE8); e.rel(REL_CALL, o.c, 0); break;
     case OP_TAIL:
-        if (o.cc) e.ld(RAX, 8, false, SB, SLOT(o.a, o.aoff));
-        e.rm(0, 1, 0x8D, RSP, RBP, 0);
-        e.b(0x5D);
+        if (o.cc) get_a(RAX, 8, false);
+        leave_frame(e, fr.funcs[o.b]);
         if (o.cc) { e.b(0xFF); e.b(0xE0); } else { e.b(0xE9); e.rel(REL_CALL, o.c, 0); }
         break;
-    case OP_CALLP: e.rm(0, 0, 0xFF, 2, SB, SLOT(o.a, o.aoff)); break;
+    case OP_CALLP: {
+        const u32 in = fa ? (u32)RAX : slot_reg(fr, o, o.a);
+        if (fa || in) e.rr(0, 0, 0xFF, 2, in); else e.rm(0, 0, 0xFF, 2, SB, SLOT(o.a, o.aoff));
+        break;
+    }
     case OP_RETGET:
         if (w == 16) e.rm(0, 0, 0x0F11, o.cc, SB, SLOT(o.dst, o.doff)); // movups
         else if (o.f & F_FLOAT) e.fst(w, o.cc, SB, SLOT(o.dst, o.doff));
-        else e.st(o.cc ? RDX : RAX, w, SB, SLOT(o.dst, o.doff));
+        else put(o.cc ? RDX : RAX, w);
         break;
     case OP_RETSET:
         if (w == 16) e.rm(0, 0, 0x0F10, o.cc, SB, SLOT(o.a, o.aoff));
         else if (o.f & F_FLOAT) e.sse(w, 0x0F10, o.cc, SB, SLOT(o.a, o.aoff));
-        else e.ld(o.cc ? RDX : RAX, w, sg, SB, SLOT(o.a, o.aoff));
+        else get_a(o.cc ? RDX : RAX, w, sg);
         break;
     case OP_PARAM: {
         i32 D = SLOT(o.dst, o.doff);
         if (o.f & F_STACK) {
-            for (u32 i = 0; i < w; i += 8) { u32 ww = w > 8 ? 8 : w; e.ld(RAX, ww, false, RBP, (i32)(o.c + i)); e.st(RAX, ww, SB, D + i); }
+            if (w <= 8) { e.ld(RAX, w, false, RBP, (i32)o.c); put(RAX, w); }
+            else for (u32 i = 0; i < w; i += 8) { e.ld(RAX, 8, false, RBP, (i32)(o.c + i)); e.st(RAX, 8, SB, D + i); }
         } else if (o.f & F_FLOAT) {
             if (w == 16) e.rm(0, 0, 0x0F11, o.cc, SB, D); else e.fst(w, o.cc, SB, D);
-        } else e.st(o.cc, w, SB, D);
+        } else put(o.cc, w);
         break;
     }
     case OP_TRAP:
@@ -484,12 +662,12 @@ HD void encode(Enc& e, const Op& o, u32 idx, const Frame& fr) {
         if (o.cc == C_EQ) { e.setcc(0xB, RCX); e.setcc(0x4, RAX); e.rr(0, 0, 0x21, RCX, RAX); }
         else if (o.cc == C_NE) { e.setcc(0xA, RCX); e.setcc(0x5, RAX); e.rr(0, 0, 0x09, RCX, RAX); }
         else e.setcc((o.cc == C_LT || o.cc == C_GT) ? 0x7 : 0x3, RAX);
-        e.st(RAX, 1, SB, SLOT(o.dst, o.doff));
+        put(RAX, 1);
         break;
     }
     case OP_I2F: {
         u32 p = o.cc == 8 ? 0xF2 : 0xF3;
-        e.ld(RAX, w, sg, SB, SLOT(o.a, o.aoff));
+        get_a(RAX, w, sg);
         if (w == 8 && !sg) {
             // Values with the top bit set: halve with a sticky low bit, convert, then double.
             e.rr(0, 1, 0x89, RAX, RCX); e.shi(5, 1, RCX, 1);
@@ -544,7 +722,7 @@ HD void encode(Enc& e, const Op& o, u32 idx, const Frame& fr) {
         e.movi(RCX, 0);
         e.b(0x66); e.b(0x0F); e.b(0x2E); e.b(0xC0);                // ucomisd xmm0, xmm0
         e.rr(0, 1, 0x0F4A, RAX, RCX);                              // cmovp: NaN
-        e.st(RAX, o.cc, SB, SLOT(o.dst, o.doff));
+        put(RAX, o.cc);
         break;
     }
     case OP_XCHG:
@@ -642,23 +820,64 @@ HD void encode(Enc& e, const Op& o, u32 idx, const Frame& fr) {
     default: break;
     }
 #undef SLOT
-#undef LOAD_B
 }
 
-// Assigns stack offsets to one function's slots. Layout: [outgoing args][slots...][reserved], then
+// Whether a reference allows its slot to live in a register: the register then always holds the
+// whole value, so writes must set all of it.
+HD bool fits(const Op& o, const Ref& r, const Local& l) {
+    return r.plain && r.off == 0 && !(o.f & F_MEM) && (r.write ? r.w == l.size : r.w <= l.size);
+}
+
+// Loops: a jump backwards makes the records it spans count more. Adds +1 where a loop starts and -1
+// after its end, so that a prefix sum gives the nesting depth of each record.
+HD bool back_edge(const Op& o, u32 idx) {
+    return (o.op == OP_JMP || o.op == OP_BRZ || o.op == OP_BRNZ || o.op == OP_BREQ) && o.c <= idx;
+}
+HD u32 loop_weight(u32 depth) { return 1u << 3 * (depth > 3 ? 3 : depth); }
+
+// Assigns registers and stack offsets to one function's slots.
+// Layout: [outgoing args][lasting slots][slots of one statement][reserved or saved registers], then
 // rbp. Offsets count from rbp, or from rsp if that is aligned in a way that hides the distance.
-HD void layout_frame(Func& f, const Local* locals, u32* off) {
-    u32 o = f.out_area, ma = 16;
-    for (u32 i = 0; i < f.local_count; i++) {
-        const Local& l = locals[f.local_start + i];
-        u32 al = l.align ? l.align : 1;
-        if (al > ma) ma = al;
-        o = (o + al - 1) & ~(al - 1);
-        off[f.local_start + i] = o;
-        o += l.size;
+// weight: references to each slot, counting those in loops more.
+HD void layout_frame(Func& f, const Local* locals, const u32* uses, const u32* weight, u32* off) {
+    // The most used variables go to registers, if they pay for saving and restoring those.
+    u32 best[MAX_REGS], count = 0;
+    const u32 limit = f.regs < MAX_REGS ? f.regs : (u32)MAX_REGS;
+    for (u32 s = f.local_start; limit && s < f.local_start + f.local_count; s++) {
+        const u32 v = weight[s];
+        if (locals[s].scope || (uses[s] & NOT_PLAIN) || !one_reg(locals[s].size) || v < 4) continue;
+        u32 at = count;
+        while (at > 0 && weight[best[at - 1]] < v) at--;
+        if (at == limit) continue;
+        if (count < limit) count++;
+        for (u32 i = count - 1; i > at; i--) best[i] = best[i - 1];
+        best[at] = s;
     }
+    f.regs = count;
+
+    u32 ma = 16, base = f.out_area, top = base;
+    for (u32 lasting = 1; lasting != 2; lasting = lasting ? 0 : 2) {
+        u32 o = base, scope = 0;
+        for (u32 s = f.local_start; s < f.local_start + f.local_count; s++) {
+            const Local& l = locals[s];
+            if (!l.scope != lasting) continue;
+            if (l.scope != scope) { scope = l.scope; o = base; }
+            bool reg = false;
+            for (u32 i = 0; i < count; i++) reg = reg || best[i] == s;
+            if (reg) continue;
+            const u32 al = l.align ? l.align : 1;
+            if (al > ma) ma = al;
+            o = (o + al - 1) & ~(al - 1);
+            off[s] = o;
+            o += l.size;
+            if (o > top) top = o;
+        }
+        if (lasting) base = top;
+    }
+    const u32 reserved = count ? (u32)SAVE_AREA : f.reserved;
     f.max_align = ma;
-    f.frame_size = (o + f.reserved + ma - 1) & ~(ma - 1);
+    f.frame_size = (top + reserved + ma - 1) & ~(ma - 1);
     if (ma <= 16)
-        for (u32 i = 0; i < f.local_count; i++) off[f.local_start + i] -= f.frame_size;
+        for (u32 s = f.local_start; s < f.local_start + f.local_count; s++) off[s] -= f.frame_size;
+    for (u32 i = 0; i < count; i++) off[best[i]] = saved_reg(f.win, i);
 }

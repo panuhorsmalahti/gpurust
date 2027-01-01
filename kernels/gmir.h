@@ -75,7 +75,9 @@ enum CmpKind : u8 { C_EQ, C_NE, C_LT, C_LE, C_GT, C_GE };
 enum UnKind : u8 { U_NEG, U_NOT, U_BSWAP, U_CLZ, U_CTZ, U_POPCNT, U_BITREV };
 enum FBinKind : u8 { FB_ADD, FB_SUB, FB_MUL, FB_DIV };
 enum OpFlags : u8 { F_SIGNED = 1, F_BIMM = 2, F_FLOAT = 4, F_STACK = 8,
-                   F_RSP = 16, F_RBX = 32 /* what slots are relative to, instead of rbp */ };
+                   F_RSP = 16, F_RBX = 32 /* what slots are relative to, instead of rbp */,
+                   F_TARGET = 64 /* control may arrive here from elsewhere */,
+                   F_MEM = 128 /* Windows cleanup code: registers do not hold variables here */ };
 enum SymAccess : u8 { S_DIRECT, S_GOT, S_TLS, S_SECREL };
 enum RelKind : u8 { REL_PC, REL_CALL, REL_GOT, REL_TPOFF, REL_SECREL };
 
@@ -99,7 +101,9 @@ struct Op {
     i64 imm;
 };
 
-struct Local { u32 size, align; };
+// A stack slot. Slots with scope 0 last for the whole function. Others belong to one statement, and
+// share memory with those of other scopes. Scopes of a function are numbered in increasing order.
+struct Local { u32 size, align, scope; };
 
 struct Func {
     u32 op_start, op_count;
@@ -108,6 +112,8 @@ struct Func {
     u32 frame_size; // filled by the frame pass
     u32 max_align;  // filled by the frame pass
     u32 reserved;   // bytes right below rbp that no slot uses
+    u32 regs;       // how many registers may hold variables; the frame pass sets how many do
+    u32 win;        // follows the Windows rules on which registers to preserve
 };
 
 // What a funclet subtracts from rsp, after pushing two registers.

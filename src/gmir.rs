@@ -30,6 +30,8 @@ pub const F_FLOAT: u8 = 4;
 pub const F_STACK: u8 = 8;
 pub const F_RSP: u8 = 16;
 pub const F_RBX: u8 = 32;
+pub const F_TARGET: u8 = 64;
+pub const F_MEM: u8 = 128;
 /// How `SYMADDR` reaches its symbol.
 pub mod access {
     consts!(u8; DIRECT GOT TLS SECREL);
@@ -79,10 +81,11 @@ pub struct Op {
 pub struct Local {
     pub size: u32,
     pub align: u32,
+    pub scope: u32,
 }
 
 #[repr(C)]
-#[derive(Copy, Clone, Default, Debug)]
+#[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
 pub struct Func {
     pub op_start: u32,
     pub op_count: u32,
@@ -92,6 +95,8 @@ pub struct Func {
     pub frame_size: u32,
     pub max_align: u32,
     pub reserved: u32,
+    pub regs: u32,
+    pub win: u32,
 }
 
 #[repr(C)]
@@ -109,7 +114,7 @@ impl Func {
     }
 }
 
-const _: () = assert!(size_of::<Op>() == 40 && size_of::<Func>() == 32);
+const _: () = assert!(size_of::<Op>() == 40 && size_of::<Func>() == 40 && size_of::<Local>() == 12);
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum Linkage {
@@ -205,4 +210,6 @@ pub struct Code {
     pub func_offsets: Vec<u32>,
     /// Offset of the code of each record.
     pub op_offsets: Vec<u32>,
+    /// The functions, with the frame layout filled in.
+    pub funcs: Vec<Func>,
 }

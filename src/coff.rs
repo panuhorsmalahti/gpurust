@@ -228,10 +228,27 @@ fn unwind_tables(m: &Module, code: &Code, text: &[(usize, u32)], split: bool, se
     let table = |name: &str, owner| {
         Section { name: name.into(), flags: RDATA | if split { COMDAT } else { 0 }, owner: split.then_some(owner), align: 4, ..Default::default() }
     };
-    // All functions start with `push rbp; mov rbp, rsp`, which is enough to undo the frame.
-    const PLAIN: [u8; 8] = [1, 4, 2, 5, 4, 0x03, 1, 0x50];
+    // All functions start with `push rbp; mov rbp, rsp`, which is enough to undo the frame, except for
+    // the registers saved right below rbp. Offsets to those count from 64 bytes further down.
+    let describe = |regs: u32| {
+        if regs == 0 {
+            return vec![1, 4, 2, 5, 4, 0x03, 1, 0x50];
+        }
+        let mut b = vec![1, 4, 2 * regs as u8 + 3, 0x45];
+        for i in 0..regs as u8 {
+            b.extend_from_slice(&[4, [3, 6, 7, 12, 13, 14, 15][i as usize] << 4 | 4, 7 - i, 0]);
+        }
+        b.extend_from_slice(&[4, 0x03, 4, 0x72, 1, 0x50, 0, 0]);
+        b
+    };
+    // Functions without landing pads share a description for each number of registers.
     let plain = secs.len();
-    secs.push(Section { name: ".xdata".into(), flags: RDATA, align: 4, bytes: PLAIN.to_vec(), ..Default::default() });
+    let (mut bytes, mut plain_at) = (vec![], vec![]);
+    for regs in 0..=7 {
+        plain_at.push(bytes.len() as u32);
+        bytes.extend(describe(regs));
+    }
+    secs.push(Section { name: ".xdata".into(), flags: RDATA, align: 4, bytes, ..Default::default() });
     let (mut pdata, mut xdata) = (usize::MAX, usize::MAX);
     let mut calls = m.calls.iter().peekable();
     let offset = |op: u32| code.op_offsets.get(op as usize).copied().unwrap_or(code.bytes.len() as u32);
@@ -265,7 +282,7 @@ fn unwind_tables(m: &Module, code: &Code, text: &[(usize, u32)], split: bool, se
                 previous = key;
             }
             let (info, info_at) = if !funclet && scopes.is_empty() {
-                (plain, 0)
+                (plain, plain_at[code.funcs[i].regs as usize])
             } else {
                 if xdata == usize::MAX {
                     xdata = secs.len();
@@ -280,7 +297,7 @@ fn unwind_tables(m: &Module, code: &Code, text: &[(usize, u32)], split: bool, se
                     x.bytes.extend_from_slice(&f.funclet_area().to_le_bytes());
                     x.bytes.extend_from_slice(&[2, 0x30, 1, 0x50, 0, 0]);
                 } else {
-                    x.bytes.extend_from_slice(&PLAIN);
+                    x.bytes.extend(describe(code.funcs[i].regs));
                     x.bytes[at as usize] |= flags;
                 }
                 let address = |x: &mut Section, t: Target, v: u32| {
