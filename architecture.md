@@ -263,9 +263,9 @@ A lookup follows the glob imports of a module, instead of copying all names into
 | Programs | Same as rustc | Names | Imports | Only found here | Only by rustc |
 |---|---|---|---|---|---|
 | The crates of `tests/crates`, and what they need | 96 of 96 | 151,228 | 11,557 | 0 | 0 |
-| 23 folders of Rust's UI tests | 1,171 of 1,206 | 10,720 | | | |
+| 18 folders of Rust's UI tests | 1,171 of 1,206 | 10,720 | | | |
 
-- Most of the 35 tests need experimental syntax, above all `reuse` (17), or hygiene. Others use macros that an import renames, or do not get to this step in rustc either. Two are about names that rustc itself warns about.
+- Most of the 35 tests need experimental syntax, above all `reuse` (16), or hygiene. Others use macros that an import renames, or do not get to this step in rustc either. Two are about names that rustc itself warns about.
 - Only items in modules, enums and traits are compared, not those in function bodies.
 - Resolving the imports of `tokio` takes 21 ms on the GPU and 36 ms on one core of the CPU. For `windows-sys`, it is 9 ms and 28 ms.
 
@@ -524,6 +524,9 @@ The measurements in section 8 fail the gate for debug builds: the stages planned
 | `kernels/items.h` | Finds the items of a file (section 6.2) |
 | `kernels/syntax.h` | Parses what is inside of items (section 6.2) |
 | `kernels/macros.h`, `kernels/macros.cu`, `src/macros.rs` | Expands macro calls (section 6.3) |
+| `kernels/builtin.rs`, `kernels/builtin_panic.rs` | What macros that are built into rustc become, as rules |
+| `kernels/resolve.h`, `kernels/names.cu` | Modules and imports (section 6.3) |
+| `kernels/chain.h` | Finds the real tokens and items among all possible ones, for every program on the GPU that needs them |
 | `src/world.rs`, `src/bin/gpurust-expand.rs` | Expand crates with what they need, and compare the macros with those of rustc |
 | `src/names.rs`, `src/bin/gpurust-resolve.rs` | Resolve imports, and compare the names in all modules with those of rustc |
 | `src/lexer_check.rs`, `src/bin/gpurust-lex.rs` | Compare tokens, items and syntax with those of rustc |
