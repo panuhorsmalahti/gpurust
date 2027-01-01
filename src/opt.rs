@@ -11,7 +11,7 @@ pub mod values;
 
 /// Functions with more records than this are not inlined.
 fn limit(how: Inline) -> usize {
-    match how { Inline::Never => 0, Inline::Small => 60, Inline::Medium => 100, Inline::Large => 600 }
+    match how { Inline::Never => 0, Inline::Small => 60, Inline::Medium => 200, Inline::Large => 600 }
 }
 /// How often calls of a function to itself are inlined.
 const RECURSION: usize = 2;

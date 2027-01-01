@@ -782,6 +782,13 @@ HD void encode(Enc& e, const Op* ops, u32 n, u32 idx, const Frame& fr) {
             put(t, w);
             break;
         }
+        if ((o.cc == B_ROL || o.cc == B_ROR) && (o.f & F_BIMM) && w >= 4) {
+            const u32 t = target();
+            get_a(t, w, false);
+            e.shi(o.cc == B_ROL ? 0 : 1, w == 8, t, (u32)o.imm & (w * 8 - 1));
+            put(t, w);
+            break;
+        }
         if ((o.cc == B_DIV || o.cc == B_REM) && (o.f & F_BIMM) && o.imm > 1) {
             get_a(RAX, w, sg);
             div_by(e, o.cc == B_REM, w, sg, (u64)o.imm);

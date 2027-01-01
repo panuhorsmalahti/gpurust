@@ -241,7 +241,7 @@ The shares above are illustrative. The real split [varies by crate](https://kobz
 | LLVM | 13.9 | 1.31 |
 | Cranelift | 13.4 | 1.37 |
 | gpurust, GPU | 13.0 | 1.19 |
-| gpurust, CPU encoder | 12.8 | 1.15 |
+| gpurust, CPU encoder | **12.8** | **1.15** |
 
 Where the 55 CPU-seconds of such a build go (the build scripts and proc macros, built with LLVM, are included):
 
@@ -267,7 +267,7 @@ Where the 55 CPU-seconds of such a build go (the build scripts and proc macros, 
 | Backend | All crates | Last crate and linking |
 |---|---:|---:|
 | LLVM | 20.8 | 1.61 |
-| Cranelift | 13.9 | 1.22 |
+| Cranelift | **13.9** | **1.22** |
 | gpurust, GPU | 14.7 | 1.44 |
 | gpurust, CPU encoder | 14.7 | 1.39 |
 
@@ -275,12 +275,26 @@ What the generated code then achieves, in milliseconds (`-O`):
 
 | Benchmark | LLVM | gpurust | gpurust before section 5.2 |
 |---|---:|---:|---:|
-| Sieve | 10.3 | 11.5 | 52.0 |
-| Matrix product | 0.5 | 0.9 | 4.2 |
-| Integer loop | 44.4 | 44.6 | 44.3 |
-| Sorting | 4.8 | 6.8 | 64.3 |
-| Hash map | 1.6 | 4.6 | 35.2 |
-| Recursive calls | 10.8 | 10.7 | 29.1 |
+| Sieve | **10.1** | 11.0 | 52.0 |
+| Matrix product | **0.5** | 0.8 | 4.2 |
+| Integer loop | **42.5** | 42.9 | 44.3 |
+| Sorting | **4.6** | 6.7 | 64.3 |
+| Hash map | **1.6** | 2.6 | 35.2 |
+| Recursive calls | 10.5 | **9.9** | 29.1 |
+
+The optimizations were developed with these six programs, so they look better here than elsewhere. `scripts/programs.sh` measures nine others that had no part in that:
+
+| Program | LLVM | gpurust | Ratio |
+|---|---:|---:|---:|
+| CRC of bytes | **3.4** | **3.4** | 1.0 |
+| Parsing and evaluating expressions | **5.7** | 6.2 | 1.1 |
+| Formatting numbers | **6.9** | 8.3 | 1.2 |
+| Counting words in a `BTreeMap` | **5.6** | 6.8 | 1.2 |
+| Sorting strings | **7.2** | 8.8 | 1.2 |
+| Shortest paths with a `BinaryHeap` | **2.5** | 4.9 | 2.0 |
+| Iterator chain over bytes | **0.7** | 2.6 | 3.8 |
+| Movement of bodies, in floating point | **1.4** | 5.6 | 4.1 |
+| `VecDeque` as a queue | **0.7** | 2.8 | 4.3 |
 
 **Fair baselines:** `rustc` debug with LLVM, `rustc` with Cranelift, and both with the parallel frontend. Report cold and warm times, and end-to-end `cargo build` time. Beating Cranelift is the real test.
 
