@@ -9,7 +9,7 @@ mkdir -p .toolchain/rust && cd .toolchain/rust
 git config core.longpaths true
 git config core.autocrlf false
 retry git sparse-checkout set tests/ui tests/auxiliary tests/incremental tests/run-make \
-    tests/ui-fulldeps tests/codegen-units tests/debuginfo tests/run-make-cargo tests/build-std \
+    tests/ui-fulldeps tests/codegen-units tests/debuginfo tests/run-make-cargo tests/build-std tests/coverage tests/coverage-run-rustdoc \
     src/etc src/tools/run-make-support src/build_helper src/rustdoc-json-types
 if [ "$(git rev-parse -q --verify HEAD || true)" = "$commit" ]; then echo "Tests for $commit are already here"; exit 0; fi
 retry git fetch -q --depth 1 --filter=blob:none https://github.com/rust-lang/rust "$commit"

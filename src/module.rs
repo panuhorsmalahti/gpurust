@@ -8,6 +8,8 @@ pub enum Linkage {
     Local,
     /// Defined here, but a definition elsewhere takes precedence.
     Weak,
+    /// Many objects define the same, and the linker keeps one.
+    Shared,
     /// Null if no other object defines it.
     WeakImport,
 }
@@ -50,6 +52,8 @@ pub struct Data {
     pub retain: bool,
     /// (offset, target symbol); the addend is already stored in `bytes`.
     pub relocs: Vec<(u32, u32)>,
+    /// (offset, target symbol): 64 bits that say how far the target is from the start of the data.
+    pub relative: Vec<(u32, u32)>,
 }
 
 /// One codegen unit, ready to be sent to the GPU.

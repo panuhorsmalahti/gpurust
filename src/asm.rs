@@ -328,21 +328,25 @@ impl<'tcx> ModCx<'tcx> {
     /// the state block and argument `i` comes from `size * (i + 1)`, unless it is a constant.
     pub fn intrinsic_shim(
         &mut self, def: rustc_hir::def_id::DefId, name: &str, intrinsic: &str, size: u32,
-        args: &[(TyAndLayout<'tcx>, Option<i64>)], ret: TyAndLayout<'tcx>,
+        args: &[(TyAndLayout<'tcx>, Option<i64>)], retl: TyAndLayout<'tcx>,
     ) -> Option<()> {
         let types: Option<Vec<_>> = args.iter().map(|a| type_name(self, a.0)).collect();
-        let (types, ret) = (types?, type_name(self, ret)?);
+        let (types, ret) = (types?, type_name(self, retl)?);
+        // The state as a type. What an item leaves free of its place is a field too.
+        let free = |l: TyAndLayout<'tcx>| size as u64 - l.size.bytes();
+        let fields: Vec<_> = std::iter::once((ret.as_str(), retl)).chain(types.iter().map(|t| t.as_str()).zip(args.iter().map(|a| a.0)))
+            .map(|(t, l)| format!("{t}, [u8; {}]", free(l))).collect();
         let params: Vec<_> = types.iter().enumerate().map(|(i, t)| format!("a{i}: {t}")).collect();
         let values: Vec<_> = args.iter().zip(&types).enumerate().map(|(i, (a, t))| match a.1 {
             Some(v) => format!("{v}i64 as {t}"),
-            None => format!("p.add({}).cast::<{t}>().read_unaligned()", size as usize * (i + 1)),
+            None => format!("(*(p as *mut State)).{}", 2 * (i + 1)),
         }).collect();
         let features: Vec<_> = self.tcx.codegen_fn_attrs(def).target_features.iter().map(|f| f.name.to_string()).collect();
         let enable = if features.is_empty() { String::new() } else { format!("#[target_feature(enable = \"{}\")]\n", features.join(",")) };
         write!(self.m.shims,
-            "#[unsafe(no_mangle)]\n{enable}unsafe extern \"C\" fn {name}(p: *mut u8) {{\n    unsafe extern \"llvm-intrinsic\" {{\n        \
-             #[link_name = \"{intrinsic}\"]\n        fn f({}) -> {ret};\n    }}\n    unsafe {{ p.cast::<{ret}>().write_unaligned(f({})) }}\n}}\n",
-            params.join(", "), values.join(", ")).unwrap();
+            "#[unsafe(no_mangle)]\n{enable}unsafe extern \"C\" fn {name}(p: *mut u8) {{\n    #[repr(C, packed)]\n    struct State({});\n    unsafe extern \"llvm-intrinsic\" {{\n        \
+             #[link_name = \"{intrinsic}\"]\n        fn f({}) -> {ret};\n    }}\n    unsafe {{ (*(p as *mut State)).0 = f({}) }}\n}}\n",
+            fields.join(", "), params.join(", "), values.join(", ")).unwrap();
         Some(())
     }
 }
@@ -382,15 +386,20 @@ pub fn assemble(m: &Module, out: &Path) -> Result<(), String> {
     // More `#`s than the text contains anywhere after a quote.
     let hashes = "#".repeat(1 + m.asm.split('"').skip(1).map(|p| p.len() - p.trim_start_matches('#').len()).max().unwrap_or(0));
     let asm = format!("global_asm!(r{hashes}\"{}\"{hashes}, options(raw));\n", m.asm);
-    let mut source = format!(
-        "#![feature(decl_macro, no_core, rustc_attrs)]\n#![allow(internal_features)]\n#![no_core]\n\
-         #[rustc_builtin_macro]\n#[rustc_macro_transparency = \"semiopaque\"]\nmacro global_asm() {{}}\n{asm}");
+    // Without `core`, as this may be a part of it.
+    let mut source = String::from("#![feature(decl_macro, no_core, rustc_attrs)]\n#![allow(internal_features)]\n#![no_core]\n");
     if !m.shims.is_empty() {
-        source = format!(
-            "#![no_std]\n#![feature(link_llvm_intrinsics, repr_simd, f16, f128, simd_ffi)]\n\
-             #![allow(internal_features, improper_ctypes)]\nuse core::arch::global_asm;\n\
-             #[repr(simd)]\nstruct Simd<T, const N: usize>([T; N]);\n{}{asm}", m.shims);
+        source += "#![feature(lang_items, link_llvm_intrinsics, repr_simd, f16, f128, simd_ffi, auto_traits)]\n#![allow(improper_ctypes, dead_code)]\n\
+            #[lang = \"pointee_sized\"]\ntrait PointeeSized {}\n#[lang = \"meta_sized\"]\ntrait MetaSized: PointeeSized {}\n\
+            #[lang = \"sized\"]\ntrait Sized: MetaSized {}\n#[lang = \"copy\"]\ntrait Copy {}\n#[lang = \"freeze\"]\nunsafe auto trait Freeze {}\n\
+            impl<T: PointeeSized> Copy for *mut T {}\nimpl<T: Copy, const N: usize> Copy for [T; N] {}\n#[repr(simd)]\nstruct Simd<T, const N: usize>([T; N]);\nimpl<T: Copy, const N: usize> Copy for Simd<T, N> {}\n";
+        for t in "bool i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize f16 f32 f64 f128".split(' ') {
+            source += &format!("impl Copy for {t} {{}}\n");
+        }
+        source += &m.shims;
     }
+    source += "#[rustc_builtin_macro]\n#[rustc_macro_transparency = \"semiopaque\"]\nmacro global_asm() {}\n";
+    source += &asm;
     let mut child = Command::new(rustc)
         // Avoids a warning about a jobserver that is not passed on.
         .env_remove("CARGO_MAKEFLAGS")

@@ -5,7 +5,7 @@ use rustc_abi::{
     TagEncoding, VariantIdx, Variants, X86Call,
 };
 use rustc_attr_ir::lang_items::LangItem;
-use rustc_data_structures::fx::FxHashMap;
+use rustc_data_structures::fx::{FxHashMap, FxIndexMap};
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::mir::interpret::{AllocId, GlobalAlloc, Scalar as CScalar};
 use rustc_middle::mir::{self, *};
@@ -118,6 +118,8 @@ pub struct ModCx<'tcx> {
     /// Structs and enums with the one that first mentioned each, and the one being described.
     pub type_chain: Vec<(Ty<'tcx>, Option<usize>)>,
     pub type_inside: Option<usize>,
+    /// The coverage counters of each function that has any here.
+    pub counters: FxIndexMap<Instance<'tcx>, u32>,
 }
 
 impl<'tcx> LayoutOfHelpers<'tcx> for ModCx<'tcx> {
@@ -172,7 +174,7 @@ impl<'tcx> ModCx<'tcx> {
             stack_sizes: options.emit_stack_sizes,
             ..Default::default()
         };
-        ModCx { tcx, m, unwinds, names: Default::default(), allocs: Default::default(), todo: vec![], asm_count: 0, private_naked: vec![], type_ids: Default::default(), type_todo: vec![], type_chain: vec![], type_inside: None }
+        ModCx { tcx, m, unwinds, names: Default::default(), allocs: Default::default(), todo: vec![], asm_count: 0, private_naked: vec![], type_ids: Default::default(), type_todo: vec![], type_chain: vec![], type_inside: None, counters: Default::default() }
     }
 
     pub fn sym(&mut self, name: &str) -> u32 {
@@ -279,7 +281,7 @@ impl<'tcx> ModCx<'tcx> {
             if linkage == rustc_attr_ir::Linkage::ExternalWeak {
                 self.m.syms[target as usize].linkage = Linkage::WeakImport;
             }
-            self.m.data.push(Data { sym: s, aliases: vec![], bytes: vec![0; 8], align: 8, writable: false, section: None, retain: false, relocs: vec![(0, target)] });
+            self.m.data.push(Data { sym: s, aliases: vec![], bytes: vec![0; 8], align: 8, writable: false, section: None, retain: false, relocs: vec![(0, target)], relative: vec![] });
             return s;
         }
         let tls = attrs.flags.contains(CodegenFnAttrFlags::THREAD_LOCAL);
@@ -317,7 +319,7 @@ impl<'tcx> ModCx<'tcx> {
             }
             let p = self.sym(&format!("__imp_{name}"));
             self.m.syms[p as usize].linkage = linkage;
-            self.m.data.push(Data { sym: p, aliases: vec![], bytes: vec![0; 8], align: 8, writable: false, section: None, retain: false, relocs: vec![(0, s)] });
+            self.m.data.push(Data { sym: p, aliases: vec![], bytes: vec![0; 8], align: 8, writable: false, section: None, retain: false, relocs: vec![(0, s)], relative: vec![] });
         }
     }
 
@@ -357,6 +359,7 @@ impl<'tcx> ModCx<'tcx> {
             section,
             retain: false,
             relocs,
+            relative: vec![],
         });
     }
 
@@ -2872,6 +2875,18 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                     self.mem_op("memcpy", d, s, n);
                 }
             },
+            StatementKind::Coverage(kind) => {
+                let i = match s.source_info.scope.inlined_instance(&self.mir.source_scopes) {
+                    Some(i) => self.mono(i),
+                    None => self.instance,
+                };
+                if let Some((counter, n)) = self.r.cx.counter(i, kind) {
+                    let p = self.symaddr(counter, 8 * n as i64);
+                    let old = self.load(p, 0, 8);
+                    let new = self.bin(bin::ADD, 8, false, old, Rhs::I(1));
+                    self.store(p, 0, new, 8);
+                }
+            }
             // The optimizer lets variables share memory.
             StatementKind::StorageDead(l) if self.tcx.sess.opts.optimize != rustc_session::config::OptLevel::No && l.index() > self.mir.arg_count => {
                 let Place { base, layout, .. } = self.locals[l.index()];

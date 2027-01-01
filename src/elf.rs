@@ -21,6 +21,7 @@ const SECTION: u32 = 1 << 31;
 
 const R_64: u64 = 1;
 const R_PC32: u64 = 2;
+const R_PC64: u64 = 24;
 const R_PLT32: u64 = 4;
 const R_32: u64 = 10;
 const R_DTPOFF64: u64 = 17;
@@ -138,7 +139,8 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
         let default = if tls { ".tdata" } else if d.writable { ".data" } else if relro { ".data.rel.ro" } else { ".rodata" };
         let name = d.section.clone().unwrap_or(default.into());
         let ty = section_type(&name);
-        let flags = A | if d.writable || relro || tls || (14..=16).contains(&ty) { W } else { 0 } | if tls { TLS } else { 0 } | if d.retain { RETAIN } else { 0 };
+        // Only tools read the coverage mapping, not the program.
+        let flags = if name.starts_with("__llvm_cov") { 0 } else { A } | if d.writable || relro || tls || (14..=16).contains(&ty) { W } else { 0 } | if tls { TLS } else { 0 } | if d.retain { RETAIN } else { 0 };
         // The linker can only leave out whole sections, and what they refer to.
         let own = split && d.section.is_none() && (d.retain || !d.relocs.is_empty() || m.syms[d.sym as usize].linkage != Linkage::Local);
         let name = if own { format!("{name}.{}", m.syms[d.sym as usize].name) } else { name };
@@ -155,6 +157,7 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
             let addend = i64::from_le_bytes(d.bytes[o as usize..o as usize + 8].try_into().unwrap());
             s.relocs.push(((at + o as usize) as u64, t, R_64, addend));
         }
+        s.relocs.extend(d.relative.iter().map(|&(o, t)| ((at + o as usize) as u64, t, R_PC64, o as i64)));
         for &s in d.aliases.iter().chain([&d.sym]) {
             defs[s as usize] = Some((i as u16, at as u64, d.bytes.len() as u64, if tls { 6 } else { 1 }));
         }
@@ -204,7 +207,7 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
         symtab.push(match m.syms[i].linkage {
             Linkage::Local => 0,
             Linkage::Import | Linkage::Export => 0x10,
-            Linkage::Weak | Linkage::WeakImport => 0x20,
+            Linkage::Weak | Linkage::Shared | Linkage::WeakImport => 0x20,
         } | ty);
         symtab.push(0);
         symtab.extend_from_slice(&sec.to_le_bytes());

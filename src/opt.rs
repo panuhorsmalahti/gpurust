@@ -302,7 +302,7 @@ fn inlinable(b: &Body, limit: usize) -> bool {
     let size = b.recs.iter().filter(|r| !matches!(r.o.op, op::FUNC | op::PARAM | op::RET | op::RETSET | op::NOP | op::DEAD)).count();
     size <= limit && b.funclet == u32::MAX
         && b.recs.iter().any(|r| r.o.op == op::RET)
-        && b.recs.iter().all(|r| r.call.is_none_or(|c| c.0 == u32::MAX) && !matches!(r.o.op, op::SAVE | op::TAIL)
+        && b.recs.iter().all(|r| r.call.is_none_or(|c| c.0 == u32::MAX || c.1 == PadAction::Terminate) && !matches!(r.o.op, op::SAVE | op::TAIL)
             && !(r.o.op == op::LEA && r.o.f & F_STACK != 0))
 }
 
@@ -321,8 +321,13 @@ fn inline<'a>(b: &mut Body, debug: &mut Option<Debug>, callee: impl Fn(u32) -> O
         if let Some((f, c)) = site && let Some((next, start)) = expand(b, &old, k, c, &mut out) {
             if let Some(d) = debug { nest_lines(d, &mut out[start..], r.line, f) }
             // Keep the targets of pads that came along.
-            for (j, x) in out.iter().enumerate().skip(start) {
-                if x.call.is_some_and(|c| c.0 != u32::MAX) { pending.push(j) }
+            for (j, x) in out.iter_mut().enumerate().skip(start) {
+                match &mut x.call {
+                    Some((pad, _)) if *pad == u32::MAX => {}
+                    Some((pad, _)) if *pad & OWN_PAD != 0 => *pad &= !OWN_PAD,
+                    Some(_) => pending.push(j),
+                    None => {}
+                }
             }
             while k < next { at[k] = at[k].max(out.len() as u32 * (at[k] == 0) as u32); k += 1 }
             continue;
@@ -341,6 +346,9 @@ fn inline<'a>(b: &mut Body, debug: &mut Option<Debug>, callee: impl Fn(u32) -> O
     if b.funclet != u32::MAX { b.funclet = at[b.funclet as usize] }
     b.recs = out;
 }
+
+/// Marks landing pads that come from the inlined function, and are at their place already.
+const OWN_PAD: u32 = 1 << 31;
 
 /// Marks the lines of records that come from the inlined function.
 const INNER: u32 = 1 << 31;
@@ -409,7 +417,7 @@ fn expand(b: &mut Body, old: &[Rec], k: usize, c: &Body, out: &mut Vec<Rec>) -> 
     let start = out.len();
     out.extend(new);
     let mut at = Vec::with_capacity(c.recs.len() + 1);
-    let mut jumps = vec![];
+    let (mut jumps, mut pads) = (vec![], vec![]);
     for (i, r) in c.recs.iter().enumerate() {
         at.push(out.len() as u32);
         let mut o = r.o;
@@ -431,13 +439,18 @@ fn expand(b: &mut Body, old: &[Rec], k: usize, c: &Body, out: &mut Vec<Rec>) -> 
             },
             _ => {
                 if is_branch(&o) { jumps.push(out.len()) }
-                let call = r.call.and(site.call);
+                let own = r.call.filter(|c| c.0 != u32::MAX);
+                if own.is_some() { pads.push(out.len()) }
+                let call = own.or(r.call.and(site.call));
                 out.push(Rec { call, line: r.line | INNER, ..with(o) });
             }
         }
     }
     at.push(out.len() as u32);
     for j in jumps { out[j].o.c = at[out[j].o.c as usize] }
+    for j in pads {
+        if let Some((pad, _)) = &mut out[j].call { *pad = at[*pad as usize] | OWN_PAD }
+    }
     for (g, &(_, s)) in gets.iter().zip(&results) {
         out.push(Rec { o: Op { op: op::COPY, f: base, dst: g.o.dst, doff: g.o.doff, a: s, c: g.o.w as u32, ..Default::default() }, ..*g });
     }
@@ -1076,6 +1089,19 @@ fn known_values(b: &mut Body) -> bool {
                 op::EXT if w <= 8 && o.cc <= 8 => if let Known::Const(v) = at(o.a, o.aoff) {
                     new = constant((o.dst, o.doff), o.cc as u32, extend(v, w, sg));
                 },
+                op::UN if scalar(w) => if let Known::Const(v) = at(o.a, o.aoff) {
+                    let (v, bits) = (extend(v, w, false) as u64, 64 - 8 * w);
+                    let r = match o.cc {
+                        un::NEG => Some((w, (v as i64).wrapping_neg())),
+                        un::NOT => Some((w, !v as i64)),
+                        un::BSWAP => Some((w, (v.swap_bytes() >> bits) as i64)),
+                        un::CLZ => Some((4, (v.leading_zeros() - bits) as i64)),
+                        un::CTZ => Some((4, v.trailing_zeros().min(8 * w) as i64)),
+                        un::POPCNT => Some((4, v.count_ones() as i64)),
+                        _ => None,
+                    };
+                    if let Some((w, v)) = r { new = constant((o.dst, o.doff), w, v) }
+                },
                 op::ARG if !imm && o.f & F_FLOAT == 0 && scalar(w) => if let Known::Const(v) = at(o.a, o.aoff) {
                     new = Op { a: 0, aoff: 0, f: o.f | F_BIMM, imm: extend(v, w, sg), ..o };
                 },
@@ -1089,6 +1115,15 @@ fn known_values(b: &mut Body) -> bool {
                             && let Some(off) = inside(off, y, 0, size(s))
                         {
                             new = Op { op: op::LEA, f: keep, dst: o.dst, doff: o.doff, a: s, aoff: off, ..Default::default() };
+                        } else if let Known::Address(s, off) = at(o.a, o.aoff) && w == 8
+                            && let Some(v) = match (o.op, o.cc) {
+                                // How well variables are aligned is known, and that they have an address.
+                                (op::BIN, bin::AND) if y >= 0 && y < 1 << b.slots[s as usize].log_align => Some(off as i64 & y),
+                                (op::CMP, cmp::EQ | cmp::NE) if y == 0 => Some((o.cc == cmp::NE) as i64),
+                                _ => None,
+                            }
+                        {
+                            new = constant((o.dst, o.doff), if o.op == op::CMP { 1 } else { w }, v);
                         } else if o.op == op::BIN && y == 0 && matches!(o.cc, bin::ADD | bin::SUB | bin::OR | bin::XOR | bin::SHL | bin::SHR)
                             || o.op == op::BIN && y == 1 && o.cc == bin::MUL
                         {

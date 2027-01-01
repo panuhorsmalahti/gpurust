@@ -126,6 +126,7 @@ fn lower_cgu(tcx: TyCtxt<'_>, name: Symbol) -> Module {
             MonoItem::GlobalAsm(id) => codegen_global_asm(&mut cx, id),
         }
     }
+    cx.coverage_tables(&cgu);
     if tcx.sess.opts.debuginfo != DebugInfo::None && tcx.sess.target.emit_debug_gdb_scripts {
         cx.m.gdb_scripts = gdb_scripts(tcx);
     }

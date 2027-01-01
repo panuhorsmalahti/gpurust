@@ -337,7 +337,7 @@ About 200 more on each are skipped with a reason. Some cannot be judged because 
 
 `tests/run-make` uses the compiler like a build system does, and checks the files it makes. `tests/run_make.py` runs it: on Windows, 331 of 331 pass. Another 49 do not apply: 31 ask for LLVM IR or bitcode, 13 for code for another target, and 5 for LLVM's profiling or its list of passes. For 73 there is no baseline, mostly because rustc's distribution lacks what they need, such as Enzyme, clang and FileCheck. The rest are for other platforms.
 
-`tests/run-make-cargo` and `tests/build-std` run Cargo, mostly to build the standard library from source. `tests/run_make.py --cargo` runs them: on Windows, 6 of 6 pass, among them building `std` with each panic strategy. The test that builds `core` for all tier 1 targets is limited to the two that gpurust generates code for. Of the others, 7 need another target or LLVM, and 2 cannot be judged because they need more of the Rust repository.
+`tests/run-make-cargo` and `tests/build-std` run Cargo, mostly to build the standard library from source. `tests/run_make.py --cargo` runs them: on Windows, 6 of 6 pass, among them building `std` with each panic strategy. The test that builds `core` for all tier 1 targets is limited to the two that gpurust generates code for. Of the others, 8 need another target or LLVM, and 2 cannot be judged because they need more of the Rust repository.
 
 `tests/ui-fulldeps` has programs that use the compiler as a library. `tests/ui.py --suite ui-fulldeps` runs it: on Windows, 49 of 49 pass, also with `--optimize`.
 
@@ -347,6 +347,8 @@ On Linux, `tests/incremental` passes 174 of 174, `tests/ui-fulldeps` 50 of 50, a
 
 `tests/codegen-units` checks which functions the compiler generates code for, and how it divides them. `tests/codegen_units.py` runs it: 47 of 47 pass on Linux and 46 of 46 on Windows, as one is only for Linux.
 
+`tests/coverage` builds programs with `-Cinstrument-coverage` and checks the report of LLVM's `llvm-cov`. `tests/coverage.py` runs it, together with `coverage-run-rustdoc`: on Windows, 119 of 119 pass. Two tests are not for Windows, and two do not run.
+
 The other suites do not apply:
 
 | Suite | Reason |
@@ -355,7 +357,7 @@ The other suites do not apply:
 | `mir-opt`, `pretty` | Check rustc before code generation |
 | `rustdoc-*` | Check rustdoc, which generates no code |
 | `crashes` | Known compiler bugs that should still crash |
-| `coverage`, `coverage-run-rustdoc` | Use LLVM's coverage format, which gpurust does not write yet |
+| The `.cov-map` files of `coverage` | Describe LLVM IR |
 
 - **Differential, per stage:** compare every GPU stage with `cpu-ref` or rustc.
 - **End to end:** run rustc's run-pass UI tests, then the test suites of popular crates.
@@ -407,6 +409,7 @@ The measurements in section 8 fail the gate for debug builds: the stages planned
 | `src/debug.rs` | CPU: collects lines, inlined calls and variables for the debug info |
 | `src/types.rs` | CPU: describes types for the debug info |
 | `src/dwarf.rs`, `src/codeview.rs` | CPU: write the debug info for Linux and for Windows |
+| `src/coverage.rs` | CPU: counters and tables for `-Cinstrument-coverage`, in LLVM's format |
 | `src/eh.rs` | CPU: Linux unwind and exception tables, from the record offsets the GPU computes |
 | `src/coff.rs`, `src/elf.rs` | CPU: object file writers; the first also makes the Windows unwind tables |
 | `kernels/codegen.h` | x86-64 encoder, shared by the GPU and the CPU reference |

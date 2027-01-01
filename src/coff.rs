@@ -32,6 +32,8 @@ struct Section {
     align: u32,
     bytes: Vec<u8>,
     relocs: Vec<(u32, Target, u16)>,
+    /// Another object may have the same section.
+    any: bool,
 }
 
 pub fn write(m: &Module, code: &Code) -> Vec<u8> {
@@ -101,10 +103,10 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
         let name = d.section.clone().unwrap_or(if m.syms[d.sym as usize].tls { ".tls$" } else if d.writable { ".data" } else { ".rdata" }.into());
         let writable = d.writable || m.syms[d.sym as usize].tls;
         let linkage = m.syms[d.sym as usize].linkage;
-        let own = split && d.section.is_none() && !d.retain && (!d.relocs.is_empty() || linkage != Linkage::Local);
+        let own = (split || linkage == Linkage::Shared) && d.section.is_none() && !d.retain && (!d.relocs.is_empty() || linkage != Linkage::Local);
         let i = *by_name.entry((name.clone(), writable, own.then_some(d.sym))).or_insert_with(|| {
             let flags = if writable { DATA } else { RDATA } | if own { COMDAT } else { 0 };
-            secs.push(Section { name, flags, align: 1, ..Default::default() });
+            secs.push(Section { name, flags, any: linkage == Linkage::Shared, align: 1, ..Default::default() });
             secs.len() - 1
         });
         let s = &mut secs[i];
@@ -113,6 +115,11 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
         s.bytes.resize(at, 0);
         s.bytes.extend_from_slice(&d.bytes);
         s.relocs.extend(d.relocs.iter().map(|&(o, t)| (at as u32 + o, Symbol(t), ADDR64)));
+        for &(o, t) in &d.relative {
+            // Only the lower half, relative to its own end. The upper half stays zero, as with LLVM.
+            s.bytes[at + o as usize..][..4].copy_from_slice(&(o + 4).to_le_bytes());
+            s.relocs.push((at as u32 + o, Symbol(t), REL32));
+        }
         for &s in d.aliases.iter().chain([&d.sym]) {
             defs[s as usize] = Some((i as i16 + 1, at as u32, false));
         }
@@ -212,7 +219,8 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
         out.extend_from_slice(&(s.relocs.len().min(0xffff) as u16).to_le_bytes());
         out.extend_from_slice(&[0; 6]); // line numbers, checksum
         out.extend_from_slice(&(s.owner.map_or(0, |o| o + 1) as u16).to_le_bytes());
-        let selection = if s.owner.is_some() { 5 } else { (s.flags & COMDAT != 0) as u8 }; // associative, no duplicates
+        // Associative, any one of them, no duplicates
+        let selection = if s.owner.is_some() { 5 } else if s.any { 2 } else { (s.flags & COMDAT != 0) as u8 };
         out.extend_from_slice(&[selection, 0, 0, 0]);
     }
     for ((s, d), &i) in m.syms.iter().zip(&defs).zip(&index) {

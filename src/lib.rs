@@ -27,6 +27,7 @@ mod asm;
 mod batch;
 mod codeview;
 mod coff;
+mod coverage;
 mod cuda;
 mod debug;
 mod driver;
@@ -139,7 +140,6 @@ impl CodegenBackend for GpuBackend {
             (cg.control_flow_guard != CFGuard::Disabled, "-Ccontrol-flow-guard"),
             (cg.profile_generate.enabled(), "-Cprofile-generate"),
             (cg.profile_use.is_some(), "-Cprofile-use"),
-            (tcx.sess.instrument_coverage(), "-Cinstrument-coverage"),
             (unstable.cf_protection != CFProtection::None, "-Zcf-protection"),
             (unstable.instrument_mcount != InstrumentMcount::Disabled, "-Zinstrument-mcount"),
             (!tcx.sess.sanitizers().is_empty(), "-Zsanitizer"),
