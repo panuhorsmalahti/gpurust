@@ -596,6 +596,7 @@ fn optimize(b: &mut Body, names: &Names) {
         if round > 0 {
             changed |= values::hoist(b);
             changed |= values::reuse(b);
+            changed |= values::implied_tests(b);
         }
         changed |= select_values(b);
         let mut life = lifetimes(b);
@@ -885,9 +886,17 @@ fn share_memory(b: &mut Body) {
     }
 }
 
-/// Lets copies of values that vector instructions write or read use vector registers too.
+/// Lets copies of values that vector instructions write or read use vector registers too, and values
+/// of that size that only get copied.
 fn mark_vectors(b: &mut Body) {
-    let mut vector = vec![false; b.slots.len()];
+    let mut vector: Vec<bool> = b.slots.iter().map(|l| l.size == 16 && l.glued == 0).collect();
+    for r in &b.recs {
+        let (fields, n) = refs(&r.o);
+        for &(f, w, _) in &fields[..n] {
+            let (s, off) = get(&r.o, f);
+            vector[s as usize] &= w == 16 && off == 0 && matches!(r.o.op, op::COPY | op::LOAD | op::STORE);
+        }
+    }
     for r in b.recs.iter().filter(|r| r.o.op == op::VEC) {
         for s in [r.o.dst, r.o.a, r.o.b] { vector[s as usize] |= b.slots[s as usize].size == 16 }
     }
@@ -2212,7 +2221,7 @@ fn assign_registers(b: &mut Body, win: bool) -> Option<u32> {
             ok[s] &= fits(&r.o, f) && off == 0;
             let (can, does) = fits_float(&r.o, f);
             float[s] &= can && off == 0;
-            arithmetic[s] |= does;
+            arithmetic[s] |= does || b.slots[s].size == 16;
             vector[s] |= r.o.op == op::VEC;
             index[s] |= r.o.op == op::VEC || r.o.op == op::STORE && r.o.cc >= INDEXED && f == Field::Dst;
             weight[s] = weight[s].saturating_add(1 << (3 * level.min(5)));

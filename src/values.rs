@@ -520,12 +520,155 @@ fn opposite(cc: u8) -> u8 {
     match cc { cmp::EQ => cmp::NE, cmp::NE => cmp::EQ, cmp::LT => cmp::GE, cmp::GE => cmp::LT, cmp::LE => cmp::GT, _ => cmp::LE }
 }
 
+/// The comparison that accepts these outcomes, if it is not the same for all of them.
+fn accepts(outcomes: u8) -> Option<u8> {
+    Some(match outcomes { 1 => cmp::LT, 2 => cmp::EQ, 3 => cmp::LE, 4 => cmp::GT, 5 => cmp::NE, 6 => cmp::GE, _ => return None })
+}
+
+/// The numbers that variables can have, no matter when, as signed ones. Only for small numbers that
+/// come from comparisons and constants.
+struct Ranges { writers: Vec<Few>, known: Vec<bool> }
+
+impl Ranges {
+    fn new(b: &Body, c: &[Count]) -> Ranges {
+        let mut r = Ranges { writers: vec![smallvec![]; b.slots.len()], known: (0..b.slots.len()).map(|s| c[s].opaque == 0 && !c[s].odd && alone(b, s as u32)).collect() };
+        for (i, x) in b.recs.iter().enumerate() {
+            let (fields, n) = refs(&x.o);
+            for &(f, _, how) in &fields[..n] {
+                let s = get(&x.o, f).0 as usize;
+                if how == How::Read { continue }
+                if f != Field::Dst || !whole_result(b, c, &x.o) { r.known[s] = false }
+                r.writers[s].push(i as u32);
+            }
+        }
+        r
+    }
+    fn of(&self, b: &Body, s: S, w: u32, depth: u32) -> Option<(i64, i64)> {
+        if s.1 != 0 || depth > 6 || !self.known[s.0 as usize] || b.slots[s.0 as usize].size != w { return None }
+        let list = &self.writers[s.0 as usize];
+        if list.is_empty() || list.len() > 4 { return None }
+        let mut all: Option<(i64, i64)> = None;
+        for &i in list {
+            let o = &b.recs[i as usize].o;
+            if o.f & F_MEM != 0 { return None }
+            let deeper = |s: S, w: u32| self.of(b, s, w, depth + 1);
+            let (from, to) = match o.op {
+                op::CONST => { let x = extend(o.imm, w, true); (x, x) }
+                op::CMP | op::FCMP => (0, 1),
+                op::COPY => deeper((o.a, o.aoff), w)?,
+                // Not if the sign can be lost
+                op::EXT => {
+                    let x = deeper((o.a, o.aoff), o.w as u32)?;
+                    if x.0 < 0 && o.f & F_SIGNED == 0 || w < o.w as u32 && (x.0 < -128 || x.1 > 127) { return None }
+                    x
+                }
+                op::SELECT => { let (x, y) = (deeper((o.a, o.aoff), w)?, deeper((o.b, o.boff), w)?); (x.0.min(y.0), x.1.max(y.1)) }
+                op::BIN if matches!(o.cc, bin::ADD | bin::SUB) => {
+                    let x = deeper((o.a, o.aoff), w)?;
+                    let y = if o.f & F_BIMM != 0 { let y = extend(o.imm, w, true); (y, y) } else { deeper((o.b, o.boff), w)? };
+                    let z = if o.cc == bin::ADD { (x.0.checked_add(y.0)?, x.1.checked_add(y.1)?) } else { (x.0.checked_sub(y.1)?, x.1.checked_sub(y.0)?) };
+                    if extend(z.0, w, true) != z.0 || extend(z.1, w, true) != z.1 { return None }
+                    z
+                }
+                op::BIN if o.cc == bin::XOR && o.f & F_BIMM != 0 && o.imm == 1 => deeper((o.a, o.aoff), w).filter(|x| x.0 >= 0 && x.1 <= 1).map(|_| (0, 1))?,
+                _ => return None,
+            };
+            all = Some(all.map_or((from, to), |x| (x.0.min(from), x.1.max(to))));
+        }
+        all
+    }
+}
+
+/// What a test of a value against a number comes down to.
+#[derive(Copy, Clone, PartialEq, Debug)]
+enum Root {
+    Known(bool),
+    /// The value is equal to the number, or not if `false`.
+    Is(S, u32, i64, bool),
+    /// Another comparison
+    Compare(Op),
+}
+
+/// Follows a value that is tested for being `k` to where it came from. `def` finds the record that made a value, if
+/// that still has the same operands.
+fn root(b: &Body, ranges: &Ranges, def: &dyn Fn(S) -> Option<Op>, mut s: S, mut w: u32, mut k: i64, mut is: bool, depth: u32) -> Root {
+    let same = |x: &Op, y: &Op| (x.w, x.a, x.aoff, x.f & (F_BIMM | F_SIGNED)) == (y.w, y.a, y.aoff, y.f & (F_BIMM | F_SIGNED))
+        && if x.f & F_BIMM != 0 { x.imm == y.imm } else { (x.b, x.boff) == (y.b, y.boff) };
+    for _ in 0..8 {
+        k = extend(k, w, true);
+        if let Some((from, to)) = ranges.of(b, s, w, 0) {
+            if k < from || k > to { return Root::Known(!is) }
+            // Other passes know tests for 0 best.
+            if (from, to, k) == (0, 1, 1) { (k, is) = (0, !is) }
+        }
+        let Some(d) = def(s) else { break };
+        let from = d.w as u32;
+        match d.op {
+            op::CONST => return Root::Known((extend(d.imm, w, true) == k) == is),
+            op::COPY if d.c >= w => s = (d.a, d.aoff),
+            op::EXT if from <= 8 && w as u8 == d.cc => {
+                if from < w && extend(extend(k, from, d.f & F_SIGNED != 0), w, true) != k { return Root::Known(!is) }
+                (s, w) = ((d.a, d.aoff), from.min(w));
+            }
+            op::BIN if from == w && d.f & F_BIMM != 0 && matches!(d.cc, bin::ADD | bin::SUB | bin::XOR) => {
+                k = match d.cc { bin::ADD => k.wrapping_sub(d.imm), bin::SUB => k.wrapping_add(d.imm), _ => k ^ d.imm };
+                s = (d.a, d.aoff);
+            }
+            op::BIN if from == w && d.cc == bin::SUB => {
+                if let Some(t) = three_way(def, &d) {
+                    return match k { -1 => Root::Compare(t(if is { 1 } else { 6 })), 0 => Root::Compare(t(if is { 2 } else { 5 })), 1 => Root::Compare(t(if is { 4 } else { 3 })), _ => Root::Known(!is) };
+                }
+                break;
+            }
+            op::SELECT if from == w && depth < 3 => {
+                let cond = root(b, ranges, def, (d.c, 0), 1, 0, false, depth + 1);
+                let x = root(b, ranges, def, (d.a, d.aoff), w, k, is, depth + 1);
+                let y = root(b, ranges, def, (d.b, d.boff), w, k, is, depth + 1);
+                let not = |r: Root| match r {
+                    Root::Known(x) => Root::Known(!x),
+                    Root::Is(s, w, k, is) => Root::Is(s, w, k, !is),
+                    Root::Compare(o) => Root::Compare(Op { cc: opposite(o.cc), ..o }),
+                };
+                let equal = |x: Root, y: Root| match (x, y) { (Root::Compare(x), Root::Compare(y)) => x.cc == y.cc && same(&x, &y), _ => x == y };
+                // `if c { true } else { c }` and the like
+                return match (x, y) {
+                    _ if equal(x, y) => x,
+                    (Root::Known(true), Root::Known(false)) => cond,
+                    (Root::Known(false), Root::Known(true)) => not(cond),
+                    (Root::Known(v), t) if equal(t, if v { cond } else { not(cond) }) => t,
+                    (t, Root::Known(v)) if equal(t, if v { not(cond) } else { cond }) => t,
+                    _ => Root::Is(s, w, k, is),
+                };
+            }
+            op::CMP if w == 1 && from <= 8 && matches!(k, 0 | 1) => return Root::Compare(if (k == 1) == is { d } else { Op { cc: opposite(d.cc), ..d } }),
+            _ => break,
+        }
+    }
+    Root::Is(s, w, extend(k, w, true), is)
+}
+
+/// `(x > y) - (x < y)`, as a function from outcomes to the comparison that accepts them
+fn three_way(def: &dyn Fn(S) -> Option<Op>, d: &Op) -> Option<impl Fn(u8) -> Op + use<>> {
+    if d.f & (F_BIMM | F_MEM) != 0 { return None }
+    let side = |s: S| {
+        let mut x = def(s)?;
+        if x.op == op::EXT && x.w == 1 && x.f & F_SIGNED == 0 { x = def((x.a, x.aoff))? }
+        (x.op == op::CMP && x.w <= 8).then_some(x)
+    };
+    let (x, y) = (side((d.a, d.aoff))?, side((d.b, d.boff))?);
+    let plain = |o: &Op| Op { cc: 0, dst: 0, doff: 0, f: o.f & (F_BIMM | F_SIGNED), ..*o };
+    (x.cc == cmp::GT && y.cc == cmp::LT && plain(&x) == plain(&y)).then_some(move |can: u8| Op { cc: accepts(can).unwrap(), ..x })
+}
+
 /// Simpler tests of bools, and of numbers that were made from them. All within stretches of code
 /// without jumps.
 pub(super) fn simplify_tests(b: &mut Body) -> bool {
     let c = count(b);
     let target = targets(b);
+    let ranges = Ranges::new(b, &c);
     let mut changed = false;
+    // Branches that need a comparison of their own
+    let (mut with, mut slots) = (vec![], vec![]);
     // Where each slot was written last
     let mut last: FxHashMap<u32, usize> = Default::default();
     for i in 0..b.recs.len() {
@@ -549,8 +692,55 @@ pub(super) fn simplify_tests(b: &mut Body) -> bool {
         let keep = o.f & !(F_BIMM | F_SIGNED);
         let imm = o.f & F_BIMM != 0;
         let mut new = o;
+        let find = |s: S| def(b, s).map(|d| d.1);
+        let w = o.w as u32;
+        let tested = match o.op {
+            _ if o.f & F_MEM != 0 || !scalar(w) => None,
+            op::CMP if imm && matches!(o.cc, cmp::EQ | cmp::NE) => Some((o.imm, o.cc == cmp::EQ)),
+            op::BRZ => Some((0, true)),
+            op::BRNZ => Some((0, false)),
+            op::BREQ => Some((o.imm, true)),
+            _ => None,
+        };
+        let simpler = if let Some((k, is)) = tested {
+            let r = root(b, &ranges, &find, (o.a, o.aoff), w, k, is, 0);
+            (r != Root::Is((o.a, o.aoff), w, extend(k, w, true), is)).then_some(r)
+        } else if o.op == op::CMP && imm && scalar(w) && o.f & F_MEM == 0 && let Some(d) = find((o.a, o.aoff)) {
+            let signed = o.f & F_SIGNED != 0;
+            let low = d.w as u32;
+            if d.op == op::EXT && o.w == d.cc && low < w && (d.f & F_SIGNED != 0) == signed && extend(extend(o.imm, low, signed), w, signed) == extend(o.imm, w, signed) {
+                Some(Root::Compare(Op { w: d.w, a: d.a, aoff: d.aoff, ..o }))
+            } else if d.op == op::BIN && d.cc == bin::SUB && d.w == o.w && signed && let Some(t) = three_way(&find, &d) {
+                let can = [-1, 0, 1].into_iter().enumerate().filter(|x| fold(&o, x.1, extend(o.imm, w, true)) == Some(1)).fold(0, |s, x| s | 1 << x.0);
+                Some(if matches!(can, 0 | 7) { Root::Known(can == 7) } else { Root::Compare(t(can)) })
+            } else { None }
+        } else { None };
+        // The result is not one of the operands.
+        let simpler = simpler.filter(|r| match r { Root::Compare(d) => o.op != op::CMP || d.a != o.dst && (d.f & F_BIMM != 0 || d.b != o.dst), _ => true });
         match o.op {
             _ if o.f & F_MEM != 0 => {}
+            op::CMP if let Some(r) = simpler => new = match r {
+                Root::Known(x) => Op { op: op::CONST, w: 1, f: keep, dst: o.dst, doff: o.doff, imm: x as i64, ..Default::default() },
+                Root::Is(s, w, k, is) => Op { w: w as u8, a: s.0, aoff: s.1, f: keep | F_BIMM, imm: extend(k, w, false), cc: if is { cmp::EQ } else { cmp::NE }, ..o },
+                Root::Compare(d) => Op { f: d.f & (F_BIMM | F_SIGNED) | keep, dst: o.dst, doff: o.doff, ..d },
+            },
+            op::BRZ | op::BRNZ | op::BREQ if let Some(r) = simpler => match r {
+                Root::Known(true) => new = Op { op: op::JMP, f: o.f, c: o.c, ..Default::default() },
+                Root::Known(false) => new = Op { f: o.f, ..Default::default() },
+                Root::Is(s, w, 0, is) => new = Op { op: if is { op::BRZ } else { op::BRNZ }, w: w as u8, a: s.0, aoff: s.1, imm: 0, ..o },
+                Root::Is(s, w, k, true) => new = Op { op: op::BREQ, w: w as u8, a: s.0, aoff: s.1, imm: extend(k, w, false), ..o },
+                // A bool from a comparison is fine as it is.
+                Root::Compare(d) if w == 1 && def(b, (o.a, o.aoff)).is_some_and(|x| x.1.op == op::CMP) => { let _ = d; }
+                Root::Compare(_) | Root::Is(..) => {
+                    let d = match r { Root::Compare(d) => d, Root::Is(s, w, k, _) => Op { w: w as u8, a: s.0, aoff: s.1, f: F_BIMM, imm: extend(k, w, false), cc: cmp::NE, ..Default::default() }, _ => unreachable!() };
+                    let s = (b.slots.len() + slots.len()) as u32;
+                    slots.push(Local { size: 1, scope: b.recs[i].scope, width: 1, ..Default::default() });
+                    let base = o.f & !(F_BIMM | F_SIGNED);
+                    let test = Op { op: op::CMP, dst: s, doff: 0, f: d.f & (F_BIMM | F_SIGNED) | base, ..d };
+                    let jump = Op { op: op::BRNZ, w: 1, a: s, aoff: 0, imm: 0, f: base & !F_TARGET, ..o };
+                    with.push((i, vec![Rec { o: test, call: None, ..b.recs[i] }, Rec { o: jump, ..b.recs[i] }]));
+                }
+            },
             op::CMP if imm && o.w <= 8 => {
                 if o.f & F_SIGNED == 0 {
                     match (o.cc, o.imm) {
@@ -602,6 +792,11 @@ pub(super) fn simplify_tests(b: &mut Body) -> bool {
             for s in s.0..=s.0 + reaches_rest(&b.slots, s, w) as u32 { last.insert(s, i); }
         }
     }
+    if !with.is_empty() {
+        b.slots.extend(slots);
+        replace(b, with);
+        changed = true;
+    }
     changed
 }
 
@@ -635,4 +830,188 @@ pub(super) fn sink_tests(b: &mut Body) {
         // Jumps to the first of the records still go there.
         if fine { b.recs[j..i].rotate_left(1); if target[j] { b.recs[j].o.f |= F_TARGET } }
     }
+}
+
+/// Which outcomes of an order a comparison accepts: 1 less, 2 equal, 4 greater.
+fn outcomes(cc: u8) -> u8 {
+    match cc { cmp::EQ => 2, cmp::NE => 5, cmp::LT => 1, cmp::LE => 3, cmp::GT => 4, _ => 6 }
+}
+
+/// A comparison, as `a cc b`. Without `b` with a number.
+#[derive(Copy, Clone)]
+struct Test { a: S, b: Option<S>, imm: i64, w: u32, signed: bool, cc: u8 }
+
+impl Test {
+    /// What a record compares.
+    fn of(o: &Op) -> Option<Test> {
+        let w = o.w as u32;
+        if o.f & F_MEM != 0 || !scalar(w) { return None }
+        let signed = o.f & F_SIGNED != 0;
+        let zero = Test { a: (o.a, o.aoff), b: None, imm: 0, w, signed: false, cc: cmp::EQ };
+        Some(match o.op {
+            op::CMP if o.f & F_BIMM != 0 => Test { imm: extend(o.imm, w, signed), signed, cc: o.cc, ..zero },
+            op::CMP => Test { b: Some((o.b, o.boff)), signed, cc: o.cc, ..zero },
+            op::BRZ => zero,
+            op::BRNZ => Test { cc: cmp::NE, ..zero },
+            op::BREQ => Test { imm: extend(o.imm, w, false), ..zero },
+            _ => return None,
+        })
+    }
+    /// With the sides changed.
+    fn turned(self) -> Option<Test> {
+        let cc = match self.cc { cmp::LT => cmp::GT, cmp::GT => cmp::LT, cmp::LE => cmp::GE, cmp::GE => cmp::LE, x => x };
+        Some(Test { a: self.b?, b: Some(self.a), cc, ..self })
+    }
+    /// The result of another comparison of the same values if this one holds.
+    fn decides(&self, other: &Test) -> Option<bool> {
+        let low = |t: &Test| if t.signed { -1i128 << (8 * t.w - 1) } else { 0 };
+        let high = |t: &Test| if t.signed { (1i128 << (8 * t.w - 1)) - 1 } else { (1i128 << (8 * t.w)) - 1 };
+        let same = self.b.is_some() || extend(self.imm, self.w, false) == extend(other.imm, other.w, false);
+        if same {
+            let mut can = outcomes(self.cc);
+            // Different numbers are so in both orders, but which one is larger may change.
+            if self.signed != other.signed && can != 2 { can = if can & 2 == 0 { 5 } else { 7 } }
+            let wants = outcomes(other.cc);
+            if can & !wants == 0 { return Some(true) }
+            if can & wants == 0 { return Some(false) }
+        }
+        if self.b.is_some() || self.signed != other.signed && self.cc != cmp::EQ { return None }
+        // The numbers that are left, as a range
+        let number = |t: &Test, signed: bool| { let v = extend(t.imm, t.w, signed); if signed { v as i128 } else { v as u64 as i128 } };
+        let (x, y) = (number(self, other.signed), number(other, other.signed));
+        let (min, max) = (low(other), high(other));
+        let (from, to) = match self.cc {
+            cmp::EQ => (x, x),
+            cmp::LT => (min, x - 1),
+            cmp::LE => (min, x),
+            cmp::GT => (x + 1, max),
+            cmp::GE => (x, max),
+            _ if x == min => (min + 1, max),
+            _ if x == max => (min, max - 1),
+            _ => return None,
+        };
+        if from > to { return None }
+        let (all, none) = match other.cc {
+            cmp::EQ => (from == y && to == y, y < from || to < y),
+            cmp::NE => (y < from || to < y, from == y && to == y),
+            cmp::LT => (to < y, from >= y),
+            cmp::LE => (to <= y, from > y),
+            cmp::GT => (from > y, to <= y),
+            _ => (from >= y, to < y),
+        };
+        if all { Some(true) } else if none { Some(false) } else { None }
+    }
+}
+
+/// Variables with the same value as one that is read at some record, and where it was copied from them.
+fn copies(b: &Body, g: &Graph, c: &[Count], s: S, at: u32, w: u32) -> Vec<(S, u32)> {
+    let mut list = vec![(s, at)];
+    while list.len() < 4 {
+        let (s, at) = *list.last().unwrap();
+        let u = c[s.0 as usize];
+        if s.1 != 0 || u.writes != 1 || u.opaque > 0 || u.odd || !alone(b, s.0) { break }
+        let o = &b.recs[u.writer as usize].o;
+        if o.op != op::COPY || o.f & F_MEM != 0 || o.doff != 0 || o.c < w || !g.passed(u.writer, at) { break }
+        list.push(((o.a, o.aoff), u.writer));
+    }
+    list
+}
+
+/// Removes comparisons whose result follows from a branch that was taken to get there, like the bounds
+/// check of `v[i]` in a loop that runs while `i < v.len()`.
+pub(super) fn implied_tests(b: &mut Body) -> bool {
+    /// More blocks than this between the branch and the comparison are not searched.
+    const FAR: usize = 100;
+    let Some(g) = Graph::new(b) else { return false };
+    let c = count(b);
+    // What holds at the start of blocks that only one branch leads to, and the record that compared it
+    let mut facts: Vec<Option<(Test, u32)>> = vec![None; g.before.len()];
+    for k in 0..g.before.len() {
+        let &[p] = &g.before[k][..] else { continue };
+        if g.order[k] == u32::MAX { continue }
+        let last = g.from[p as usize + 1] - 1;
+        let r = &b.recs[last as usize];
+        if !is_branch(&r.o) || r.o.op == op::JMP || r.o.f & F_MEM != 0 || r.o.c == last + 1 || r.call.is_some() { continue }
+        let taken = r.o.c == g.from[k];
+        let Some(mut t) = Test::of(&r.o) else { continue };
+        let mut at = last;
+        // A bool from a comparison in the same block
+        let flag = (r.o.op != op::BREQ || matches!(r.o.imm, 0 | 1)) && t.w == 1 && t.a.1 == 0 && c[t.a.0 as usize].opaque == 0 && alone(b, t.a.0);
+        if flag && let Some(d) = (g.from[p as usize]..last).rev().find(|i| {
+            let o = &b.recs[*i as usize].o;
+            let (fields, n) = refs(o);
+            fields[..n].iter().any(|&(f, _, how)| how == How::Write && get(o, f).0 == t.a.0)
+        }) && b.recs[d as usize].o.op == op::CMP && let Some(made) = Test::of(&b.recs[d as usize].o) {
+            let holds = (t.cc == cmp::NE) == (t.imm == 0);
+            t = if holds { made } else { Test { cc: opposite(made.cc), ..made } };
+            at = d;
+        }
+        if !taken { t.cc = opposite(t.cc) }
+        facts[k] = Some((t, at));
+    }
+    if facts.iter().all(|f| f.is_none()) { return false }
+    let mut writers: Vec<Vec<u32>> = vec![vec![]; b.slots.len()];
+    for (i, r) in b.recs.iter().enumerate() {
+        let (fields, n) = refs(&r.o);
+        for &(f, w, how) in &fields[..n] {
+            let s = get(&r.o, f);
+            if how == How::Write { for s in s.0..=s.0 + reaches_rest(&b.slots, s, w) as u32 { writers[s as usize].push(i as u32) } }
+        }
+    }
+    // Whether a variable still has the value from record i at record j, which i always comes before.
+    let unchanged = |s: u32, i: u32, j: u32| {
+        if c[s as usize].opaque > 0 { return false }
+        let w = &writers[s as usize];
+        if w.len() <= 1 && w.iter().all(|w| *w < i && g.passed(*w, i)) { return true }
+        let written = |from: u32, to: u32| w.iter().any(|w| from <= *w && *w < to);
+        let (x, y) = (g.block_of(i), g.block_of(j));
+        // The record itself may write, after it has read.
+        if x == y && i < j { return !written(i, j) }
+        if written(i, g.from[x as usize + 1]) || written(g.from[y as usize], j) { return false }
+        let mut seen: Few = smallvec![];
+        let mut todo: Vec<u32> = g.before[y as usize].to_vec();
+        while let Some(k) = todo.pop() {
+            if k == x || g.order[k as usize] == u32::MAX || !insert(&mut seen, k) { continue }
+            if seen.len() > FAR || written(g.from[k as usize], g.from[k as usize + 1]) { return false }
+            todo.extend(&g.before[k as usize]);
+        }
+        true
+    };
+    let mut new = vec![];
+    for k in 0..g.before.len() as u32 {
+        if g.order[k as usize] == u32::MAX { continue }
+        for i in g.from[k as usize]..g.from[k as usize + 1] {
+            let Some(t) = Test::of(&b.recs[i as usize].o) else { continue };
+            let a = copies(b, &g, &c, t.a, i, t.w);
+            let other = t.b.map(|s| copies(b, &g, &c, s, i, t.w));
+            let (mut x, mut steps) = (k, 0);
+            let result = loop {
+                if let Some((fact, at)) = facts[x as usize] && fact.w == t.w && fact.b.is_some() == t.b.is_some() {
+                    let same = |fact: &Test| {
+                        // Where the value was copied must be after the branch, too.
+                        let holds = |list: &[(S, u32)], s: S| list.iter().any(|(y, j)| *y == s && g.dominates(x, g.block_of(*j)) && unchanged(s.0, at, *j));
+                        holds(&a, fact.a) && fact.b.is_none_or(|s| holds(other.as_ref().unwrap(), s))
+                    };
+                    let found = [Some(fact), fact.turned()].into_iter().flatten()
+                        .find_map(|f| f.decides(&Test { a: f.a, b: f.b, ..t }).filter(|_| same(&f)));
+                    if found.is_some() { break found }
+                }
+                let up = g.above[x as usize];
+                steps += 1;
+                if up == x || up == u32::MAX || steps > FAR { break None }
+                x = up;
+            };
+            if let Some(v) = result { new.push((i, v)) }
+        }
+    }
+    for &(i, v) in &new {
+        let o = &mut b.recs[i as usize].o;
+        let f = o.f & !(F_BIMM | F_SIGNED);
+        *o = match o.op {
+            op::CMP => Op { op: op::CONST, w: 1, f, dst: o.dst, doff: o.doff, imm: v as i64, ..Default::default() },
+            _ if v => Op { op: op::JMP, f, c: o.c, ..Default::default() },
+            _ => Op { f, ..Default::default() },
+        };
+    }
+    !new.is_empty()
 }
