@@ -42,7 +42,7 @@ use rustc_middle::ty::TyCtxt;
 use rustc_session::{CodegenBackendInit, EarlySession, Session};
 use rustc_session::config::LtoCli;
 use rustc_span::{Symbol, sym};
-use rustc_target::spec::{Arch, Os, PanicStrategy};
+use rustc_target::spec::{Arch, Os};
 
 use driver::GpuDriver;
 
@@ -91,9 +91,6 @@ impl CodegenBackend for GpuBackend {
     }
 
     fn codegen_crate(&self, tcx: TyCtxt<'_>) -> Box<dyn Any> {
-        if tcx.sess.target.os == Os::Windows && tcx.sess.panic_strategy() != PanicStrategy::Abort {
-            tcx.dcx().fatal("rustc_codegen_gpu does not support unwinding on Windows yet; pass `-Cpanic=abort`");
-        }
         Box::new(rustc_codegen_ssa::base::codegen_crate(GpuDriver, tcx))
     }
 

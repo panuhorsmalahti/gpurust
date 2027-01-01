@@ -10,14 +10,26 @@ const COMDAT: u32 = 0x1000;
 const NRELOC_OVFL: u32 = 0x0100_0000;
 const REL32: u16 = 4;
 const ADDR64: u16 = 1;
+const ADDR32NB: u16 = 3; // relative to the start of the program in memory
 const SECREL: u16 = 11;
 
+#[derive(Copy, Clone)]
+enum Target {
+    Symbol(u32),
+    /// The start of a section, by index.
+    Section(usize),
+}
+use Target::*;
+
+#[derive(Default)]
 struct Section {
     name: String,
     flags: u32,
+    /// The section that this one is kept or left out with.
+    owner: Option<usize>,
     align: u32,
     bytes: Vec<u8>,
-    relocs: Vec<(u32, u32, u16)>,
+    relocs: Vec<(u32, Target, u16)>,
 }
 
 pub fn write(m: &Module, code: &Code) -> Vec<u8> {
@@ -30,9 +42,10 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
     let comdat = if split { COMDAT } else { 0 };
     let ends = code.func_offsets.iter().skip(1).copied().chain([code.bytes.len() as u32]);
     let mut relocs = code.relocs.iter().peekable();
+    let mut text = vec![];
     for (i, (&start, end)) in code.func_offsets.iter().zip(ends).enumerate() {
         if split || i == 0 {
-            secs.push(Section { name: ".text".into(), flags: TEXT | comdat, align: 16, bytes: vec![], relocs: vec![] });
+            secs.push(Section { name: ".text".into(), flags: TEXT | comdat, align: 16, ..Default::default() });
         }
         let index = secs.len() as i16;
         let s = secs.last_mut().unwrap();
@@ -42,12 +55,14 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
         s.bytes.resize(at, 0xCC);
         s.bytes.extend_from_slice(&code.bytes[start as usize..end as usize]);
         defs[m.func_syms[i] as usize] = Some((index, at as u32, true));
+        text.push((index as usize - 1, at as u32));
         // Relocations are ordered by offset, like the functions.
         while let Some(r) = relocs.next_if(|r| r.off < end) {
-            s.relocs.push((at as u32 + r.off - start, r.sym, if r.kind == REL_SECREL { SECREL } else { REL32 }));
+            s.relocs.push((at as u32 + r.off - start, Symbol(r.sym), if r.kind == REL_SECREL { SECREL } else { REL32 }));
         }
     }
     debug_assert!(relocs.next().is_none());
+    unwind_tables(m, code, &text, split, &mut secs);
     let mut by_name: BTreeMap<(String, bool, Option<u32>), usize> = BTreeMap::new();
     for d in &m.data {
         let name = d.section.clone().unwrap_or(if m.syms[d.sym as usize].tls { ".tls$" } else if d.writable { ".data" } else { ".rdata" }.into());
@@ -56,7 +71,7 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
         let own = split && d.section.is_none() && (!d.relocs.is_empty() || linkage != Linkage::Local);
         let i = *by_name.entry((name.clone(), writable, own.then_some(d.sym))).or_insert_with(|| {
             let flags = if writable { DATA } else { RDATA } | if own { COMDAT } else { 0 };
-            secs.push(Section { name, flags, align: 1, bytes: vec![], relocs: vec![] });
+            secs.push(Section { name, flags, align: 1, ..Default::default() });
             secs.len() - 1
         });
         let s = &mut secs[i];
@@ -64,7 +79,7 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
         let at = s.bytes.len().next_multiple_of(d.align.max(1) as usize);
         s.bytes.resize(at, 0);
         s.bytes.extend_from_slice(&d.bytes);
-        s.relocs.extend(d.relocs.iter().map(|&(o, t)| (at as u32 + o, t, ADDR64)));
+        s.relocs.extend(d.relocs.iter().map(|&(o, t)| (at as u32 + o, Symbol(t), ADDR64)));
         for &s in d.aliases.iter().chain([&d.sym]) {
             defs[s as usize] = Some((i as i16 + 1, at as u32, false));
         }
@@ -83,10 +98,10 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
     };
 
     // A weak symbol takes three entries: its default, the symbol itself, and a record linking the two.
-    let weak = |s: &Symbol| matches!(s.linkage, Linkage::Weak | Linkage::WeakImport);
+    let weak = |s: &crate::gmir::Symbol| matches!(s.linkage, Linkage::Weak | Linkage::WeakImport);
     let mut index = vec![];
-    // A COMDAT section is described by a symbol and a record, which come first.
-    let mut count = 2 * secs.iter().filter(|s| s.flags & COMDAT != 0).count() as u32;
+    // Each section has a symbol with a record that describes it. They come first.
+    let mut count = 2 * secs.len() as u32;
     for s in &m.syms {
         index.push(count + weak(s) as u32);
         count += if weak(s) { 3 } else { 1 };
@@ -136,7 +151,11 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
         }
         for &(o, sym, ty) in &s.relocs {
             out.extend_from_slice(&o.to_le_bytes());
-            out.extend_from_slice(&index[sym as usize].to_le_bytes());
+            let at = match sym {
+                Symbol(s) => index[s as usize],
+                Section(i) => 2 * i as u32,
+            };
+            out.extend_from_slice(&at.to_le_bytes());
             out.extend_from_slice(&ty.to_le_bytes());
         }
     }
@@ -154,12 +173,14 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
         out.extend_from_slice(&(if func { 0x20u16 } else { 0 }).to_le_bytes());
         out.extend_from_slice(&[class, aux]);
     };
-    for (i, s) in secs.iter().enumerate().filter(|(_, s)| s.flags & COMDAT != 0) {
+    for (i, s) in secs.iter().enumerate() {
         entry(&mut out, &s.name, (i as i16 + 1, 0, false), 3, 1);
         out.extend_from_slice(&(s.bytes.len() as u32).to_le_bytes());
         out.extend_from_slice(&(s.relocs.len().min(0xffff) as u16).to_le_bytes());
-        out.extend_from_slice(&[0; 8]); // line numbers, checksum, associated section
-        out.extend_from_slice(&[1, 0, 0, 0]); // no duplicates
+        out.extend_from_slice(&[0; 6]); // line numbers, checksum
+        out.extend_from_slice(&(s.owner.map_or(0, |o| o + 1) as u16).to_le_bytes());
+        let selection = if s.owner.is_some() { 5 } else { (s.flags & COMDAT != 0) as u8 }; // associative, no duplicates
+        out.extend_from_slice(&[selection, 0, 0, 0]);
     }
     for ((s, d), &i) in m.syms.iter().zip(&defs).zip(&index) {
         if weak(s) {
@@ -177,4 +198,100 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
     strtab[..4].copy_from_slice(&n.to_le_bytes());
     out.extend_from_slice(&strtab);
     out
+}
+
+/// Adds the tables that let Windows walk through the code. `text` has the section and the offset of
+/// each function.
+fn unwind_tables(m: &Module, code: &Code, text: &[(usize, u32)], split: bool, secs: &mut Vec<Section>) {
+    let table = |name: &str, owner| {
+        Section { name: name.into(), flags: RDATA | if split { COMDAT } else { 0 }, owner: split.then_some(owner), align: 4, ..Default::default() }
+    };
+    // All functions start with `push rbp; mov rbp, rsp`, which is enough to undo the frame.
+    const PLAIN: [u8; 8] = [1, 4, 2, 5, 4, 0x03, 1, 0x50];
+    let plain = secs.len();
+    secs.push(Section { name: ".xdata".into(), flags: RDATA, align: 4, bytes: PLAIN.to_vec(), ..Default::default() });
+    let (mut pdata, mut xdata) = (usize::MAX, usize::MAX);
+    let mut calls = m.calls.iter().peekable();
+    let offset = |op: u32| code.op_offsets.get(op as usize).copied().unwrap_or(code.bytes.len() as u32);
+    for (i, f) in m.funcs.iter().enumerate() {
+        let (sec, at) = text[i];
+        let (first, last) = (f.op_start, f.op_start + f.op_count);
+        let split_at = m.funclets[i].min(last);
+        let local = |o: u32| at + o - offset(first);
+        if split || i == 0 {
+            pdata = secs.len();
+            secs.push(table(".pdata", sec));
+            xdata = usize::MAX;
+        }
+        for (from, to) in [(first, split_at), (split_at, last)] {
+            if from == to {
+                continue;
+            }
+            let funclet = from == m.funclets[i];
+            let mut scopes: Vec<(u32, u32, CallSite)> = vec![];
+            let mut previous = None;
+            while let Some(c) = calls.next_if(|c| c.op < to) {
+                let key = (c.pad != u32::MAX).then_some(c.pad);
+                // A call is identified by its return address, which is past its first byte and at
+                // most at the start of the next record.
+                let (begin, end) = (local(offset(c.op)) + 1, local(offset(c.op + 1)) + 1);
+                match scopes.last_mut() {
+                    Some(s) if key.is_some() && previous == key => s.1 = end,
+                    _ if key.is_some() => scopes.push((begin, end, *c)),
+                    _ => {}
+                }
+                previous = key;
+            }
+            let (info, info_at) = if !funclet && scopes.is_empty() {
+                (plain, 0)
+            } else {
+                if xdata == usize::MAX {
+                    xdata = secs.len();
+                    secs.push(table(".xdata", sec));
+                }
+                let x = &mut secs[xdata];
+                let at = x.bytes.len() as u32;
+                let flags = if scopes.is_empty() { 0 } else { 3 << 3 }; // has an exception and a termination handler
+                if funclet {
+                    // push rbp; push rbx; sub rsp, area
+                    x.bytes.extend_from_slice(&[1 | flags, 9, 5, 0, 9, 0x11]);
+                    x.bytes.extend_from_slice(&f.funclet_area().to_le_bytes());
+                    x.bytes.extend_from_slice(&[2, 0x30, 1, 0x50, 0, 0]);
+                } else {
+                    x.bytes.extend_from_slice(&PLAIN);
+                    x.bytes[at as usize] |= flags;
+                }
+                let address = |x: &mut Section, t: Target, v: u32| {
+                    x.relocs.push((x.bytes.len() as u32, t, ADDR32NB));
+                    x.bytes.extend_from_slice(&v.to_le_bytes());
+                };
+                if !scopes.is_empty() {
+                    address(x, Symbol(m.personality.unwrap()), 0);
+                    x.bytes.extend_from_slice(&(scopes.len() as u32).to_le_bytes());
+                }
+                for (begin, end, c) in scopes {
+                    address(x, Section(sec), begin);
+                    address(x, Section(sec), end);
+                    let pad = local(offset(c.pad));
+                    let (catch, terminate) = m.filters.unwrap();
+                    match c.action {
+                        PadAction::Cleanup => {
+                            address(x, Section(sec), pad);
+                            x.bytes.extend_from_slice(&[0; 4]);
+                        }
+                        PadAction::Catch | PadAction::Terminate => {
+                            address(x, Symbol(if c.action == PadAction::Catch { catch } else { terminate }), 0);
+                            address(x, Section(sec), pad);
+                        }
+                    }
+                }
+                (xdata, at)
+            };
+            let p = &mut secs[pdata];
+            for (t, v) in [(Section(sec), local(offset(from))), (Section(sec), local(offset(to))), (Section(info), info_at)] {
+                p.relocs.push((p.bytes.len() as u32, t, ADDR32NB));
+                p.bytes.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
 }

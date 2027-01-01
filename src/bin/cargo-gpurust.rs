@@ -19,9 +19,6 @@ fn main() {
         _ => vec![],
     };
     flags.extend(cli::flags());
-    if cfg!(windows) {
-        flags.push("-Zpanic-abort-tests".into()); // lets `cargo gpurust test` work without unwinding
-    }
     // Cargo does not notice when the backend itself is rebuilt, so make that change the flags.
     let built = std::fs::metadata(cli::backend()).and_then(|m| m.modified()).ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis());
@@ -30,7 +27,7 @@ fn main() {
     let mut cmd = Command::new("cargo");
     cmd.args(args).env("CARGO_ENCODED_RUSTFLAGS", flags.join("\x1f"));
     // With an explicit target, cargo applies these flags only to the program itself. Build scripts
-    // and proc macros keep using LLVM: they run on the host, and proc macros need unwinding.
+    // and proc macros keep using LLVM: they run on the host.
     if std::env::var_os("CARGO_BUILD_TARGET").is_none() {
         cmd.env("CARGO_BUILD_TARGET", if cfg!(windows) { "x86_64-pc-windows-msvc" } else { "x86_64-unknown-linux-gnu" });
     }

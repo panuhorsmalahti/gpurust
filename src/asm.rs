@@ -155,23 +155,31 @@ pub fn wrapper(
     if linux {
         write!(s, ".section .text.{name},\"ax\",@progbits\n.globl {name}\n.hidden {name}\n.type {name},@function\n{name}:\n.cfi_startproc\n").unwrap();
     } else {
-        write!(s, ".text\n.globl {name}\n{name}:\n").unwrap();
+        write!(s, ".text\n.globl {name}\n.seh_proc {name}\n{name}:\n").unwrap();
     }
     s += ".intel_syntax noprefix\n    push rbp\n";
     s += &cfi(".cfi_def_cfa_offset 16\n.cfi_offset 6, -16\n".into());
-    s += "    mov rbp, rsp\n";
-    s += &cfi(".cfi_def_cfa_register 6\n".into());
-    s += "    push rbx\n";
+    // Linux describes the frame relative to its start, Windows relative to its end.
+    s += if linux { "    mov rbp, rsp\n.cfi_def_cfa_register 6\n    push rbx\n" } else { ".seh_pushreg rbp\n    push rbx\n.seh_pushreg rbx\n" };
     s += &cfi(".cfi_offset 3, -24\n".into());
     for (i, (r, dwarf)) in gprs.iter().enumerate() {
         writeln!(s, "    push {r}").unwrap();
-        s += &cfi(format!(".cfi_offset {dwarf}, -{}\n", 32 + 8 * i));
+        s += &if linux { format!(".cfi_offset {dwarf}, -{}\n", 32 + 8 * i) } else { format!(".seh_pushreg {r}\n") };
     }
     if area > 0 {
         writeln!(s, "    sub rsp, {area}").unwrap();
+        if !linux {
+            writeln!(s, ".seh_stackalloc {area}").unwrap();
+        }
     }
     for (i, r) in vecs.iter().enumerate() {
         writeln!(s, "    movups [rsp + {}], {r}", 16 * i).unwrap();
+        if !linux {
+            writeln!(s, ".seh_savexmm {r}, {}", 16 * i).unwrap();
+        }
+    }
+    if !linux {
+        s += "    mov rbp, rsp\n.seh_setframe rbp, 0\n.seh_endprologue\n";
     }
     // LLVM keeps rbx for itself, so templates cannot name it as an operand.
     writeln!(s, "    mov rbx, {}", if linux { "rdi" } else { "rcx" }).unwrap();
@@ -233,7 +241,7 @@ pub fn wrapper(
         writeln!(s, ".L{name}_{i}:").unwrap();
         leave(&mut s, i);
     }
-    s += &cfi(format!(".cfi_endproc\n.size {name}, .-{name}\n"));
+    s += &if linux { format!(".cfi_endproc\n.size {name}, .-{name}\n") } else { ".seh_endproc\n".into() };
     s += ".att_syntax\n\n";
     Some(s)
 }

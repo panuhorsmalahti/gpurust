@@ -6,8 +6,8 @@ Usage: python tests/ui.py [--jobs N] [--shard I/N] [filter...]
 Fetch the tests first with scripts/fetch-rust-tests.sh.
 
 Covers tests marked run-pass, run-fail or run-crash. When the GPU build misbehaves, the same test
-is repeated with LLVM and identical flags. If that fails too, this runner (or -Cpanic=abort, on
-Windows) is to blame, and the test is reported as "no baseline" rather than as a backend failure.
+is repeated with LLVM and identical flags. If that fails too, this runner is to blame,
+and the test is reported as "no baseline" rather than as a backend failure.
 """
 import argparse, collections, concurrent.futures as cf, ctypes, difflib, json, os, re, shutil, subprocess, sys
 from pathlib import Path
@@ -16,7 +16,6 @@ ROOT = Path(__file__).resolve().parent.parent
 UI = ROOT / ".toolchain/rust/tests/ui"
 OUT = ROOT / "target/ui"
 PLATFORM = {"x86_64", "64bit", "nightly", "endian-little"}
-PANIC = ["-Cpanic=abort", "-Zpanic-abort-tests"] if os.name == "nt" else []  # no unwinding on Windows yet
 if os.name == "nt":
     DLL = ROOT / "target/debug/rustc_codegen_gpu.dll"
     DYLIB = ("", ".dll")
@@ -111,8 +110,6 @@ def build(src, rev, d, dest, gpu, env, test_dir, aux_name=None):
             cmd += ["--extern", "proc_macro"]
     else:
         cmd += ["-o", dest / "a.exe"]
-    if aux_name != "proc-macro":
-        cmd += PANIC
     if gpu:
         cmd.append(f"-Zcodegen-backend={DLL}")
     env = dict(env, **dict(v.split("=", 1) for v in d["rustc-env"] if "=" in v))
@@ -160,8 +157,6 @@ def one(job):
     d = directives(src, rev)
     if s := skip_reason(name, d):
         return name, "skipped", [s]
-    if PANIC and "needs-unwind" in d:
-        return name, "fail", ["unwinding (needs-unwind, not attempted)"]
     env = {k: v for k, v in os.environ.items() if not k.startswith("RUST_")}
     env.update(RUSTUP_TOOLCHAIN=CHANNEL)
     work = OUT / "work" / re.sub(r"[^A-Za-z0-9]+", "-", name)
@@ -227,15 +222,14 @@ def main():
     i, n = map(int, a.shard.split("/"))
     jobs = jobs[i - 1 :: n]
     (OUT / "native").mkdir(parents=True, exist_ok=True)
-    if os.name != "nt":
-        obj, lib = OUT / "native/helpers.o", OUT / "native/librust_test_helpers.a"
-        subprocess.run(["cc", "-O1", "-fPIC", "-c", ROOT / ".toolchain/rust/tests/auxiliary/rust_test_helpers.c", "-o", obj], check=True)
-        subprocess.run(["ar", "rcs", lib, obj], check=True)
-    # rustup's toolchains contain only a stub of the libc crate that many tests use.
+    # A package that builds the C library that the tests call, and the libc crate that many of them
+    # use, of which rustup's toolchains contain only a stub.
     proj = OUT / "libc"
     (proj / "src").mkdir(parents=True, exist_ok=True)
-    (proj / "Cargo.toml").write_text('[package]\nname = "uses-libc"\nedition = "2021"\n[dependencies]\nlibc = "0.2"\n[workspace]\n')
+    (proj / "Cargo.toml").write_text('[package]\nname = "uses-libc"\nedition = "2021"\n[dependencies]\nlibc = "0.2"\n[build-dependencies]\ncc = "1"\n[workspace]\n')
     (proj / "src/lib.rs").write_text("pub use libc;\n")
+    helpers = (ROOT / ".toolchain/rust/tests/auxiliary/rust_test_helpers.c").as_posix()
+    (proj / "build.rs").write_text('fn main() { cc::Build::new().file("%s").opt_level(1).warnings(false).out_dir("%s").compile("rust_test_helpers"); }' % (helpers, (OUT / "native").as_posix()))
     subprocess.run(["cargo", "build", "-q", "--manifest-path", proj / "Cargo.toml", "--target-dir", proj / "target"], check=True)
     LIBC = proj / "target/debug/liblibc.rlib"
     results = []

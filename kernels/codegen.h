@@ -140,6 +140,10 @@ HD void bin_regs(Enc& e, u32 k, u32 w, bool sg) {
 
 struct Frame { const u32* off; const Func* funcs; const u32* op_off; };
 
+// Register that the slots of a record are relative to: the function's rbp, unless its frame has
+// slots with an alignment that the distance to rbp cannot express.
+#define SB ((o.f & F_RSP) ? RSP : (o.f & F_RBX) ? RBX : RBP)
+
 HD void bin128(Enc& e, const Op& o, i32 D, i32 A, i32 B) {
     u32 lo = 0, hi = 0;
     switch (o.cc) {
@@ -149,23 +153,23 @@ HD void bin128(Enc& e, const Op& o, i32 D, i32 A, i32 B) {
     case B_OR:  lo = hi = 0x0B; break;
     case B_XOR: lo = hi = 0x33; break;
     case B_MUL: // truncated product; correct for both signednesses
-        e.ld(RAX, 8, false, RSP, A);
-        e.ld(R8, 8, false, RSP, A + 8);
-        e.ld(RCX, 8, false, RSP, B);
-        e.ld(R9, 8, false, RSP, B + 8);
+        e.ld(RAX, 8, false, SB, A);
+        e.ld(R8, 8, false, SB, A + 8);
+        e.ld(RCX, 8, false, SB, B);
+        e.ld(R9, 8, false, SB, B + 8);
         e.rr(0, 1, 0x0FAF, R8, RCX);
         e.rr(0, 1, 0x0FAF, R9, RAX);
         e.rr(0, 1, 0xF7, 4, RCX);       // rdx:rax = rax * rcx
         e.rr(0, 1, 0x01, R8, RDX);
         e.rr(0, 1, 0x01, R9, RDX);
-        e.st(RAX, 8, RSP, D); e.st(RDX, 8, RSP, D + 8);
+        e.st(RAX, 8, SB, D); e.st(RDX, 8, SB, D + 8);
         return;
     case B_SHL:
     case B_SHR: {
         bool l = o.cc == B_SHL, sg = o.f & F_SIGNED;
-        e.ld(RAX, 8, false, RSP, A);
-        e.ld(RDX, 8, false, RSP, A + 8);
-        if (o.f & F_BIMM) e.movi(RCX, o.imm); else e.ld(RCX, 1, false, RSP, B);
+        e.ld(RAX, 8, false, SB, A);
+        e.ld(RDX, 8, false, SB, A + 8);
+        if (o.f & F_BIMM) e.movi(RCX, o.imm); else e.ld(RCX, 1, false, SB, B);
         if (l) { e.rr(0, 1, 0x0FA5, RAX, RDX); e.rr(0, 1, 0xD3, 4, RAX); }  // shld rdx,rax,cl; shl rax
         else { e.rr(0, 1, 0x0FAD, RDX, RAX); e.rr(0, 1, 0xD3, sg ? 7 : 5, RDX); } // shrd rax,rdx,cl
         // if (cl & 64): move halves
@@ -175,24 +179,24 @@ HD void bin128(Enc& e, const Op& o, i32 D, i32 A, i32 B) {
         e.b(0xF6); e.b(0xC1); e.b(64); // test cl, 64
         if (l) { e.rr(0, 1, 0x0F45, RDX, RAX); e.rr(0, 1, 0x0F45, RAX, R8); }
         else { e.rr(0, 1, 0x0F45, RAX, RDX); e.rr(0, 1, 0x0F45, RDX, R8); }
-        e.st(RAX, 8, RSP, D); e.st(RDX, 8, RSP, D + 8);
+        e.st(RAX, 8, SB, D); e.st(RDX, 8, SB, D + 8);
         return;
     }
     default: e.b(0x0F); e.b(0x0B); return;
     }
-    e.ld(RAX, 8, false, RSP, A);
-    e.ld(RDX, 8, false, RSP, A + 8);
-    e.rm(0, 1, lo, RAX, RSP, B);
-    e.rm(0, 1, hi, RDX, RSP, B + 8);
+    e.ld(RAX, 8, false, SB, A);
+    e.ld(RDX, 8, false, SB, A + 8);
+    e.rm(0, 1, lo, RAX, SB, B);
+    e.rm(0, 1, hi, RDX, SB, B + 8);
     if (o.op == OP_OVF) e.setcc((o.f & F_SIGNED) ? 0x0 : 0x2, RCX);
-    e.st(RAX, 8, RSP, D); e.st(RDX, 8, RSP, D + 8);
+    e.st(RAX, 8, SB, D); e.st(RDX, 8, SB, D + 8);
 }
 
 HD void encode(Enc& e, const Op& o, u32 idx, const Frame& fr) {
     const bool sg = o.f & F_SIGNED;
     const u32 w = o.w;
 #define SLOT(s, off_) ((i32)(fr.off[s] + (off_)))
-#define LOAD_B(r) do { if (o.f & F_BIMM) e.movi(r, o.imm); else e.ld(r, w, sg, RSP, SLOT(o.b, o.boff)); } while (0)
+#define LOAD_B(r) do { if (o.f & F_BIMM) e.movi(r, o.imm); else e.ld(r, w, sg, SB, SLOT(o.b, o.boff)); } while (0)
     switch (o.op) {
     case OP_FUNC: {
         const Func& f = fr.funcs[o.c];
@@ -219,29 +223,51 @@ HD void encode(Enc& e, const Op& o, u32 idx, const Frame& fr) {
         e.rm(0, 1, 0x8D, RSP, RBP, 0);   // lea rsp, [rbp]
         e.b(0x5D); e.b(0xC3);
         break;
+    case OP_FUNCLET: {
+        const Func& f = fr.funcs[o.c];
+        e.b(0x55); e.b(0x53);            // push rbp; push rbx
+        e.alui(5, 1, RSP, (i32)funclet_area(f));
+        e.rr(0, 1, 0x89, RDX, RBP);
+        if (f.max_align > 16) {
+            e.rm(0, 1, 0x8D, RBX, RDX, -(i32)f.frame_size);
+            e.alui(4, 1, RBX, -(i32)f.max_align);
+        }
+        e.b(0xFF); e.b(0xE0);            // jmp rax
+        break;
+    }
+    case OP_FUNCRET:
+        e.alui(0, 1, RSP, (i32)funclet_area(fr.funcs[o.c]));
+        e.b(0x5B); e.b(0x5D); e.b(0xC3);
+        break;
+    case OP_THUNK: {
+        const i32 here = fr.op_off ? (i32)fr.op_off[idx] : 0;
+        e.b(0x48); e.b(0x8D); e.b(0x05); e.d(fr.op_off ? (u32)((i32)fr.op_off[o.a] - here - 7) : 0);
+        e.b(0xE9); e.d(fr.op_off ? (u32)((i32)fr.op_off[o.c] - here - 12) : 0);
+        break;
+    }
     case OP_CONST:
-        e.movi(RAX, o.imm); e.st(RAX, w, RSP, SLOT(o.dst, o.doff));
+        e.movi(RAX, o.imm); e.st(RAX, w, SB, SLOT(o.dst, o.doff));
         break;
     case OP_COPY:
-        copy_bytes(e, RSP, SLOT(o.dst, o.doff), RSP, SLOT(o.a, o.aoff), o.c);
+        copy_bytes(e, SB, SLOT(o.dst, o.doff), SB, SLOT(o.a, o.aoff), o.c);
         break;
     case OP_LOAD:
-        e.ld(RCX, 8, false, RSP, SLOT(o.a, o.aoff));
-        copy_bytes(e, RSP, SLOT(o.dst, o.doff), RCX, (i32)o.imm, o.c);
+        e.ld(RCX, 8, false, SB, SLOT(o.a, o.aoff));
+        copy_bytes(e, SB, SLOT(o.dst, o.doff), RCX, (i32)o.imm, o.c);
         break;
     case OP_STORE:
-        e.ld(RCX, 8, false, RSP, SLOT(o.a, o.aoff));
-        copy_bytes(e, RCX, (i32)o.imm, RSP, SLOT(o.b, o.boff), o.c);
+        e.ld(RCX, 8, false, SB, SLOT(o.a, o.aoff));
+        copy_bytes(e, RCX, (i32)o.imm, SB, SLOT(o.b, o.boff), o.c);
         break;
     case OP_LEA:
         if (o.f & F_STACK) e.rm(0, 1, 0x8D, RAX, o.cc ? RSP : RBP, (i32)o.c);
-        else e.rm(0, 1, 0x8D, RAX, RSP, SLOT(o.a, o.aoff));
-        e.st(RAX, 8, RSP, SLOT(o.dst, o.doff));
+        else e.rm(0, 1, 0x8D, RAX, SB, SLOT(o.a, o.aoff));
+        e.st(RAX, 8, SB, SLOT(o.dst, o.doff));
         break;
     case OP_SYMADDR:
         if (o.cc == S_DIRECT) { e.b(0x48); e.b(0x8D); e.b(0x05); e.rel(REL_PC, o.c, (i32)o.imm); } // lea rax, [rip+sym]
         else if (o.cc == S_SECREL) { // Windows thread-locals: the thread's block for this module, plus an offset
-            e.ld(RCX, 4, false, RSP, SLOT(o.a, o.aoff));
+            e.ld(RCX, 4, false, SB, SLOT(o.a, o.aoff));
             e.b(0x65); e.b(0x48); e.b(0x8B); e.b(0x04); e.b(0x25); e.d(0x58); // mov rax, gs:[0x58]
             e.b(0x48); e.b(0x8B); e.b(0x04); e.b(0xC8);                       // mov rax, [rax+rcx*8]
             e.b(0x48); e.b(0x05); e.rel(REL_SECREL, o.c, (i32)o.imm);         // add rax, sym@secrel
@@ -253,22 +279,22 @@ HD void encode(Enc& e, const Op& o, u32 idx, const Frame& fr) {
             }
             if (o.imm) e.alui(0, 1, RAX, (i32)o.imm);
         }
-        e.st(RAX, 8, RSP, SLOT(o.dst, o.doff));
+        e.st(RAX, 8, SB, SLOT(o.dst, o.doff));
         break;
     case OP_BIN:
         if (w == 16) { bin128(e, o, SLOT(o.dst, o.doff), SLOT(o.a, o.aoff), (o.f & F_BIMM) ? 0 : SLOT(o.b, o.boff)); break; }
-        e.ld(RAX, w, sg, RSP, SLOT(o.a, o.aoff));
+        e.ld(RAX, w, sg, SB, SLOT(o.a, o.aoff));
         LOAD_B(RCX);
         bin_regs(e, o.cc, w, sg);
-        e.st(RAX, w, RSP, SLOT(o.dst, o.doff));
+        e.st(RAX, w, SB, SLOT(o.dst, o.doff));
         break;
     case OP_OVF:
         if (w == 16) {
             bin128(e, o, SLOT(o.dst, o.doff), SLOT(o.a, o.aoff), SLOT(o.b, o.boff));
-            e.st(RCX, 1, RSP, SLOT(o.dst, o.c));
+            e.st(RCX, 1, SB, SLOT(o.dst, o.c));
             break;
         }
-        e.ld(RAX, w, sg, RSP, SLOT(o.a, o.aoff));
+        e.ld(RAX, w, sg, SB, SLOT(o.a, o.aoff));
         LOAD_B(RCX);
         if (w == 8) {
             if (o.cc == B_MUL && !sg) { e.rr(0, 1, 0xF7, 4, RCX); e.setcc(0x0, RCX); }
@@ -281,47 +307,47 @@ HD void encode(Enc& e, const Op& o, u32 idx, const Frame& fr) {
             e.rr(0, 1, 0x39, RDX, RAX);
             e.setcc(0x5, RCX);
         }
-        e.st(RAX, w, RSP, SLOT(o.dst, o.doff));
-        e.st(RCX, 1, RSP, SLOT(o.dst, o.c));
+        e.st(RAX, w, SB, SLOT(o.dst, o.doff));
+        e.st(RCX, 1, SB, SLOT(o.dst, o.c));
         break;
     case OP_CMP: {
         u32 k = o.cc;
         if (w == 16) {
             u32 a = o.a, ao = o.aoff, b = o.b, bo = o.boff;
             if (k == C_GT || k == C_LE) { u32 t = a; a = b; b = t; t = ao; ao = bo; bo = t; k = k == C_GT ? C_LT : C_GE; }
-            e.ld(RAX, 8, false, RSP, SLOT(a, ao));
-            e.ld(RDX, 8, false, RSP, SLOT(a, ao + 8));
+            e.ld(RAX, 8, false, SB, SLOT(a, ao));
+            e.ld(RDX, 8, false, SB, SLOT(a, ao + 8));
             if (k == C_EQ || k == C_NE) {
-                e.rm(0, 1, 0x33, RAX, RSP, SLOT(b, bo));
-                e.rm(0, 1, 0x33, RDX, RSP, SLOT(b, bo + 8));
+                e.rm(0, 1, 0x33, RAX, SB, SLOT(b, bo));
+                e.rm(0, 1, 0x33, RDX, SB, SLOT(b, bo + 8));
                 e.rr(0, 1, 0x09, RDX, RAX);
             } else {
-                e.rm(0, 1, 0x3B, RAX, RSP, SLOT(b, bo));
-                e.rm(0, 1, 0x1B, RDX, RSP, SLOT(b, bo + 8));
+                e.rm(0, 1, 0x3B, RAX, SB, SLOT(b, bo));
+                e.rm(0, 1, 0x1B, RDX, SB, SLOT(b, bo + 8));
             }
         } else {
-            e.ld(RAX, w, sg, RSP, SLOT(o.a, o.aoff));
+            e.ld(RAX, w, sg, SB, SLOT(o.a, o.aoff));
             LOAD_B(RCX);
             e.rr(0, 1, 0x39, RCX, RAX);
         }
         e.setcc(cond_code(k, sg), RAX);
-        e.st(RAX, 1, RSP, SLOT(o.dst, o.doff));
+        e.st(RAX, 1, SB, SLOT(o.dst, o.doff));
         break;
     }
     case OP_UN: {
         i32 D = SLOT(o.dst, o.doff), A = SLOT(o.a, o.aoff);
         if (w == 16) {
-            e.ld(RAX, 8, false, RSP, A); e.ld(RDX, 8, false, RSP, A + 8);
+            e.ld(RAX, 8, false, SB, A); e.ld(RDX, 8, false, SB, A + 8);
             if (o.cc == U_NOT) { e.rr(0, 1, 0xF7, 2, RAX); e.rr(0, 1, 0xF7, 2, RDX); }
             else if (o.cc == U_NEG) {
                 e.rr(0, 1, 0xF7, 3, RAX);        // neg rax: CF = (rax != 0)
                 e.alui(2, 1, RDX, 0);            // adc rdx, 0
                 e.rr(0, 1, 0xF7, 3, RDX);        // neg rdx
             } else { e.b(0x0F); e.b(0x0B); }
-            e.st(RAX, 8, RSP, D); e.st(RDX, 8, RSP, D + 8);
+            e.st(RAX, 8, SB, D); e.st(RDX, 8, SB, D + 8);
             break;
         }
-        e.ld(RAX, w, false, RSP, A);
+        e.ld(RAX, w, false, SB, A);
         switch (o.cc) {
         case U_NEG: e.rr(0, 1, 0xF7, 3, RAX); break;
         case U_NOT: e.rr(0, 1, 0xF7, 2, RAX); break;
@@ -361,28 +387,28 @@ HD void encode(Enc& e, const Op& o, u32 idx, const Frame& fr) {
             break;
         }
         // Counting ops produce a u32 regardless of the operand width.
-        e.st(RAX, (o.cc == U_CLZ || o.cc == U_CTZ || o.cc == U_POPCNT) ? 4 : w, RSP, D);
+        e.st(RAX, (o.cc == U_CLZ || o.cc == U_CTZ || o.cc == U_POPCNT) ? 4 : w, SB, D);
         break;
     }
     case OP_EXT:
-        e.ld(RAX, w >= 8 ? 8 : w, sg, RSP, SLOT(o.a, o.aoff));
-        e.st(RAX, o.cc >= 8 ? 8 : o.cc, RSP, SLOT(o.dst, o.doff));
+        e.ld(RAX, w >= 8 ? 8 : w, sg, SB, SLOT(o.a, o.aoff));
+        e.st(RAX, o.cc >= 8 ? 8 : o.cc, SB, SLOT(o.dst, o.doff));
         if (o.cc == 16) {
-            if (w == 16) e.ld(RAX, 8, false, RSP, SLOT(o.a, o.aoff + 8));
+            if (w == 16) e.ld(RAX, 8, false, SB, SLOT(o.a, o.aoff + 8));
             else if (sg) e.shi(7, 1, RAX, 63);
             else e.movi(RAX, 0);
-            e.st(RAX, 8, RSP, SLOT(o.dst, o.doff + 8));
+            e.st(RAX, 8, SB, SLOT(o.dst, o.doff + 8));
         }
         break;
     case OP_SELECT:
         for (u32 i = 0; i < w; i += 8) {
             u32 ww = w > 8 ? 8 : w;
-            e.ld(RAX, ww, false, RSP, SLOT(o.a, o.aoff + i));
-            e.ld(RCX, ww, false, RSP, SLOT(o.b, o.boff + i));
-            e.ld(RDX, 1, false, RSP, SLOT(o.c, 0));
+            e.ld(RAX, ww, false, SB, SLOT(o.a, o.aoff + i));
+            e.ld(RCX, ww, false, SB, SLOT(o.b, o.boff + i));
+            e.ld(RDX, 1, false, SB, SLOT(o.c, 0));
             e.rr(0, 0, 0x85, RDX, RDX);
             e.rr(0, 1, 0x0F44, RAX, RCX);
-            e.st(RAX, ww, RSP, SLOT(o.dst, o.doff + i));
+            e.st(RAX, ww, SB, SLOT(o.dst, o.doff + i));
         }
         break;
     case OP_JMP:
@@ -391,7 +417,7 @@ HD void encode(Enc& e, const Op& o, u32 idx, const Frame& fr) {
     case OP_BRZ:
     case OP_BRNZ:
     case OP_BREQ: {
-        e.ld(RAX, w >= 8 ? 8 : w, false, RSP, SLOT(o.a, o.aoff));
+        e.ld(RAX, w >= 8 ? 8 : w, false, SB, SLOT(o.a, o.aoff));
         if (o.op == OP_BREQ) { e.movi(RCX, o.imm); e.rr(0, 1, 0x39, RCX, RAX); }
         else e.rr(0, 1, 0x85, RAX, RAX);
         i32 t = fr.op_off ? (i32)(fr.op_off[o.c] - fr.op_off[idx] - (e.n + 6)) : 0;
@@ -401,37 +427,37 @@ HD void encode(Enc& e, const Op& o, u32 idx, const Frame& fr) {
     case OP_ARG: {
         i32 A = SLOT(o.a, o.aoff);
         if (o.f & F_STACK) {
-            for (u32 i = 0; i < w; i += 8) { e.ld(RAX, w > 8 ? 8 : w, sg, RSP, A + i); e.st(RAX, 8, o.cc ? RBP : RSP, (i32)(o.c + i)); }
+            for (u32 i = 0; i < w; i += 8) { e.ld(RAX, w > 8 ? 8 : w, sg, SB, A + i); e.st(RAX, 8, o.cc ? RBP : RSP, (i32)(o.c + i)); }
         } else if (o.f & F_FLOAT) {
-            if (w == 16) e.rm(0, 0, 0x0F10, o.cc, RSP, A); else e.sse(w, 0x0F10, o.cc, RSP, A);
-        } else e.ld(o.cc, w, sg, RSP, A);
+            if (w == 16) e.rm(0, 0, 0x0F10, o.cc, SB, A); else e.sse(w, 0x0F10, o.cc, SB, A);
+        } else e.ld(o.cc, w, sg, SB, A);
         break;
     }
     case OP_CALL: e.b(0xE8); e.rel(REL_CALL, o.c, 0); break;
     case OP_TAIL:
-        if (o.cc) e.ld(RAX, 8, false, RSP, SLOT(o.a, o.aoff));
+        if (o.cc) e.ld(RAX, 8, false, SB, SLOT(o.a, o.aoff));
         e.rm(0, 1, 0x8D, RSP, RBP, 0);
         e.b(0x5D);
         if (o.cc) { e.b(0xFF); e.b(0xE0); } else { e.b(0xE9); e.rel(REL_CALL, o.c, 0); }
         break;
-    case OP_CALLP: e.rm(0, 0, 0xFF, 2, RSP, SLOT(o.a, o.aoff)); break;
+    case OP_CALLP: e.rm(0, 0, 0xFF, 2, SB, SLOT(o.a, o.aoff)); break;
     case OP_RETGET:
-        if (w == 16) e.rm(0, 0, 0x0F11, o.cc, RSP, SLOT(o.dst, o.doff)); // movups
-        else if (o.f & F_FLOAT) e.fst(w, o.cc, RSP, SLOT(o.dst, o.doff));
-        else e.st(o.cc ? RDX : RAX, w, RSP, SLOT(o.dst, o.doff));
+        if (w == 16) e.rm(0, 0, 0x0F11, o.cc, SB, SLOT(o.dst, o.doff)); // movups
+        else if (o.f & F_FLOAT) e.fst(w, o.cc, SB, SLOT(o.dst, o.doff));
+        else e.st(o.cc ? RDX : RAX, w, SB, SLOT(o.dst, o.doff));
         break;
     case OP_RETSET:
-        if (w == 16) e.rm(0, 0, 0x0F10, o.cc, RSP, SLOT(o.a, o.aoff));
-        else if (o.f & F_FLOAT) e.sse(w, 0x0F10, o.cc, RSP, SLOT(o.a, o.aoff));
-        else e.ld(o.cc ? RDX : RAX, w, sg, RSP, SLOT(o.a, o.aoff));
+        if (w == 16) e.rm(0, 0, 0x0F10, o.cc, SB, SLOT(o.a, o.aoff));
+        else if (o.f & F_FLOAT) e.sse(w, 0x0F10, o.cc, SB, SLOT(o.a, o.aoff));
+        else e.ld(o.cc ? RDX : RAX, w, sg, SB, SLOT(o.a, o.aoff));
         break;
     case OP_PARAM: {
         i32 D = SLOT(o.dst, o.doff);
         if (o.f & F_STACK) {
-            for (u32 i = 0; i < w; i += 8) { u32 ww = w > 8 ? 8 : w; e.ld(RAX, ww, false, RBP, (i32)(o.c + i)); e.st(RAX, ww, RSP, D + i); }
+            for (u32 i = 0; i < w; i += 8) { u32 ww = w > 8 ? 8 : w; e.ld(RAX, ww, false, RBP, (i32)(o.c + i)); e.st(RAX, ww, SB, D + i); }
         } else if (o.f & F_FLOAT) {
-            if (w == 16) e.rm(0, 0, 0x0F11, o.cc, RSP, D); else e.fst(w, o.cc, RSP, D);
-        } else e.st(o.cc, w, RSP, D);
+            if (w == 16) e.rm(0, 0, 0x0F11, o.cc, SB, D); else e.fst(w, o.cc, SB, D);
+        } else e.st(o.cc, w, SB, D);
         break;
     }
     case OP_TRAP:
@@ -440,30 +466,30 @@ HD void encode(Enc& e, const Op& o, u32 idx, const Frame& fr) {
         break;
     case OP_FBIN: {
         const u32 k[4] = {0x0F58, 0x0F5C, 0x0F59, 0x0F5E};
-        e.sse(w, 0x0F10, 0, RSP, SLOT(o.a, o.aoff));
-        e.sse(w, k[o.cc & 3], 0, RSP, SLOT(o.b, o.boff));
-        e.sse(w, 0x0F11, 0, RSP, SLOT(o.dst, o.doff));
+        e.sse(w, 0x0F10, 0, SB, SLOT(o.a, o.aoff));
+        e.sse(w, k[o.cc & 3], 0, SB, SLOT(o.b, o.boff));
+        e.sse(w, 0x0F11, 0, SB, SLOT(o.dst, o.doff));
         break;
     }
     case OP_FSQRT:
-        e.sse(w, 0x0F51, 0, RSP, SLOT(o.a, o.aoff));
-        e.sse(w, 0x0F11, 0, RSP, SLOT(o.dst, o.doff));
+        e.sse(w, 0x0F51, 0, SB, SLOT(o.a, o.aoff));
+        e.sse(w, 0x0F11, 0, SB, SLOT(o.dst, o.doff));
         break;
     case OP_FCMP: {
         // ucomis sets CF for "unordered", so < and <= are tested as swapped > and >=.
         bool swap = o.cc == C_LT || o.cc == C_LE;
         i32 A = SLOT(o.a, o.aoff), B = SLOT(o.b, o.boff);
-        e.sse(w, 0x0F10, 0, RSP, swap ? B : A);
-        e.rm(w == 8 ? 0x66 : 0, 0, 0x0F2E, 0, RSP, swap ? A : B);
+        e.sse(w, 0x0F10, 0, SB, swap ? B : A);
+        e.rm(w == 8 ? 0x66 : 0, 0, 0x0F2E, 0, SB, swap ? A : B);
         if (o.cc == C_EQ) { e.setcc(0xB, RCX); e.setcc(0x4, RAX); e.rr(0, 0, 0x21, RCX, RAX); }
         else if (o.cc == C_NE) { e.setcc(0xA, RCX); e.setcc(0x5, RAX); e.rr(0, 0, 0x09, RCX, RAX); }
         else e.setcc((o.cc == C_LT || o.cc == C_GT) ? 0x7 : 0x3, RAX);
-        e.st(RAX, 1, RSP, SLOT(o.dst, o.doff));
+        e.st(RAX, 1, SB, SLOT(o.dst, o.doff));
         break;
     }
     case OP_I2F: {
         u32 p = o.cc == 8 ? 0xF2 : 0xF3;
-        e.ld(RAX, w, sg, RSP, SLOT(o.a, o.aoff));
+        e.ld(RAX, w, sg, SB, SLOT(o.a, o.aoff));
         if (w == 8 && !sg) {
             // Values with the top bit set: halve with a sticky low bit, convert, then double.
             e.rr(0, 1, 0x89, RAX, RCX); e.shi(5, 1, RCX, 1);
@@ -476,12 +502,12 @@ HD void encode(Enc& e, const Op& o, u32 idx, const Frame& fr) {
             e.b(0x74); e.b(0x04);                   // jz +4
             e.b(p); e.b(0x0F); e.b(0x58); e.b(0xC0); // adds xmm0, xmm0
         } else { e.b(p); e.b(0x48); e.b(0x0F); e.b(0x2A); e.b(0xC0); }
-        e.sse(o.cc, 0x0F11, 0, RSP, SLOT(o.dst, o.doff));
+        e.sse(o.cc, 0x0F11, 0, SB, SLOT(o.dst, o.doff));
         break;
     }
     case OP_F2F:
-        e.sse(w, 0x0F5A, 0, RSP, SLOT(o.a, o.aoff)); // cvtss2sd / cvtsd2ss
-        e.sse(o.cc, 0x0F11, 0, RSP, SLOT(o.dst, o.doff));
+        e.sse(w, 0x0F5A, 0, SB, SLOT(o.a, o.aoff)); // cvtss2sd / cvtsd2ss
+        e.sse(o.cc, 0x0F11, 0, SB, SLOT(o.dst, o.doff));
         break;
     case OP_F2I: {
         // Rust `as` semantics: saturate at the bounds, NaN becomes 0.
@@ -489,7 +515,7 @@ HD void encode(Enc& e, const Op& o, u32 idx, const Frame& fr) {
         i32 A = SLOT(o.a, o.aoff);
         u32 p = 0xF2;
         // Work in f64: exact for f32 inputs and for every power-of-two bound.
-        if (w == 4) e.rm(0xF3, 0, 0x0F5A, 0, RSP, A); else e.rm(0xF2, 0, 0x0F10, 0, RSP, A);
+        if (w == 4) e.rm(0xF3, 0, 0x0F5A, 0, SB, A); else e.rm(0xF2, 0, 0x0F10, 0, SB, A);
         u32 hi_exp = sg ? bits - 1 : bits;               // upper bound 2^hi_exp, exclusive
         u64 himask = bits == 64 ? ~0ull : (1ull << bits) - 1;
         u64 maxv = sg ? himask >> 1 : himask, minv = sg ? (maxv + 1) : 0;
@@ -518,30 +544,30 @@ HD void encode(Enc& e, const Op& o, u32 idx, const Frame& fr) {
         e.movi(RCX, 0);
         e.b(0x66); e.b(0x0F); e.b(0x2E); e.b(0xC0);                // ucomisd xmm0, xmm0
         e.rr(0, 1, 0x0F4A, RAX, RCX);                              // cmovp: NaN
-        e.st(RAX, o.cc, RSP, SLOT(o.dst, o.doff));
+        e.st(RAX, o.cc, SB, SLOT(o.dst, o.doff));
         break;
     }
     case OP_XCHG:
     case OP_XADD:
-        e.ld(RAX, w, false, RSP, SLOT(o.b, o.boff));
-        e.ld(RCX, 8, false, RSP, SLOT(o.a, o.aoff));
+        e.ld(RAX, w, false, SB, SLOT(o.b, o.boff));
+        e.ld(RCX, 8, false, SB, SLOT(o.a, o.aoff));
         if (o.op == OP_XADD) {
             e.b(0xF0);
             e.rm(w == 2 ? 0x66 : 0, w == 8, w == 1 ? 0x0FC0 : 0x0FC1, RAX, RCX, 0);
         } else e.rm(w == 2 ? 0x66 : 0, w == 8, w == 1 ? 0x86 : 0x87, RAX, RCX, 0);
-        e.st(RAX, w, RSP, SLOT(o.dst, o.doff));
+        e.st(RAX, w, SB, SLOT(o.dst, o.doff));
         break;
     case OP_CAS:
-        e.ld(RAX, w, false, RSP, SLOT(o.b, o.boff));
-        e.ld(RDX, w, false, RSP, SLOT(o.c, (u32)o.imm));
-        e.ld(RCX, 8, false, RSP, SLOT(o.a, o.aoff));
+        e.ld(RAX, w, false, SB, SLOT(o.b, o.boff));
+        e.ld(RDX, w, false, SB, SLOT(o.c, (u32)o.imm));
+        e.ld(RCX, 8, false, SB, SLOT(o.a, o.aoff));
         e.b(0xF0); e.rm(w == 2 ? 0x66 : 0, w == 8, w == 1 ? 0x0FB0 : 0x0FB1, RDX, RCX, 0);
-        e.st(RAX, w, RSP, SLOT(o.dst, o.doff));
+        e.st(RAX, w, SB, SLOT(o.dst, o.doff));
         break;
     case OP_RMW: {
         // r8 = ptr, r9 = operand; loop: rax = old, r10 = new; cmpxchg
-        e.ld(R8, 8, false, RSP, SLOT(o.a, o.aoff));
-        e.ld(R9, w, sg, RSP, SLOT(o.b, o.boff));
+        e.ld(R8, 8, false, SB, SLOT(o.a, o.aoff));
+        e.ld(R9, w, sg, SB, SLOT(o.b, o.boff));
         e.ld(R11, w, sg, R8, 0);
         u32 top = e.n;
         e.rr(0, 1, 0x89, R11, RAX);
@@ -556,7 +582,7 @@ HD void encode(Enc& e, const Op& o, u32 idx, const Frame& fr) {
         e.b(m.n + 5);
         e.ext(RAX, w, sg); e.rr(0, 1, 0x89, RAX, R11);
         e.b(0xE9); e.d(top - (e.n + 4));
-        e.st(R11, w, RSP, SLOT(o.dst, o.doff));
+        e.st(R11, w, SB, SLOT(o.dst, o.doff));
         break;
     }
     case OP_VEC: {
@@ -565,14 +591,14 @@ HD void encode(Enc& e, const Op& o, u32 idx, const Frame& fr) {
         const u32 pfx = (v >> V_PFX) & 3, map = (v >> V_MAP) & 3, res = (v >> V_RES) & 7;
         const u32 aw = 1u << ((v >> V_AW) & 7), bw = 1u << ((v >> V_BW) & 7);
         const u32 ra = BIT(V_AGPR) ? (u32)RAX : 1u, rb = BIT(V_BGPR) ? (u32)RCX : 2u;
-        if (BIT(V_AGPR)) e.ld(RAX, aw, false, RSP, SLOT(o.a, o.aoff));
-        else e.vmov(aw, 0x0F10, 1, RSP, SLOT(o.a, o.aoff));
+        if (BIT(V_AGPR)) e.ld(RAX, aw, false, SB, SLOT(o.a, o.aoff));
+        else e.vmov(aw, 0x0F10, 1, SB, SLOT(o.a, o.aoff));
         if (!BIT(V_UNARY)) {
-            if (BIT(V_BGPR)) e.ld(RCX, bw, false, RSP, SLOT(o.b, o.boff));
-            else e.vmov(bw, 0x0F10, 2, RSP, SLOT(o.b, o.boff));
+            if (BIT(V_BGPR)) e.ld(RCX, bw, false, SB, SLOT(o.b, o.boff));
+            else e.vmov(bw, 0x0F10, 2, SB, SLOT(o.b, o.boff));
         }
-        if (BIT(V_HASC)) e.vmov(16, 0x0F10, 0, RSP, SLOT(o.c, 0));
-        if (BIT(V_LENS)) { e.ld(RAX, 4, false, RSP, SLOT(o.c, 0)); e.ld(RDX, 4, false, RSP, SLOT(o.c, 4)); }
+        if (BIT(V_HASC)) e.vmov(16, 0x0F10, 0, SB, SLOT(o.c, 0));
+        if (BIT(V_LENS)) { e.ld(RAX, 4, false, SB, SLOT(o.c, 0)); e.ld(RDX, 4, false, SB, SLOT(o.c, 4)); }
         const u32 reg = res == VR_GPR ? (u32)RAX : ra, rm = BIT(V_UNARY) ? ra : rb;
         const bool ymm = aw == 32 || w == 32;
         if (BIT(V_VEX)) {
@@ -593,10 +619,10 @@ HD void encode(Enc& e, const Op& o, u32 idx, const Frame& fr) {
         if (res == VR_FLAGS) {
             e.setcc((v >> V_COND) & 15, RAX);
             e.ext(RAX, 1, false);
-            e.st(RAX, w, RSP, D);
-        } else if (res == VR_GPR) e.st(RAX, w, RSP, D);
-        else if (res == VR_ECX) e.st(RCX, w, RSP, D);
-        else e.vmov(w, 0x0F11, res == VR_XMM0 ? 0 : 1, RSP, D);
+            e.st(RAX, w, SB, D);
+        } else if (res == VR_GPR) e.st(RAX, w, SB, D);
+        else if (res == VR_ECX) e.st(RCX, w, SB, D);
+        else e.vmov(w, 0x0F11, res == VR_XMM0 ? 0 : 1, SB, D);
         if (ymm) { e.b(0xC5); e.b(0xF8); e.b(0x77); } // vzeroupper
 #undef BIT
         break;
@@ -605,9 +631,9 @@ HD void encode(Enc& e, const Op& o, u32 idx, const Frame& fr) {
         const i32 D = SLOT(o.dst, 0);
         for (u32 i = 0; i < 2; i++) {
             const u32 r = i ? (u32)RDI : (u32)RSI;
-            if (o.cc) e.ld(r, 8, false, RSP, D + 8 * i); else e.st(r, 8, RSP, D + 8 * i);
+            if (o.cc) e.ld(r, 8, false, SB, D + 8 * i); else e.st(r, 8, SB, D + 8 * i);
         }
-        for (u32 i = 6; i < 16; i++) e.rm(0, 0, o.cc ? 0x0F10 : 0x0F11, i, RSP, D + 16 * (i - 5));
+        for (u32 i = 6; i < 16; i++) e.rm(0, 0, o.cc ? 0x0F10 : 0x0F11, i, SB, D + 16 * (i - 5));
         break;
     }
     case OP_SETAL: e.b(0xB8); e.d(o.c); break;
@@ -619,7 +645,8 @@ HD void encode(Enc& e, const Op& o, u32 idx, const Frame& fr) {
 #undef LOAD_B
 }
 
-// Assigns stack offsets to one function's slots. Layout: [outgoing args][slots...], rsp-relative.
+// Assigns stack offsets to one function's slots. Layout: [outgoing args][slots...][reserved], then
+// rbp. Offsets count from rbp, or from rsp if that is aligned in a way that hides the distance.
 HD void layout_frame(Func& f, const Local* locals, u32* off) {
     u32 o = f.out_area, ma = 16;
     for (u32 i = 0; i < f.local_count; i++) {
@@ -631,5 +658,7 @@ HD void layout_frame(Func& f, const Local* locals, u32* off) {
         o += l.size;
     }
     f.max_align = ma;
-    f.frame_size = (o + ma - 1) & ~(ma - 1);
+    f.frame_size = (o + f.reserved + ma - 1) & ~(ma - 1);
+    if (ma <= 16)
+        for (u32 i = 0; i < f.local_count; i++) off[f.local_start + i] -= f.frame_size;
 }

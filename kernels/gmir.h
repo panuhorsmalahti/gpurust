@@ -62,6 +62,10 @@ enum OpCode : u8 {
     OP_VEC,       // dst:w = vector instruction with opcode cc on a, b and (c, 0) ; imm = VecBits
     OP_SAVE,      // dst = registers that Win64 functions preserve and System V ones do not; cc = 1: restore
     OP_TAIL,      // leaves the frame and jumps to symbol c, or to the pointer in a if cc == 1
+    // Cleanup code on Windows: a function of its own that uses the frame of the one it belongs to.
+    OP_FUNCLET,   // c = function index. Prologue: gets the frame in rdx, continues at the address in rax
+    OP_FUNCRET,   // c = function index. Epilogue of the above, and ret
+    OP_THUNK,     // enters the funclet at record c, to continue at record a
     OP__COUNT
 };
 
@@ -70,7 +74,8 @@ enum BinKind : u8 { B_ADD, B_SUB, B_MUL, B_DIV, B_REM, B_AND, B_OR, B_XOR, B_SHL
 enum CmpKind : u8 { C_EQ, C_NE, C_LT, C_LE, C_GT, C_GE };
 enum UnKind : u8 { U_NEG, U_NOT, U_BSWAP, U_CLZ, U_CTZ, U_POPCNT, U_BITREV };
 enum FBinKind : u8 { FB_ADD, FB_SUB, FB_MUL, FB_DIV };
-enum OpFlags : u8 { F_SIGNED = 1, F_BIMM = 2, F_FLOAT = 4, F_STACK = 8 };
+enum OpFlags : u8 { F_SIGNED = 1, F_BIMM = 2, F_FLOAT = 4, F_STACK = 8,
+                   F_RSP = 16, F_RBX = 32 /* what slots are relative to, instead of rbp */ };
 enum SymAccess : u8 { S_DIRECT, S_GOT, S_TLS, S_SECREL };
 enum RelKind : u8 { REL_PC, REL_CALL, REL_GOT, REL_TPOFF, REL_SECREL };
 
@@ -102,7 +107,10 @@ struct Func {
     u32 out_area;   // bytes for outgoing arguments, including shadow space
     u32 frame_size; // filled by the frame pass
     u32 max_align;  // filled by the frame pass
-    u32 pad;
+    u32 reserved;   // bytes right below rbp that no slot uses
 };
+
+// What a funclet subtracts from rsp, after pushing two registers.
+HD u32 funclet_area(const Func& f) { return ((f.out_area + 15) & ~15u) + 8; }
 
 struct Reloc { u32 off, sym, kind; }; // rel32 against sym (addend already applied for end-of-field)

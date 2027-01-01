@@ -192,13 +192,13 @@ impl<'tcx> ModCx<'tcx> {
 
     fn need_personality(&mut self) {
         if self.m.personality.is_none() {
-            let s = match self.tcx.lang_items().eh_personality() {
+            let s = if !self.m.linux { self.sym("__C_specific_handler") } else { match self.tcx.lang_items().eh_personality() {
                 Some(def) => self.instance_sym(Instance::mono(self.tcx, def)),
                 None => {
                     let name = rustc_symbol_mangling::eh_personality_symbol(self.tcx);
                     self.sym(&name)
                 }
-            };
+            }};
             self.m.personality = Some(s);
         }
     }
@@ -346,6 +346,9 @@ impl<'tcx> ModCx<'tcx> {
                 }
             }
         }
+        if !self.m.linux && self.m.personality.is_some() {
+            self.m.filters = Some((self.catch_filter(), self.terminate_filter()));
+        }
         self.finish_asm();
         self.import_pointers();
         if self.m.linux {
@@ -366,6 +369,61 @@ impl<'tcx> ModCx<'tcx> {
         let mut r = Raw::begin(self, sym);
         body(&mut r);
         r.end();
+    }
+
+    /// Starts an exception filter: a local function that gets pointers to the exception and to the
+    /// frame, and returns 1 to stop the unwinding there. Exceptions that are not from a `throw`,
+    /// like access violations, always pass. The body gets the exception record and the frame.
+    fn filter(&mut self, name: &str, body: impl FnOnce(&mut Raw<'_, 'tcx>, S, S)) -> u32 {
+        self.synth(name, |r| {
+            let mut abi = r.assign();
+            let (info, frame) = (r.param(&mut abi, 8, false), r.param(&mut abi, 8, false));
+            let record = r.load(info, 0, 8);
+            let code = r.load(record, 0, 4);
+            let pass = r.label();
+            let ours = r.cmp(cmp::EQ, 4, false, code, Rhs::I(0xE06D_7363));
+            r.br(op::BRZ, ours, 1, pass);
+            body(r, record, frame);
+            for (result, last) in [(1, false), (0, true)] {
+                let v = r.konst(result, 4);
+                r.op(Op { op: op::RETSET, w: 4, a: v.0, ..Default::default() });
+                r.op(Op { op: op::RET, ..Default::default() });
+                if !last {
+                    r.place_label(pass);
+                }
+            }
+        });
+        let s = self.sym(name);
+        self.m.syms[s as usize].linkage = Linkage::Local;
+        s
+    }
+
+    fn terminate_filter(&mut self) -> u32 {
+        self.filter("gpurust_terminate_filter", |r, record, _| {
+            let foreign = r.label();
+            let object = r.rust_panic(record, foreign);
+            let none = r.konst(0, 8);
+            r.store(object, 8, none, 8);
+            r.place_label(foreign);
+        })
+    }
+
+    /// Stopping at a pad discards the stack of the code that panicked, and the exception with it. So
+    /// this moves the exception of a Rust panic to the reserved area of the frame, followed by a
+    /// pointer to it that is null for other exceptions.
+    fn catch_filter(&mut self) -> u32 {
+        self.filter("gpurust_catch_filter", |r, record, frame| {
+            let foreign = r.label();
+            let none = r.konst(0, 8);
+            r.store(frame, -8, none, 8);
+            let object = r.rust_panic(record, foreign);
+            let exception = r.load(object, 0, 24);
+            r.store(frame, -32, exception, 24);
+            r.store(object, 8, none, 8);
+            let moved = r.bin(bin::ADD, 8, false, frame, Rhs::I(-32));
+            r.store(frame, -8, moved, 8);
+            r.place_label(foreign);
+        })
     }
 
     /// Allocator shim entry: forwards `nargs` integer arguments to `to`.
@@ -431,6 +489,7 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
         });
         cx.m.func_syms.push(sym);
         cx.m.func_align.push(1);
+        cx.m.funclets.push(u32::MAX);
         let first_call = cx.m.calls.len();
         let conv = if cx.m.linux { Conv::SysV } else { Conv::Win64 };
         let mut r = Raw { cx, fidx, labels: vec![], first_call, pad: None, conv, callee_conv: conv, tail_area: None };
@@ -449,6 +508,15 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
                 let t = self.labels[o.c as usize];
                 assert!(t != u32::MAX, "unplaced label");
                 o.c = t;
+            } else if o.op == op::THUNK {
+                (o.a, o.c) = (self.labels[o.a as usize], self.labels[o.c as usize]);
+                assert!(o.a != u32::MAX && o.c != u32::MAX, "unplaced label");
+            }
+        }
+        if m.locals[m.funcs[self.fidx].local_start as usize..].iter().any(|l| l.align > 16) {
+            let funclet = m.funclets[self.fidx] as usize;
+            for (i, o) in m.ops.iter_mut().enumerate().skip(start) {
+                o.f |= if i < funclet { F_RSP } else { F_RBX };
             }
         }
         for c in &mut m.calls[self.first_call..] {
@@ -544,6 +612,30 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
         let d = self.tmp(w);
         self.bin_to(d, op::BIN, k, w, sg, a, b, 0);
         d
+    }
+    /// Pointer to the C++ exception object of a Rust panic; goes to `foreign` for other exceptions.
+    /// `panic_unwind` defines the object: a pointer that identifies it, and the boxed payload. When a
+    /// filter stops the unwinding, the C++ runtime destroys the object, which aborts the program
+    /// unless the payload was taken out, leaving null.
+    fn rust_panic(&mut self, record: S, foreign: u32) -> S {
+        let object = self.load(record, 40, 8);
+        self.br(op::BRZ, object, 8, foreign);
+        // ThrowInfo -> CatchableTypeArray -> CatchableType -> TypeDescriptor, by offsets from the
+        // start of the module that threw.
+        let (mut at, base) = (self.load(record, 48, 8), self.load(record, 56, 8));
+        for field in [12, 4, 4] {
+            let offset = self.load(at, field, 4);
+            let offset = self.ext(offset, 4, 8, false);
+            at = self.bin(bin::ADD, 8, false, base, Rhs::S(offset));
+        }
+        for (start, size, text) in [(16, 8, "rust_pan"), (24, 2, "ic"), (26, 1, "\0")] {
+            let part = self.load(at, start, size);
+            let mut bytes = [0; 8];
+            bytes[..text.len()].copy_from_slice(text.as_bytes());
+            let same = self.cmp(cmp::EQ, size, false, part, Rhs::I(i64::from_le_bytes(bytes)));
+            self.br(op::BRZ, same, 1, foreign);
+        }
+        object
     }
     fn cmp(&mut self, k: u8, w: u64, sg: bool, a: S, b: Rhs) -> S {
         let d = self.tmp(1);
@@ -729,7 +821,10 @@ pub struct Fx<'a, 'tcx> {
     ret_ptr: Option<S>,
     /// Exception being cleaned up.
     exc: Option<S>,
-    pads: Vec<(UnwindAction, u32)>,
+    /// Landing pads that are still to be emitted, and whether cleanup code uses them.
+    pads: Vec<(UnwindAction, bool, u32)>,
+    /// The block being lowered is cleanup code.
+    in_cleanup: bool,
     /// Holds the caller's registers in a Win64 function on Linux.
     saved: Option<u32>,
     /// Pointers to the arguments that the caller passed in memory, for reuse by tail calls.
@@ -783,7 +878,7 @@ pub fn lower_fn<'tcx>(cx: &mut ModCx<'tcx>, instance: Instance<'tcx>, linkage: L
     let mut r = Raw::begin(cx, sym);
     let blocks = mir.basic_blocks.iter().map(|_| r.label()).collect();
     let mut fx = Fx {
-        r, tcx, instance, mir, abi, blocks, locals: vec![], ret_ptr: None, exc: None, pads: vec![], saved: None, arg_ptrs: vec![], arg_area: 0, tail: false, moved: vec![], caller_loc: None, span: mir.span,
+        r, tcx, instance, mir, abi, blocks, locals: vec![], ret_ptr: None, exc: None, pads: vec![], saved: None, arg_ptrs: vec![], arg_area: 0, tail: false, moved: vec![], in_cleanup: false, caller_loc: None, span: mir.span,
     };
     if fx.prologue() {
         fx.body();
@@ -1851,11 +1946,12 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         if !self.r.cx.unwinds {
             return None;
         }
-        let l = match self.pads.iter().find(|p| p.0 == u) {
-            Some(p) => p.1,
+        let cleanup = self.in_cleanup;
+        let l = match self.pads.iter().find(|p| (p.0, p.1) == (u, cleanup)) {
+            Some(p) => p.2,
             None => {
                 let l = self.label();
-                self.pads.push((u, l));
+                self.pads.push((u, cleanup, l));
                 l
             }
         };
@@ -1868,31 +1964,63 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         let mir = self.mir;
         // MIR's entry block comes first, so control falls into it.
         let live = traversal::mono_reachable_as_bitset(mir, self.tcx, self.instance);
+        let runs = |bb, data: &mir::BasicBlockData<'tcx>, fx: &Self| live.contains(bb) && (!data.is_cleanup || fx.r.cx.unwinds);
+        // On Windows, cleanup code is a function of its own, which comes last.
+        let funclet = !self.r.cx.m.linux && mir.basic_blocks.iter_enumerated().any(|(bb, d)| d.is_cleanup && runs(bb, d, self));
         for (bb, data) in mir.basic_blocks.iter_enumerated() {
-            let l = self.block(bb);
-            self.place_label(l);
-            if !live.contains(bb) || (data.is_cleanup && !self.r.cx.unwinds) {
+            if !runs(bb, data, self) {
+                let l = self.block(bb);
+                self.place_label(l);
                 self.trap();
-                continue;
+            } else if !funclet || !data.is_cleanup {
+                self.lower_block(bb, data);
             }
-            for s in &data.statements {
-                self.span = s.source_info.span;
-                self.statement(s);
-            }
-            let t = &data.terminator;
-            self.span = t.source_info.span;
-            self.r.pad = t.unwind().and_then(|u| self.pad_for(*u));
-            self.terminator(t);
-            self.r.pad = None;
         }
-        for (u, l) in std::mem::take(&mut self.pads) {
+        let prologue = self.label();
+        self.landing_pads(prologue);
+        if funclet {
+            self.place_label(prologue);
+            let c = self.r.fidx;
+            self.r.cx.m.funclets[c] = self.r.cx.m.ops.len() as u32;
+            self.op(Op { op: op::FUNCLET, c: c as u32, ..Default::default() });
+            self.in_cleanup = true;
+            for (bb, data) in mir.basic_blocks.iter_enumerated() {
+                if data.is_cleanup && runs(bb, data, self) {
+                    self.lower_block(bb, data);
+                }
+            }
+            self.landing_pads(prologue);
+        }
+    }
+
+    fn lower_block(&mut self, bb: BasicBlock, data: &'tcx mir::BasicBlockData<'tcx>) {
+        let l = self.block(bb);
+        self.place_label(l);
+        for s in &data.statements {
+            self.span = s.source_info.span;
+            self.statement(s);
+        }
+        let t = &data.terminator;
+        self.span = t.source_info.span;
+        self.r.pad = t.unwind().and_then(|u| self.pad_for(*u));
+        self.terminator(t);
+        self.r.pad = None;
+    }
+
+    /// Emits the landing pads used so far. `funclet` is where the cleanup code of Windows starts.
+    fn landing_pads(&mut self, funclet: u32) {
+        for (u, _, l) in std::mem::take(&mut self.pads) {
             self.place_label(l);
             match u {
                 UnwindAction::Cleanup(bb) => {
-                    let e = self.exception();
-                    self.retget(e, 8, 0, 0);
                     let l = self.block(bb);
-                    self.jmp(l);
+                    if self.r.cx.m.linux {
+                        let e = self.exception();
+                        self.retget(e, 8, 0, 0);
+                        self.jmp(l);
+                    } else {
+                        self.op(Op { op: op::THUNK, a: l, c: funclet, ..Default::default() });
+                    }
                 }
                 UnwindAction::Terminate(r) => self.panic(r.lang_item(), &[], None),
                 _ => unreachable!(),
@@ -1908,6 +2036,10 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             }
             TerminatorKind::Return => self.ret(),
             TerminatorKind::Unreachable => self.trap(),
+            TerminatorKind::UnwindResume if !self.r.cx.m.linux => {
+                let c = self.r.fidx as u32;
+                self.op(Op { op: op::FUNCRET, c, ..Default::default() });
+            }
             TerminatorKind::UnwindResume => {
                 let e = self.exception();
                 self.call_lib("_Unwind_Resume", &[e], false);
@@ -2905,7 +3037,16 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 self.jmp(done);
                 self.place_label(caught);
                 let e = self.tmp(8);
-                self.retget(e, 8, 0, 0);
+                if self.r.cx.m.linux {
+                    self.retget(e, 8, 0, 0);
+                } else if self.in_cleanup {
+                    self.unsup("catch_unwind inlined into cleanup code");
+                } else {
+                    // Left there by `catch_filter`.
+                    let f = self.r.fidx;
+                    self.r.cx.m.funcs[f].reserved = 32;
+                    self.op(Op { op: op::PARAM, f: F_STACK, w: 8, dst: e.0, c: -8i32 as u32, ..Default::default() });
+                }
                 let handler = self.scalar(v[2]);
                 self.call_c(Callee::Ptr(handler), &[data, e], false);
                 let one = self.imm(1, d.layout);

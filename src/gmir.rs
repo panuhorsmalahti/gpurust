@@ -8,7 +8,7 @@ macro_rules! consts { ($t:ty; $($n:ident)*) => { consts!(@ $t, 0; $($n)*); };
 pub mod op {
     consts!(u8; NOP FUNC RET CONST COPY LOAD STORE LEA SYMADDR BIN OVF CMP UN EXT SELECT JMP BRZ BRNZ
         BREQ ARG CALL CALLP RETGET RETSET PARAM TRAP FBIN FCMP FSQRT I2F F2I F2F XCHG XADD CAS RMW
-        FENCE PAUSE SETAL VEC SAVE TAIL COUNT);
+        FENCE PAUSE SETAL VEC SAVE TAIL FUNCLET FUNCRET THUNK COUNT);
 }
 pub mod bin {
     consts!(u8; ADD SUB MUL DIV REM AND OR XOR SHL SHR ROL ROR NAND MIN MAX);
@@ -28,6 +28,8 @@ pub const F_SIGNED: u8 = 1;
 pub const F_BIMM: u8 = 2;
 pub const F_FLOAT: u8 = 4;
 pub const F_STACK: u8 = 8;
+pub const F_RSP: u8 = 16;
+pub const F_RBX: u8 = 32;
 /// How `SYMADDR` reaches its symbol.
 pub mod access {
     consts!(u8; DIRECT GOT TLS SECREL);
@@ -89,7 +91,7 @@ pub struct Func {
     pub out_area: u32,
     pub frame_size: u32,
     pub max_align: u32,
-    pub pad: u32,
+    pub reserved: u32,
 }
 
 #[repr(C)]
@@ -98,6 +100,13 @@ pub struct Reloc {
     pub off: u32,
     pub sym: u32,
     pub kind: u32,
+}
+
+impl Func {
+    /// What a funclet subtracts from rsp, after pushing two registers.
+    pub fn funclet_area(&self) -> u32 {
+        self.out_area.next_multiple_of(16) + 8
+    }
 }
 
 const _: () = assert!(size_of::<Op>() == 40 && size_of::<Func>() == 32);
@@ -123,7 +132,8 @@ pub struct Symbol {
 #[derive(Copy, Clone)]
 pub struct CallSite {
     pub op: u32,
-    /// First record of the landing pad, or `u32::MAX` to keep unwinding.
+    /// First record of the landing pad, or `u32::MAX` to keep unwinding. On Windows, cleanups start
+    /// at a `THUNK` record.
     pub pad: u32,
     pub action: PadAction,
 }
@@ -164,6 +174,11 @@ pub struct Module {
     pub func_syms: Vec<u32>,
     /// Requested alignment of each function, parallel to `funcs`.
     pub func_align: Vec<u32>,
+    /// Windows: the `FUNCLET` record of each function with cleanup code, or `u32::MAX`; parallel to
+    /// `funcs`. Everything from there to the end of the function is cleanup code.
+    pub funclets: Vec<u32>,
+    /// Windows: the functions that decide whether to stop at a `Catch` and at a `Terminate` pad.
+    pub filters: Option<(u32, u32)>,
     /// Every call that may unwind, in record order. Empty with panic=abort.
     pub calls: Vec<CallSite>,
     /// Symbol of the function that interprets the exception tables, if any landing pad exists.
