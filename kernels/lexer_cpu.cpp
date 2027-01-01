@@ -159,3 +159,26 @@ extern "C" u32 cpu_round(const u8* s, const Word* words, u32 n, u32 from, u32 ed
     for (const Expansion& e : list) if (e.outcome != X_GOOD) out[at[e.args - 1]].code = W_LEFT;
     return total;
 }
+
+// Removes what has a false condition, from word `from` on. Returns the number of words after that, and in `left` how many
+// conditions are not supported.
+extern "C" u32 cpu_cfg(const u8* s, const Word* words, u32 n, u32 from, const u8* set, u32 set_size, Word* out, u32* left) {
+    std::vector<u32> covered(n + 2), at(n + 1);
+    Conditions c;
+    c.w = words; c.n = n; c.s = s; c.set = set; c.set_size = set_size;
+    c.p.w = words; c.p.n = n; c.p.s = s; c.p.nodes = nullptr; c.p.groups = nullptr;
+    u32 depth = 0;
+    *left = 0;
+    for (u32 i = 0; i < n; i++) {
+        u32 a, b;
+        if (!depth && i >= from) {
+            if (c.removes(i, a, b)) { covered[a]++; covered[b]--; }
+            *left += c.left;
+        }
+        depth += c.step(i);
+    }
+    u32 total = 0;
+    for (u32 i = 0, k = 0; i < n; i++) { k += covered[i]; at[i] = total; total += !k; covered[i] = k; }
+    for (u32 i = 0; i < n; i++) if (!covered[i]) { Word x = words[i]; if (x.partner != NONE) x.partner = at[x.partner]; out[at[i]] = x; }
+    return total;
+}

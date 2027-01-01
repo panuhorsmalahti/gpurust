@@ -1,6 +1,7 @@
 //! `gpurust-expand [--cpu] [--all-known] [--rounds] <trace> <files and folders>`: expands macro calls and compares the results with those of rustc.
 //! With `--all-known`, it fails if it leaves any of them to rustc.
 //! With `--rounds`, the first file is a program. Everything that rustc expanded in it has to be expanded here, and nothing else.
+//! The environment variable `CFG` has the lines of `rustc --print cfg`.
 //! The trace is the output of `rustc -Ztrace-macros --error-format=json`. The files have the definitions of the macros.
 #![feature(rustc_private)]
 // The library and this program must share one copy of the compiler.
@@ -91,9 +92,17 @@ fn rounds(trace: &str, mut files: Vec<PathBuf>, cpu: bool, edition: u32) -> ! {
         *all.entry((join(&parts[k][bang - 1..]), join(&parts[k + 1]))).or_default() += 1;
         k += 2;
     }
-    let (mut count, mut failed, mut round) = (0, 0, 0);
+    let set = cfg_set(std::env::var("CFG").unwrap_or_default().lines());
+    let (mut count, mut failed, mut round, mut conditions) = (0, 0, 0, 0);
     let from = now.partition_point(|w| w.start < begin); // the files before stay as they are
     while round < 128 {
+        let (kept, unclear) = cfg_cpu(&text, &now, from as u32, &set);
+        if let Some(g) = &gpu {
+            let same = g.cfg(&text, &now, from as u32, &set).unwrap_or_else(|e| { eprintln!("gpurust-expand: {e}"); std::process::exit(1) });
+            if same != (kept.clone(), unclear) { println!("DIFFERENT conditions on the GPU"); std::process::exit(1) }
+        }
+        now = kept;
+        conditions = conditions.max(unclear);
         let (next, calls) = round_cpu(&text, &now, from as u32, edition);
         if let Some(g) = &gpu {
             let same = g.round(&text, &now, from as u32, edition).unwrap_or_else(|e| { eprintln!("gpurust-expand: {e}"); std::process::exit(1) });
@@ -128,8 +137,8 @@ fn rounds(trace: &str, mut files: Vec<PathBuf>, cpu: bool, edition: u32) -> ! {
         let cut = |t: &str| t.chars().take(150).collect::<String>().replace('\n', " ");
         println!("{} {}: {}\n    to {}", n.abs(), if *n > 0 { "only by rustc" } else { "only here" }, cut(from), cut(to));
     }
-    println!("{count} calls expanded in {round} rounds: {extra} only here, {missing} only by rustc, and {others} of other crates; {failed} are left to rustc");
-    std::process::exit((extra + missing + failed > 0 || count == 0) as i32);
+    println!("{count} calls expanded in {round} rounds: {extra} only here, {missing} only by rustc, and {others} of other crates; {} are left to rustc", failed + conditions);
+    std::process::exit((extra + missing + (failed + conditions) as i32 > 0 || count == 0) as i32);
 }
 
 trait Encode { fn encode(self) -> Vec<u16>; }

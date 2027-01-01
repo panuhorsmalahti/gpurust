@@ -105,3 +105,16 @@ extern "C" __global__ void r_results(const Word* results, const u32* owner, u32 
     if (x.partner != NONE) x.partner += here;
     out[here + j - result_at[k]] = x;
 }
+
+// --- conditional compilation ---
+// covered: zeros, and then what is removed, as steps
+extern "C" __global__ void c_cover(const u8* s, const Word* w, u32 n, const u32* depth, u32 from, const u8* set, u32 set_size, u32* covered, u32* left) {
+    const u32 i = self();
+    if (i >= n || i < from || depth[i] || w[i].code != '#') return;
+    Conditions c;
+    c.w = w; c.n = n; c.s = s; c.set = set; c.set_size = set_size;
+    c.p.w = w; c.p.n = n; c.p.s = s; c.p.nodes = nullptr; c.p.groups = nullptr;
+    u32 a, b;
+    if (c.removes(i, a, b)) { atomicAdd(&covered[a], 1u); atomicAdd(&covered[b], ~0u); }
+    else if (c.left) atomicAdd(left, 1u);
+}

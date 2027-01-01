@@ -15,13 +15,14 @@ mkdir -p "$out"
 [ "${GPURUST_BACKEND:-gpu}" = cpu ] && flags=--cpu || flags=
 expand="target/${GPURUST_BUILD:-debug}/gpurust-expand"
 library="$sysroot/lib/rustlib/src/rust/library"
-programs=(tests/macros.rs tests/run/*.rs)
+programs=(tests/macros.rs tests/macros_cfg.rs tests/run/*.rs)
+export CFG=$(rustc --print cfg)
 for f in "${programs[@]}"; do
     rustc --edition 2021 -Ztrace-macros --error-format=json --emit=metadata -o "$out/macros.rmeta" "$f" 2> "$out/$(basename "$f").json" || { echo "$f does not compile" >&2; exit 1; }
 done
 cat "$out"/*.rs.json > "$out/trace.json"
 echo "Every call on its own, with any macro of that name:"
-"$expand" $flags --all-known "$out/trace.json" tests/macros.rs tests/run "$library"
+"$expand" $flags --all-known "$out/trace.json" tests/macros.rs tests/macros_cfg.rs tests/run "$library"
 echo "Whole programs, with the macros that are known at each call:"
 for f in "${programs[@]}"; do
     grep -q trace_macro "$out/$(basename "$f").json" || continue

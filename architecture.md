@@ -220,6 +220,8 @@ What a variable stands for gets invisible brackets, like in rustc. So `$a * 2` s
 
 Also implemented: **the rounds**, for programs of one file. A round finds the macros and the calls, looks up the macro of each call, expands all of them, and puts the results in their places. Calls in the arguments of other calls wait for a later round, which a prefix sum over their brackets tells. All words stay in the order of the source, so the scope of a macro is a range of words, also if another macro defined it. The last one before a call that is in scope counts.
 
+**Conditional compilation** runs before each round. Every `#[cfg(..)]` is evaluated by its own thread, which also finds where the thing that it belongs to ends: an item, statement, field, match arm, argument and so on. Everything that is removed disappears in one step, like calls in a round. `cfg_attr` is not done yet.
+
 `tests/macros.sh` compares the results with those that `rustc -Ztrace-macros` prints, in two ways. The first takes every call on its own. Checked by hand with more code:
 
 | Calls in | Same as rustc's | Different | Left to rustc | Not compared |
@@ -231,11 +233,11 @@ Also implemented: **the rounds**, for programs of one file. A round finds the ma
 - The 2 differences are calls of macros that were written by other macros, whose real definition is not in the files.
 - It compares the text of the tokens. Whether symbols are joined, which tokens form an invisible group, and hygiene are not checked.
 
-The second way expands whole programs in rounds. Everything that rustc expanded has to be there, equally often, and nothing else. This holds for the programs in `tests/run` and `tests/macros.rs`, and for 154 of 181 programs in those 4 folders of Rust's tests (1,144 calls). The others need what is missing: experimental syntax, attributes and derives made with `macro_rules!`, `cfg`, macros from `use`, hygiene (which once gives a wrong result instead of none), and calls in the arguments of macros that are built into rustc, like `println!("{}", a!())`. Calls of macros of the standard library that are missed for such reasons are only counted.
+The second way expands whole programs in rounds. Everything that rustc expanded has to be there, equally often, and nothing else. This holds for the programs in `tests/run`, `tests/macros.rs` and `tests/macros_cfg.rs`, and for 155 of 181 programs in those 4 folders of Rust's tests (1,144 calls). The others need what is missing: experimental syntax, attributes and derives made with `macro_rules!`, macros from `use`, hygiene (which once gives a wrong result instead of none), and calls in the arguments of macros that are built into rustc, like `println!("{}", a!())`. Calls of macros of the standard library that are missed for such reasons are only counted.
 
-Speed:  the GPU is slower so far, with about 390 ms to match and count the 25,736 expansions of the first row, where one core of the CPU needs 200 ms for everything.
+Speed: the GPU is slower so far, with about 390 ms to match and count the 25,736 expansions of the first row, where one core of the CPU needs 200 ms for everything.
 
-Not done yet: paths and imports of macros (step 1, only `$crate::name!` works), proc macros (step 3), parsing the results (step 4), programs of several files, `cfg`, macros that are built into rustc, and hygiene.
+Not done yet: paths and imports of macros (step 1, only `$crate::name!` works), proc macros (step 3), parsing the results (step 4), programs of several files, `cfg_attr`, macros that are built into rustc, and hygiene.
 
 Hygiene information is a small integer per token. Crates that rely heavily on proc macros pay one CPU-GPU round trip per round, so batching matters.
 

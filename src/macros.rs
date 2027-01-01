@@ -9,11 +9,12 @@ static MACROS: Program = Program {
     headers: &[("lexer.h", include_str!("../kernels/lexer.h")), ("items.h", include_str!("../kernels/items.h")), ("syntax.h", include_str!("../kernels/syntax.h")),
         ("macros.h", include_str!("../kernels/macros.h")), SCAN],
     kernels: &["x_sizes", "x_desugar", "x_expand", "r_steps", "r_definitions", "r_macros", "r_find", "r_calls", "r_rooms", "r_cover", "r_plain", "r_sizes",
-        "r_copy", "r_place", "r_owner", "r_results", "k_scan_reduce", "k_scan_totals", "k_scan_apply"],
+        "r_copy", "r_place", "r_owner", "r_results", "c_cover", "k_scan_reduce", "k_scan_totals", "k_scan_apply"],
 };
 
 unsafe extern "C" {
     fn cpu_desugar(words: *const Word, n: u32, out: *mut Word, room: u32) -> u32;
+    fn cpu_cfg(s: *const u8, words: *const Word, n: u32, from: u32, set: *const u8, set_size: u32, out: *mut Word, left: *mut u32) -> u32;
     fn cpu_round(s: *const u8, words: *const Word, n: u32, from: u32, edition: u32, out: *mut Word, room: u32, calls: *mut Expansion, count: *mut u32) -> u32;
     fn cpu_expand(s: *const u8, words: *const Word, n: u32, call: *const Call, out: *mut Word, room: u32, outcome: *mut u32) -> u32;
 }
@@ -22,6 +23,19 @@ unsafe extern "C" {
 #[repr(C)]
 #[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
 pub struct Call { pub rules: u32, pub args: u32, pub edition: u32, pub start: u32 }
+
+/// What is set for conditional compilation, from lines like those of `rustc --print cfg`
+pub fn cfg_set<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<u8> {
+    lines.into_iter().filter(|l| !l.trim().is_empty()).flat_map(|l| l.trim().bytes().filter(|b| *b != b'"').chain([0])).collect()
+}
+
+/// Removes everything from word `from` on that has a false `cfg`. Also returns how many conditions are not supported.
+pub fn cfg_cpu(text: &Text, words: &[Word], from: u32, set: &[u8]) -> (Vec<Word>, u32) {
+    let (mut out, mut left) = (vec![Word::default(); words.len()], 0);
+    let n = unsafe { cpu_cfg(text.bytes.as_ptr(), words.as_ptr(), words.len() as u32, from, set.as_ptr(), set.len() as u32, out.as_mut_ptr(), &mut left) };
+    out.truncate(n as usize);
+    (out, left)
+}
 
 /// A call that a round has replaced: its first word, the brackets of its arguments and of its rules, and as in `expand_cpu`
 /// why it was not expanded, or 0. The result has `size` words, without the brackets around it.
@@ -118,6 +132,28 @@ impl GpuMacros {
             results.extend(outcome.iter().zip(at.windows(2)).map(|(o, a)| if *o == 0 { Ok(all[a[0] as usize..a[1] as usize].to_vec()) } else { Err(*o) }));
         }
         Ok((words, results))
+    }
+
+    /// Same as `cfg_cpu`
+    pub fn cfg(&self, text: &Text, words: &[Word], from: u32, set: &[u8]) -> R<(Vec<Word>, u32)> {
+        let g = &self.0;
+        g.start()?;
+        let n = words.len();
+        let (s, w, sum, c) = (g.alloc(text.bytes.len())?, g.alloc(size_of_val(words))?, g.alloc(4)?, g.alloc(set.len().max(1))?);
+        g.upload(s, &text.bytes)?;
+        g.upload(w, words)?;
+        g.upload(c, set)?;
+        let (len, depth, covered, at, left) = (n as u64, g.zeros(n + 1)?, g.zeros(n + 2)?, g.zeros(n + 1)?, g.zeros(1)?);
+        g.run("r_steps", n, &[s, w, len, depth])?;
+        g.scan(depth, n + 1, sum)?;
+        g.run("c_cover", n, &[s, w, len, depth, from as u64, c, set.len() as u64, covered, left])?;
+        g.scan(covered, n + 2, sum)?;
+        g.run("r_plain", n, &[covered, len, at])?;
+        g.scan(at, n + 1, sum)?;
+        let size = g.download::<u32>(sum, 1)?[0] as usize;
+        let out = g.alloc((size * size_of::<Word>()).max(1))?;
+        g.run("r_copy", n, &[w, len, covered, at, out])?;
+        Ok((g.download(out, size)?, g.download::<u32>(left, 1)?[0]))
     }
 
     /// Same as `round_cpu`

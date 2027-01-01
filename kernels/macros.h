@@ -520,3 +520,119 @@ struct Rounds : Outline {
         return exported;
     }
 };
+
+// --- conditional compilation ---
+// Every #[cfg(..)] that is false removes what it belongs to. Those in arguments of calls and in macros wait, like calls.
+#define MAX_CONDITIONS 32u // inside of each other
+
+struct Conditions : Rounds {
+    Parser p;
+    const u8* set; u32 set_size; // what is set: name or name=value, each with a 0 after it
+    bool left;                   // not supported here
+
+    // Whether the name at word k is set, with the string at word v, or without one if NONE
+    LX bool is_set(u32 k, u32 v) const {
+        for (u32 i = 0; i < set_size; i++) {
+            bool same = true;
+            for (u32 c = w[k].start; c < w[k].end; c++, i++) if (set[i] != s[c]) { same = false; break; }
+            if (same && v != NONE) {
+                if (set[i] == '=') {
+                    i++;
+                    for (u32 c = w[v].start + 1; c + 1 < w[v].end; c++, i++) if (set[i] != s[c]) { same = false; break; }
+                } else same = false;
+            }
+            if (same && !set[i]) return true;
+            while (set[i]) i++;
+        }
+        return false;
+    }
+    // The condition at k, which is all there is up to word `end`, except for a comma
+    LX bool holds(u32 k, u32 end) {
+        struct { u32 kind, last; bool result; } open[MAX_CONDITIONS];
+        u32 depth = 0;
+        for (;;) {
+            bool value = false;
+            while (invisible(at(k))) k++; // from variables
+            if (k >= end) { left = true; return true; }
+            if (at(k + 1) == '(' && w[k + 1].partner != NONE) {
+                const u32 kind = text(k, "all") ? 0 : text(k, "any") ? 1 : text(k, "not") ? 2 : 3;
+                if (kind == 3 || depth == MAX_CONDITIONS) { left = true; return true; }
+                const u32 last = w[k + 1].partner;
+                if (k + 2 < last) { open[depth++] = {kind, last, kind != 1}; k += 2; continue; }
+                if (kind == 2) { left = true; return true; }
+                value = kind == 0;
+                k = last + 1;
+            } else if (at(k) == K_TRUE || at(k) == K_FALSE) value = at(k++) == K_TRUE;
+            else if (!name(at(k))) { left = true; return true; }
+            else if (at(k + 1) == '=') {
+                if (at(k + 2) != T_STR) { left = true; return true; }
+                for (u32 c = w[k + 2].start; c < w[k + 2].end; c++) if (s[c] == '\\') { left = true; return true; }
+                value = is_set(k, k + 2);
+                k += 3;
+            } else { value = is_set(k, NONE); k++; }
+            // value is that of the condition before k.
+            for (;;) {
+                while (at(k) == ',' || (invisible(at(k)) && closes(at(k)))) k++;
+                if (!depth) { if (k != end) left = true; return value; }
+                auto& o = open[depth - 1];
+                if (o.kind == 0) o.result = o.result && value;
+                else if (o.kind == 1) o.result = o.result || value;
+                else { if (k != o.last) { left = true; return true; } o.result = !value; }
+                if (k != o.last) break;
+                value = o.result;
+                depth--;
+                k++;
+            }
+        }
+    }
+    // Where the thing that starts at k, without its attributes, ends: after its comma or semicolon. NONE if that is not clear.
+    LX u32 end_of(u32 k) {
+        Item it;
+        p.read(k, it);
+        if (it.kind == I_MACRO_CALL) { if (at(it.last) == ';' || (at(it.last + 1) != '.' && at(it.last + 1) != '?')) return it.last + 1; }
+        else if (it.kind != I_UNKNOWN && it.kind != I_NONE) return it.last + 1;
+        if (closes(at(k)) || at(k) == T_END) return NONE;
+        p.begin(k);
+        p.to = n;
+        if (at(k) == K_LET) { p.let_statement(); return p.bad ? NONE : p.i + (at(p.i) == ';'); }
+        // An arm of a match
+        for (u32 j = k; j < n && at(j) != ',' && at(j) != ';' && at(j) != T_END && !closes(at(j)); j = after(j)) {
+            if (!p.two(j, '=', '>')) continue;
+            p.i = j + 2;
+            p.expr(ANY, STATEMENT);
+            return p.bad ? NONE : p.i + (at(p.i) == ',');
+        }
+        // A field, parameter or the like
+        const bool pub = at(k) == K_PUB || at(k) == G_VIS;
+        if (pub) { k = after(k); if (at(k - 1) == K_PUB && at(k) == '(') k = after(k); }
+        const u32 colon = k + (at(k) == K_MUT) + 1;
+        const bool named = name(at(colon - 1)) && at(colon) == ':' && !path_sep(colon);
+        if (pub || named) {
+            p.i = named ? colon + 1 : k;
+            p.type(true);
+            if (!p.bad && (at(p.i) == ',' || at(p.i) == '>' || closes(at(p.i)))) return p.i + (at(p.i) == ',');
+            p.begin(named ? colon + 1 : k);
+        }
+        p.expr(ANY, STATEMENT);
+        return p.bad ? NONE : p.i + (at(p.i) == ',' || at(p.i) == ';');
+    }
+    // If word i starts a cfg that is false: what it removes
+    LX bool removes(u32 i, u32& from, u32& to) {
+        left = false;
+        if (at(i) != '#') return false;
+        const bool inner = at(i + 1) == '!';
+        u32 k = i + 1 + inner;
+        if (at(k) != '[') return false;
+        k++;
+        if (at(k) == G_META) k++;
+        if (!text(k, "cfg") || at(k + 1) != '(' || w[k + 1].partner == NONE) return false;
+        if (holds(k + 2, w[k + 1].partner) || left) return false;
+        from = i;
+        if (inner) { to = scope(i); return true; }
+        // The attributes before it belong to the same.
+        while (from && at(from - 1) == ']' && w[from - 1].partner != NONE && w[from - 1].partner && at(w[from - 1].partner - 1) == '#') from = w[from - 1].partner - 1;
+        to = end_of(attributes(i));
+        left = to == NONE;
+        return !left;
+    }
+};
