@@ -59,6 +59,8 @@ fn refs(o: &Op) -> ([(Field, u32, How); 4], usize) {
         op::NOP | op::FUNC | op::RET | op::CALL | op::JMP | op::TRAP | op::FENCE | op::PAUSE | op::SETAL | op::FUNCLET
         | op::FUNCRET | op::THUNK => {}
         op::CONST => add(Dst, w, Write),
+        // Undefined from now on
+        op::DEAD => add(Dst, o.c, Write),
         op::COPY => { add(A, o.c, Read); add(Dst, o.c, Write) }
         op::LOAD => { add(A, 8, Read); add(Dst, o.c, Write) }
         op::STORE => { add(A, 8, Read); if !imm { add(B, o.c, Read) } }
@@ -206,6 +208,10 @@ fn put_together(m: &mut Module, bodies: Vec<Body>) {
     let old = m.debug.as_mut().map(|d| std::mem::take(&mut d.lines));
     for (i, mut b) in bodies.into_iter().enumerate() {
         let f_regs = m.funcs[i].regs;
+        share_memory(&mut b);
+        drop_markers(&mut b, true);
+        call_memcpy(&mut b, m);
+        compact(&mut b);
         if f_regs > 0 && let Some(used) = assign_registers(&mut b, m.funcs[i].win != 0) { m.funcs[i].regs = used | REGS_CHOSEN }
         let (at, first) = (m.ops.len() as u32, m.locals.len() as u32);
         // Slots that share a scope become neighbours. Only used ones are left.
@@ -279,11 +285,7 @@ fn put_together(m: &mut Module, bodies: Vec<Body>) {
         // Inlining can make a frame so large that its prologue needs the stack probe of Windows.
         let bytes: u64 = m.locals[first as usize..].iter().map(|l| l.size as u64 + (1 << l.log_align)).sum::<u64>() + f.out_area as u64;
         if !m.linux && bytes >= 4000 {
-            let probe = m.syms.iter().position(|s| s.name == "__chkstk").unwrap_or_else(|| {
-                m.syms.push(Symbol { name: "__chkstk".into(), linkage: Linkage::Import, tls: false });
-                m.syms.len() - 1
-            });
-            m.ops[at as usize].a = probe as u32;
+            m.ops[at as usize].a = m.symbol("__chkstk");
         }
     }
 }
@@ -291,7 +293,7 @@ fn put_together(m: &mut Module, bodies: Vec<Body>) {
 // --- inlining ---
 
 fn inlinable(b: &Body, limit: usize) -> bool {
-    let size = b.recs.iter().filter(|r| !matches!(r.o.op, op::FUNC | op::PARAM | op::RET | op::RETSET | op::NOP)).count();
+    let size = b.recs.iter().filter(|r| !matches!(r.o.op, op::FUNC | op::PARAM | op::RET | op::RETSET | op::NOP | op::DEAD)).count();
     size <= limit && b.funclet == u32::MAX
         && b.recs.iter().any(|r| r.o.op == op::RET)
         && b.recs.iter().all(|r| r.call.is_none_or(|c| c.0 == u32::MAX) && !matches!(r.o.op, op::SAVE | op::TAIL)
@@ -442,7 +444,9 @@ fn expand(b: &mut Body, old: &[Rec], k: usize, c: &Body, out: &mut Vec<Rec>) -> 
 fn optimize(b: &mut Body, copies: &FxHashSet<u32>) {
     join_pairs(b);
     for round in 0..10 {
+        drop_markers(b, false);
         let mut changed = known_values(b);
+        changed |= name_copies(b, copies);
         changed |= open_copies(b, copies);
         changed |= remove_dead(b);
         changed |= split_slots(b);
@@ -463,6 +467,196 @@ fn optimize(b: &mut Body, copies: &FxHashSet<u32>) {
         if let Some(life) = lifetimes(b) { split_values(b, &life) }
     }
     mark_vectors(b);
+}
+
+/// Removes marks where variables end, from all or from those whose uses are known without.
+fn drop_markers(b: &mut Body, all: bool) {
+    let c = count(b);
+    for r in &mut b.recs {
+        if r.o.op == op::DEAD && (all || c[r.o.dst as usize].opaque == 0) { r.o = Op { f: r.o.f & F_TARGET, ..Default::default() } }
+    }
+}
+
+/// Lets variables in memory that are never needed at the same time have the same place.
+fn share_memory(b: &mut Body) {
+    // Variables end right after the last record that may use them.
+    let target = targets(b);
+    for i in 1..b.recs.len() {
+        let mut k = i;
+        while k > 0 && b.recs[k].o.op == op::DEAD && !target[k] && !target[k - 1] {
+            let p = b.recs[k - 1];
+            let (fields, n) = refs(&p.o);
+            let (size, s) = (b.slots[b.recs[k].o.dst as usize].size, b.recs[k].o.dst);
+            if !(pure(&p.o) && p.o.op != op::LOAD || p.o.op == op::NOP || p.o.op == op::DEAD) || size < 16
+                || fields[..n].iter().any(|f| get(&p.o, f.0).0 == s) { break }
+            b.recs.swap(k - 1, k);
+            k -= 1;
+        }
+    }
+    let c = count(b);
+    let n = b.slots.len();
+    let pair = |s: usize| b.slots[s].glued != 0 || b.slots.get(s + 1).is_some_and(|l| l.glued != 0);
+    let list: Vec<usize> = (0..n).filter(|&s| {
+        b.slots[s].size >= 16 && b.slots[s].reg == 0 && b.slots[s].scope == 0 && !pair(s) && c[s].opaque + c[s].reads + c[s].writes > 0
+    }).collect();
+    let from = blocks(b, true);
+    let blocks = from.len() - 1;
+    let words = list.len().div_ceil(64);
+    if list.len() < 2 || words * blocks > 1 << 20 { return }
+    let mut number = vec![u32::MAX; n];
+    for (i, s) in list.iter().enumerate() { number[*s] = i as u32 }
+    let block_of = |i: u32| from.partition_point(|x| *x <= i) - 1;
+    // Visits references to the variables in the list: number, whether this is where it ends, whether
+    // it is overwritten as a whole, whether it is read.
+    let visit = |r: &Rec, each: &mut dyn FnMut(usize, bool, bool, bool)| {
+        let (fields, k) = refs(&r.o);
+        for &(f, w, how) in &fields[..k] {
+            let s = get(&r.o, f);
+            let x = number[s.0 as usize];
+            if x == u32::MAX { continue }
+            let whole = how == How::Write && s.1 == 0 && w == b.slots[s.0 as usize].size;
+            each(x as usize, r.o.op == op::DEAD, whole, how == How::Read);
+        }
+    };
+    let bit = |x: usize| (x / 64, 1u64 << (x % 64));
+    // Forwards: what may have been used before and has not ended. Backwards: what may be read later.
+    // Nothing is known about later uses of variables whose address was taken.
+    let mut opaque = vec![0u64; words];
+    for (i, s) in list.iter().enumerate() { if c[*s].opaque > 0 { opaque[bit(i).0] |= bit(i).1 } }
+    let mut next: Vec<Vec<usize>> = vec![vec![]; blocks];
+    for k in 0..blocks {
+        let last = from[k + 1];
+        successors(&b.recs[last as usize - 1], last, |t| if (t as usize) < b.recs.len() { next[k].push(block_of(t)) });
+    }
+    let mut used = vec![0u64; words * blocks];
+    let mut wanted = vec![0u64; words * blocks];
+    let forwards = |now: &mut [u64], k: usize| for r in &b.recs[from[k] as usize..from[k + 1] as usize] {
+        visit(r, &mut |x, end, _, _| { let (w, m) = bit(x); if end { now[w] &= !m } else { now[w] |= m } });
+    };
+    let back = |now: &mut [u64], r: &Rec| {
+        visit(r, &mut |x, _, whole, _| { let (w, m) = bit(x); if whole { now[w] &= !m } });
+        visit(r, &mut |x, _, _, read| { let (w, m) = bit(x); if read { now[w] |= m } });
+    };
+    let mut before: Vec<Vec<usize>> = vec![vec![]; blocks];
+    for (k, to) in next.iter().enumerate() { for &t in to { before[t].push(k) } }
+    let mut todo: Vec<usize> = (0..blocks).rev().collect();
+    let mut queued = vec![true; blocks];
+    while let Some(k) = todo.pop() {
+        queued[k] = false;
+        let mut now = used[k * words..(k + 1) * words].to_vec();
+        forwards(&mut now, k);
+        for &t in &next[k] {
+            let mut more = false;
+            for w in 0..words { let x = &mut used[t * words + w]; more |= now[w] & !*x != 0; *x |= now[w] }
+            if more && !std::mem::replace(&mut queued[t], true) { todo.push(t) }
+        }
+    }
+    // `wanted` is at the end of a block.
+    todo = (0..blocks).collect();
+    queued = vec![true; blocks];
+    while let Some(k) = todo.pop() {
+        queued[k] = false;
+        let mut now = wanted[k * words..(k + 1) * words].to_vec();
+        for r in b.recs[from[k] as usize..from[k + 1] as usize].iter().rev() { back(&mut now, r) }
+        for &t in &before[k] {
+            let mut more = false;
+            for w in 0..words { let x = &mut wanted[t * words + w]; more |= now[w] & !*x != 0; *x |= now[w] }
+            if more && !std::mem::replace(&mut queued[t], true) { todo.push(t) }
+        }
+    }
+    // The records during which each variable is needed, as inclusive ranges.
+    let mut spans: Vec<Vec<(u32, u32)>> = vec![vec![]; list.len()];
+    #[derive(Copy, Clone)]
+    struct Event { at: u32, end: bool, whole: bool, read: bool }
+    for k in 0..blocks {
+        let (start, last) = (from[k], from[k + 1] - 1);
+        let mut events: FxHashMap<usize, Vec<Event>> = Default::default();
+        for i in start..=last {
+            visit(&b.recs[i as usize], &mut |x, end, whole, read| {
+                let list = events.entry(x).or_default();
+                match list.last_mut() {
+                    Some(e) if e.at == i => { e.whole |= whole; e.read |= read }
+                    _ => list.push(Event { at: i, end, whole, read }),
+                }
+            });
+        }
+        for (x, spans) in spans.iter_mut().enumerate() {
+            let (w, m) = bit(x);
+            let (mut have, want) = (used[k * words + w] & m != 0, wanted[k * words + w] & m != 0);
+            let always = opaque[w] & m != 0;
+            let mut add = |a: u32, b: u32| match spans.last_mut() {
+                Some(s) if a <= s.1 => s.1 = s.1.max(b),
+                _ => spans.push((a, b)),
+            };
+            let Some(events) = events.get(&x) else {
+                if have && (always || want) { add(start, last) }
+                continue;
+            };
+            // Whether it is needed after each event
+            let mut needed = vec![want; events.len() + 1];
+            for (i, e) in events.iter().enumerate().rev() { needed[i] = e.read || !e.whole && needed[i + 1] }
+            let mut at = start;
+            for (i, e) in events.iter().enumerate() {
+                let to = if e.end { e.at.wrapping_sub(1) } else { e.at };
+                if have && (always || needed[i]) && (e.at > at || !e.end) { add(at, to) }
+                have = !e.end;
+                if have { add(e.at, e.at) }
+                at = e.at;
+            }
+            if have && (always || want) { add(at, last) }
+        }
+    }
+    let mut order: Vec<usize> = (0..list.len()).collect();
+    order.sort_by_key(|x| std::cmp::Reverse(b.slots[list[*x]].size));
+    let mut places: Vec<(usize, Vec<(u32, u32)>)> = vec![];
+    // Copies of whole variables
+    let copies: FxHashMap<u32, (u32, u32)> = b.recs.iter().enumerate().filter(|(_, r)| {
+        let (x, y) = (r.o.dst as usize, r.o.a as usize);
+        r.o.op == op::COPY && x != y && number[x] != u32::MAX && number[y] != u32::MAX && r.o.doff == 0 && r.o.aoff == 0
+            && b.slots[x].size == r.o.c && b.slots[y].size == r.o.c
+    }).map(|(i, r)| (i as u32, (r.o.dst, r.o.a))).collect();
+    let mut partners: FxHashMap<u32, Vec<u32>> = Default::default();
+    for &(x, y) in copies.values() { partners.entry(x).or_default().push(y); partners.entry(y).or_default().push(x) }
+    let mut into: Vec<u32> = (0..n as u32).collect();
+    for x in order {
+        let mine = &spans[x];
+        // The source of a copy may end where the destination starts, at the same place.
+        let meets = |a: (u32, u32), b: (u32, u32), home: usize| {
+            let (at, mine_first) = if a.1 == b.0 { (a.1, true) } else if b.1 == a.0 { (b.1, false) } else { return false };
+            copies.get(&at).is_some_and(|&(to, from)| {
+                let (me, it) = if mine_first { (from, to) } else { (to, from) };
+                me as usize == list[x] && into[it as usize] as usize == home
+            })
+        };
+        let clash = |home: usize, other: &[(u32, u32)]| {
+            let (mut i, mut j) = (0, 0);
+            while i < mine.len() && j < other.len() {
+                if mine[i].1 < other[j].0 { i += 1 } else if other[j].1 < mine[i].0 { j += 1 }
+                else if !meets(mine[i], other[j], home) { return true }
+                else if mine[i].1 <= other[j].1 { i += 1 } else { j += 1 }
+            }
+            false
+        };
+        let wanted: Vec<u32> = partners.get(&(list[x] as u32)).into_iter().flatten().map(|p| into[*p as usize]).collect();
+        let found = places.iter().position(|p| wanted.contains(&(p.0 as u32)) && !clash(p.0, &p.1))
+            .or_else(|| places.iter().take(200).position(|p| !clash(p.0, &p.1)));
+        if let Some((home, taken)) = found.map(|k| &mut places[k]) {
+            into[list[x]] = *home as u32;
+            b.slots[*home].log_align = b.slots[*home].log_align.max(b.slots[list[x]].log_align);
+            b.slots[*home].width = 0;
+            taken.extend(mine);
+            taken.sort_unstable();
+        } else {
+            places.push((list[x], mine.clone()));
+        }
+    }
+    for r in &mut b.recs {
+        let (fields, k) = refs(&r.o);
+        for &(f, ..) in &fields[..k] {
+            let (s, off) = get(&r.o, f);
+            set(&mut r.o, f, (into[s as usize], off));
+        }
+    }
 }
 
 /// Lets copies of values that vector instructions write or read use vector registers too.
@@ -536,19 +730,81 @@ fn compact(b: &mut Body) {
     if b.funclet != u32::MAX { b.funclet = at[b.funclet as usize] }
 }
 
+/// The argument registers of memcpy.
+const COPY_ARGS: [(u8, u8, u8); 2] = [(1, 2, 8), (7, 6, 2)];
+
+/// Calls of memcpy and memmove between variables become copies, which `call_memcpy` turns into calls
+/// again if they are large.
+fn name_copies(b: &mut Body, copies: &FxHashSet<u32>) -> bool {
+    let c = count(b);
+    let mut address: FxHashMap<u32, S> = Default::default();
+    for r in &b.recs {
+        if r.o.op == op::LEA && r.o.f & F_STACK == 0 && r.o.doff == 0 && c[r.o.dst as usize].writes == 1 && c[r.o.dst as usize].opaque == 0 {
+            address.insert(r.o.dst, (r.o.a, r.o.aoff));
+        }
+    }
+    let mut changed = false;
+    for k in 3..b.recs.len() {
+        let Some((to, from, n)) = memcpy_args(b, k, copies) else { continue };
+        let (Some(&x), Some(&y)) = (address.get(&to.a), address.get(&from.a)) else { continue };
+        let fits = |s: S| b.slots[s.0 as usize].glued == 0 && s.1 as u64 + n as u64 <= b.slots[s.0 as usize].size as u64;
+        if (to.aoff, from.aoff) != (0, 0) || x.0 == y.0 || n == 0 || !fits(x) || !fits(y) { continue }
+        let nop = Op { f: b.recs[k].o.f & (F_RSP | F_RBX | F_MEM), ..Default::default() };
+        for i in k - 2..k { b.recs[i].o = nop }
+        b.recs[k - 3].o = Op { f: nop.f | to.f & F_TARGET, ..nop };
+        b.recs[k].o = Op { op: op::COPY, dst: x.0, doff: x.1, a: y.0, aoff: y.1, c: n, ..nop };
+        b.recs[k].call = None;
+        changed = true;
+    }
+    changed
+}
+
+/// Destination, source and size of the call at `k` if it is a copy of a fixed size.
+fn memcpy_args(b: &Body, k: usize, copies: &FxHashSet<u32>) -> Option<(Op, Op, u32)> {
+    let o = b.recs[k].o;
+    if o.op != op::CALL || !copies.contains(&o.c) || o.f & F_TARGET != 0 { return None }
+    if b.recs.get(k + 1).is_some_and(|n| n.o.op == op::RETGET) { return None }
+    let [to, from, len] = [b.recs[k - 3].o, b.recs[k - 2].o, b.recs[k - 1].o];
+    if [to, from, len].iter().any(|a| a.op != op::ARG || a.w != 8 || a.f & (F_STACK | F_FLOAT) != 0) { return None }
+    if (from.f | len.f) & F_TARGET != 0 || (to.f | from.f) & F_BIMM != 0 || len.f & F_BIMM == 0 { return None }
+    // In the order of the parameters, with either convention.
+    COPY_ARGS.contains(&(to.cc, from.cc, len.cc)).then_some(())?;
+    Some((to, from, u32::try_from(len.imm).ok()?))
+}
+
+/// Large copies between variables become calls.
+fn call_memcpy(b: &mut Body, m: &mut Module) {
+    let mut with = vec![];
+    for (i, r) in b.recs.iter().enumerate() {
+        if r.o.op != op::COPY || r.o.c <= 64 { continue }
+        let o = r.o;
+        if (o.a, o.aoff) == (o.dst, o.doff) { with.push((i, vec![Rec { o: Op { f: o.f, ..Default::default() }, ..*r }])); continue }
+        let (to, from, len) = COPY_ARGS[m.linux as usize];
+        let memcpy = m.symbol("memcpy");
+        let base = Op { f: o.f & !F_TARGET, ..Default::default() };
+        let mut recs = vec![];
+        let mut add = |o: Op| recs.push(Rec { o, ..*r });
+        let first = b.slots.len() as u32;
+        add(Op { op: op::LEA, f: o.f, dst: first, a: o.dst, aoff: o.doff, ..base });
+        add(Op { op: op::LEA, dst: first + 1, a: o.a, aoff: o.aoff, ..base });
+        add(Op { op: op::ARG, w: 8, cc: to, a: first, ..base });
+        add(Op { op: op::ARG, w: 8, cc: from, a: first + 1, ..base });
+        add(Op { op: op::ARG, w: 8, cc: len, f: base.f | F_BIMM, imm: o.c as i64, ..base });
+        add(Op { op: op::CALL, c: memcpy, ..base });
+        for _ in 0..2 { b.slots.push(Local { size: 8, log_align: 3, width: 8, scope: r.scope, ..Default::default() }) }
+        b.out_area = b.out_area.max(if m.linux { 0 } else { 32 });
+        with.push((i, recs));
+    }
+    if !with.is_empty() { replace(b, with) }
+}
+
 /// Calls of memcpy and memmove for a few bytes: loads all of them, then stores them.
 fn open_copies(b: &mut Body, copies: &FxHashSet<u32>) -> bool {
     let mut changed = false;
     for k in 3..b.recs.len() {
         let r = b.recs[k];
-        if r.o.op != op::CALL || !copies.contains(&r.o.c) || r.o.f & F_TARGET != 0 { continue }
-        if b.recs.get(k + 1).is_some_and(|n| n.o.op == op::RETGET) { continue }
-        let [to, from, len] = [b.recs[k - 3].o, b.recs[k - 2].o, b.recs[k - 1].o];
-        if [to, from, len].iter().any(|a| a.op != op::ARG || a.w != 8 || a.f & (F_STACK | F_FLOAT) != 0) { continue }
-        if (to.f | from.f) & F_BIMM != 0 || len.f & F_BIMM == 0 || !(0..=64).contains(&len.imm) { continue }
-        // In the order of the parameters, with either convention.
-        if !matches!((to.cc, from.cc, len.cc), (1, 2, 8) | (7, 6, 2)) { continue }
-        let n = len.imm as u32;
+        let Some((to, from, n)) = memcpy_args(b, k, copies) else { continue };
+        if n > 64 { continue }
         let base = r.o.f & (F_RSP | F_RBX | F_MEM);
         let nop = Op { f: base, ..Default::default() };
         for i in k - 2..=k { b.recs[i].o = nop }

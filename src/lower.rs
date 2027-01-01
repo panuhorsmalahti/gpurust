@@ -2476,6 +2476,13 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                     self.mem_op("memcpy", d, s, n);
                 }
             },
+            // The optimizer lets variables share memory.
+            StatementKind::StorageDead(l) if self.tcx.sess.opts.optimize != rustc_session::config::OptLevel::No && l.index() > self.mir.arg_count => {
+                let Place { base, layout, .. } = self.locals[l.index()];
+                if let Base::Slot(dst) = base && layout.size.bytes() > 0 {
+                    self.op(Op { op: op::DEAD, dst, c: layout.size.bytes() as u32, ..Default::default() });
+                }
+            }
             _ => {}
         }
     }
@@ -2490,6 +2497,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
 
     fn rvalue(&mut self, d: Place<'tcx>, rv: &Rvalue<'tcx>) {
         match rv {
+            Rvalue::Use(Operand::Constant(c), _) if self.mono(c.const_).eval(self.tcx, env(), c.span).is_ok_and(|v| v.all_bytes_uninit(self.tcx)) => {}
             Rvalue::Use(o, _) | Rvalue::WrapUnsafeBinder(o, _) => {
                 let v = self.operand(o);
                 self.write(d, v);

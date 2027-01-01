@@ -61,7 +61,57 @@ fn moves(a: &mut [u16; 5], b: &mut [u16; 5], i: usize) -> u16 {
     unsafe { std::ptr::copy(a.as_ptr(), a.as_mut_ptr().add(1), 3) };
     a[1] + std::mem::replace(&mut b[i], 9)
 }
+#[derive(Clone, Debug, PartialEq)]
+struct Big([u64; 20]);
+
+#[inline(never)]
+fn large(x: u64) -> Big { Big(std::array::from_fn(|i| x * 100 + i as u64)) }
+#[inline(never)]
+fn total_of(b: &Big) -> u64 { b.0.iter().sum() }
+#[inline(never)]
+fn keep<'a>(all: &mut Vec<&'a Big>, b: &'a Big) { all.push(b) }
+
+/// Variables of different scopes may share memory, those needed at the same time may not.
+fn shared_memory() {
+    let mut total = 0;
+    for i in 0..4 {
+        let a = large(i);
+        {
+            let b = large(i + 10);
+            let c = b.clone();
+            total += total_of(&a) + total_of(&b) * 3 + total_of(&c) * 5;
+        }
+        {
+            let d = a.clone();
+            let mut e = d;
+            e.0[3] += 1;
+            total += total_of(&e) * 7 + total_of(&a);
+        }
+        let moved = if i % 2 == 0 { a } else { large(i + 20) };
+        total ^= total_of(&moved);
+    }
+    println!("{total}");
+    let (x, y, z) = (large(1), large(2), large(3));
+    let mut all = vec![];
+    keep(&mut all, &x);
+    { let w = large(4); let mut short = vec![]; keep(&mut short, &w); keep(&mut short, &x); println!("{}", short.iter().map(|b| total_of(b)).sum::<u64>()); }
+    keep(&mut all, &y);
+    { let w = large(5); println!("{}", total_of(&w)); }
+    keep(&mut all, &z);
+    println!("{}", all.iter().map(|b| b.0[7]).sum::<u64>());
+    let (mut p, mut q) = (large(6), large(7));
+    for _ in 0..3 { std::mem::swap(&mut p, &mut q); let t = p; p = q; q = t; p.0[0] += 1; }
+    println!("{} {}", total_of(&p), q.0[0]);
+    let mut previous: Option<Big> = None;
+    for i in 0..5 {
+        let now = large(i);
+        if let Some(old) = previous.take() { println!("{}", now.0[1] - old.0[1] + old.0[19]) }
+        previous = Some(now);
+    }
+}
+
 fn main() {
+    shared_memory();
     println!("{} {}", deep(bb(5), bb(3)), bigger(bb(1)));
     let mut v = make(bb(200), bb(70000));
     change(&mut v, bb(9));

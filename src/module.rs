@@ -91,6 +91,17 @@ pub struct Module {
     pub assembler: Option<(std::path::PathBuf, String)>,
 }
 
+impl Module {
+    /// A function that the optimizer needs.
+    pub fn symbol(&mut self, name: &str) -> u32 {
+        let found = self.syms.iter().position(|s| s.name == name);
+        found.unwrap_or_else(|| {
+            self.syms.push(Symbol { name: name.into(), linkage: Linkage::Import, tls: false });
+            self.syms.len() - 1
+        }) as u32
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Inline {
     Never,
