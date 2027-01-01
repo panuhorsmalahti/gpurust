@@ -52,8 +52,8 @@ Building that program and its dependencies took this long on 8 hardware threads 
 
 **Requirements:** an NVIDIA GPU with a current driver, [rustup](https://rustup.rs), and either:
 
-- **Windows x86-64:** Visual Studio Build Tools with the C++ workload, and Git Bash for the scripts
 - **Linux x86-64:** a C++ compiler such as `g++`
+- **Windows x86-64:** Visual Studio Build Tools with the C++ workload, and Git Bash for the scripts
 
  You do not need to install the CUDA Toolkit.
 
