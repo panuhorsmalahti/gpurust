@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
   push:
     branches: [master]
-    paths: [tests/ui.py, tests/incremental.py, tests/run_make.py, tests/debuginfo.py, tests/codegen_units.py, tests/coverage.py, src/asm.rs, src/coverage.rs, src/opt.rs, src/debug.rs, src/dwarf.rs, src/codeview.rs, src/types.rs, tests/cdb.cpp, .github/workflows/ui.yml, scripts/fetch-rust-tests.sh]
+    paths: [tests/ui.py, tests/incremental.py, tests/run_make.py, tests/debuginfo.py, tests/codegen_units.py, tests/coverage.py, src/asm.rs, src/coverage.rs, src/opt.rs, src/values.rs, kernels/codegen.h, src/debug.rs, src/dwarf.rs, src/codeview.rs, src/types.rs, tests/cdb.cpp, .github/workflows/ui.yml, scripts/fetch-rust-tests.sh]
 permissions:
   contents: read
 concurrency:

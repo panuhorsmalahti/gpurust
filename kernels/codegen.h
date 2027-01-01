@@ -43,6 +43,18 @@ struct Enc {
         else { rex(1, 0, r, false); b(0xB8 | (r & 7)); q((u64)v); }
     }
     // Loads always define the full 64-bit register.
+    // op reg, [base + index << k + disp]
+    HD void mi(u32 pfx, u32 w, u32 o, u32 reg, u32 base, u32 index, u32 k, i32 disp, bool bytereg = false) {
+        if (pfx) b(pfx);
+        const u32 r = (w << 3) | ((reg >> 3) << 2) | ((index >> 3) << 1) | (base >> 3);
+        if (r || (bytereg && reg >= 4)) b(0x40 | r);
+        opc(o);
+        const bool s = disp >= -128 && disp <= 127, none = !disp && (base & 7) != 5;
+        b((none ? 0 : s ? 0x40 : 0x80) | ((reg & 7) << 3) | 4);
+        b((k << 6) | ((index & 7) << 3) | (base & 7));
+        if (none) return;
+        if (s) b((u32)disp); else d((u32)disp);
+    }
     HD void ld(u32 r, u32 w, bool sx, u32 base, i32 disp) {
         if (w == 1) rm(0, sx, sx ? 0x0FBE : 0x0FB6, r, base, disp);
         else if (w == 2) rm(0, sx, sx ? 0x0FBF : 0x0FB7, r, base, disp);
@@ -190,8 +202,16 @@ HD bool slot_ref(const Op& o, u32 i, Ref& r) {
         return false;
     case OP_CONST: return i == 0 && WITH(dst, o.w);
     case OP_COPY: return i == 0 ? WITH(a, o.c) : i == 1 && WITH(dst, o.c);
-    case OP_LOAD: return i == 0 ? WITH(a, 8) : i == 1 && WITH(dst, o.c);
-    case OP_STORE: return i == 0 ? WITH(a, 8) : i == 1 && !(o.f & F_BIMM) && WITH(b, o.c);
+    case OP_LOAD: return i == 0 ? WITH(a, 8) : i == 1 ? WITH(dst, o.c) : i == 2 && o.cc >= INDEXED && WITH(b, 8);
+    case OP_STORE:
+        if (i == 0) return WITH(a, 8);
+        if (i == 1 && !(o.f & F_BIMM)) return WITH(b, o.c);
+        if (o.cc >= INDEXED && i == ((o.f & F_BIMM) ? 1u : 2u)) {
+            const Ref index = {o.dst, o.doff, 8, false, true};
+            r = index;
+            return true;
+        }
+        return false;
     case OP_LEA:
         if (o.f & F_STACK) return i == 0 && WITH(dst, 8);
         return i == 0 ? MEMORY(a) : i == 1 && WITH(dst, 8);
@@ -255,19 +275,12 @@ HD bool takes_result(const Op& o, bool second, Ref& r) {
     switch (o.op) {
     case OP_BIN: case OP_OVF: case OP_CMP: case OP_SELECT:
         return !(second && (o.f & F_BIMM)) && slot_ref(o, second ? 2 : 0, r) && r.plain;
-    case OP_STORE: return slot_ref(o, second ? 1 : 0, r) && r.plain;
+    case OP_STORE: return !(second && (o.f & F_BIMM)) && slot_ref(o, second ? 1 : 0, r) && r.plain;
     case OP_COPY: case OP_LOAD: case OP_UN: case OP_EXT: case OP_BRZ: case OP_BRNZ: case OP_BREQ: case OP_ARG: case OP_RETSET:
     case OP_CALLP: case OP_TAIL: case OP_I2F:
         return !second && slot_ref(o, 0, r) && r.plain;
     default: return false;
     }
-}
-
-// Whether record i takes operand a (or b) straight from record i - 1, without reading the slot.
-HD bool forwards(const Op* ops, u32 i, bool second) {
-    Ref from, to;
-    return i > 0 && !(ops[i].f & F_TARGET) && leaves_result(ops[i - 1], from) && takes_result(ops[i], second, to)
-        && from.slot == to.slot && from.off == to.off && to.w <= from.w;
 }
 
 // Whether record i branches on the processor's flags as record i - 1 leaves them, instead of on a bool.
@@ -353,6 +366,19 @@ HD bool without_use(const Op& o, const Use* uses) {
 HD u32 slot_reg(const Frame& fr, const Op& o, u32 s) {
     return !(o.f & (F_RSP | F_RBX)) && (i32)fr.off[s] > 0 && fr.off[s] < 16 ? fr.off[s] : 0;
 }
+// Whether record i takes operand a (or b) straight from record i - 1, without reading the slot. If the
+// slot has a register and is used again, the result goes there instead.
+HD bool forwards(const Frame& fr, const Op* ops, u32 i, bool second) {
+    Ref from, to;
+    return i > 0 && !(ops[i].f & F_TARGET) && leaves_result(ops[i - 1], from) && takes_result(ops[i], second, to)
+        && from.slot == to.slot && from.off == to.off && to.w <= from.w
+        && (fr.uses[from.slot].count == 2 || !slot_reg(fr, ops[i - 1], from.slot));
+}
+// Whether the upper bytes of rax are zero after a record of w bytes that leaves its result there.
+HD bool extends_result(const Op& o, u32 w) {
+    if (o.op == OP_LOAD || o.op == OP_COPY) return o.c == w;
+    return o.op == OP_BIN && o.w == 4 && w == 4 && o.cc <= B_XOR && o.cc != B_DIV && o.cc != B_REM;
+}
 // Vector register that holds a slot, or NO_XMM.
 enum : u32 { NO_XMM = 99 };
 HD u32 slot_xmm(const Frame& fr, const Op& o, u32 s) {
@@ -369,10 +395,10 @@ HD void encode(Enc& e, const Op* ops, u32 n, u32 idx, const Frame& fr) {
     const Op& o = ops[idx];
     const bool sg = o.f & F_SIGNED;
     const u32 w = o.w;
-    const bool fa = forwards(ops, idx, false), fb = !fa && forwards(ops, idx, true);
+    const bool fa = forwards(fr, ops, idx, false), fb = !fa && forwards(fr, ops, idx, true);
     // The next record takes the result from rax, or from the flags. The result then needs no slot if
     // nothing else refers to that.
-    const bool to_rax = idx + 1 < n && (forwards(ops, idx + 1, false) || forwards(ops, idx + 1, true));
+    const bool to_rax = idx + 1 < n && (forwards(fr, ops, idx + 1, false) || forwards(fr, ops, idx + 1, true));
     const bool to_flags = idx + 1 < n && on_flags(ops, idx + 1);
     Ref out;
     const bool skip = (to_rax || (to_flags && o.op == OP_CMP)) && leaves_result(o, out) && fr.uses[out.slot].count == 2;
@@ -450,6 +476,11 @@ HD void encode(Enc& e, const Op* ops, u32 n, u32 idx, const Frame& fr) {
             get_a(RAX, w, false);
             e.rr(0, wide, code, RAX, RCX);
             return t;
+        }
+        if (!compare && ext != 5 && !fa && b && b == target() && b != slot_reg(fr, o, o.a)) { // b stays in place
+            const u32 a = slot_reg(fr, o, o.a);
+            if (a) e.rr(0, wide, code, b, a); else e.rm(0, wide, code, b, SB, (i32)(fr.off[o.a] + o.aoff));
+            return b;
         }
         if ((o.f & F_BIMM) && !imm) e.movi(RCX, o.imm);
         get_a(t, w, false);
@@ -561,11 +592,47 @@ HD void encode(Enc& e, const Op* ops, u32 n, u32 idx, const Frame& fr) {
         else copy_bytes(e, SB, SLOT(o.dst, o.doff), SB, SLOT(o.a, o.aoff), o.c, w == 16);
         break;
     case OP_LOAD:
+        if (o.cc >= INDEXED) {
+            u32 a = fa ? 0 : slot_reg(fr, o, o.a), b = slot_reg(fr, o, o.b);
+            if (!b) { b = RCX; get_b(RCX, 8, false); }
+            if (!a) { a = RAX; get_a(RAX, 8, false); }
+            const u32 k = o.cc - INDEXED, x = slot_xmm(fr, o, o.dst);
+            if (!to_rax && x != NO_XMM) { e.mi(o.c == 8 ? 0xF2 : 0xF3, 0, 0x0F10, x, a, b, k, (i32)o.imm); break; }
+            e.mi(0, o.c == 8, o.c == 1 ? 0x0FB6 : o.c == 2 ? 0x0FB7 : 0x8B, target(), a, b, k, (i32)o.imm);
+            put(target(), o.c);
+            break;
+        }
         if (one_reg(o.c) && !to_rax && slot_xmm(fr, o, o.dst) != NO_XMM) e.sse(o.c, 0x0F10, slot_xmm(fr, o, o.dst), pointer(true), (i32)o.imm);
         else if (one_reg(o.c)) { e.ld(target(), o.c, false, pointer(true), (i32)o.imm); put(target(), o.c); }
         else copy_bytes(e, SB, SLOT(o.dst, o.doff), pointer(), (i32)o.imm, o.c, w == 16);
         break;
     case OP_STORE:
+        if (o.cc >= INDEXED) {
+            const u32 k = o.cc - INDEXED, x = (o.f & F_BIMM) ? (u32)NO_XMM : slot_xmm(fr, o, o.b);
+            u32 a = fa ? 0 : slot_reg(fr, o, o.a), b = slot_reg(fr, o, o.dst);
+            if (!b) { b = RCX; get(RCX, 8, false, o.dst, o.doff); }
+            if (!a) { // the whole address in rcx, as the value may need rax
+                if (b != RCX) e.rr(0, 1, 0x8B, RCX, b);
+                if (k) e.shi(4, 1, RCX, k);
+                if (fa) e.rr(0, 1, 0x03, RCX, RAX); else e.rm(0, 1, 0x03, RCX, SB, SLOT(o.a, o.aoff));
+            }
+            u32 v = RAX;
+            if (x == NO_XMM && !(o.f & F_BIMM) && !fb) {
+                v = slot_reg(fr, o, o.b);
+                if (!v) { v = RAX; get_b(RAX, o.c, false); }
+            }
+            const u32 pfx = x != NO_XMM ? (o.c == 8 ? 0xF2 : 0xF3) : o.c == 2 ? 0x66 : 0;
+            const u32 code = x != NO_XMM ? 0x0F11 : (o.f & F_BIMM) ? (o.c == 1 ? 0xC6 : 0xC7) : o.c == 1 ? 0x88 : 0x89;
+            const u32 reg = x != NO_XMM ? x : (o.f & F_BIMM) ? 0 : v;
+            const bool wide = x == NO_XMM && o.c == 8, byte = x == NO_XMM && o.c == 1;
+            if (a) e.mi(pfx, wide, code, reg, a, b, k, (i32)o.imm, byte); else e.rm(pfx, wide, code, reg, RCX, (i32)o.imm, byte);
+            if (o.f & F_BIMM) {
+                e.b(o.b);
+                if (o.c > 1) e.b(o.b >> 8);
+                if (o.c > 2) { e.b(o.b >> 16); e.b(o.b >> 24); }
+            }
+            break;
+        }
         if (o.f & F_BIMM) {
             e.rm(o.c == 2 ? 0x66 : 0, o.c == 8, o.c == 1 ? 0xC6 : 0xC7, 0, pointer(true), (i32)o.imm);
             e.b(o.b);
@@ -615,6 +682,14 @@ HD void encode(Enc& e, const Op* ops, u32 n, u32 idx, const Frame& fr) {
             else if (k == B_OR) { code = 0x0B; ext = 1; }
             else if (k == B_XOR) { code = 0x33; ext = 6; }
             else if (k == B_MUL) { code = 0x0FAF; ext = 8; }
+            const u32 a = fa ? (u32)RAX : slot_reg(fr, o, o.a), b = fb ? (u32)RAX : (o.f & F_BIMM) ? 0 : slot_reg(fr, o, o.b);
+            const u32 t = target();
+            // Into another register, lea needs no copy first.
+            if ((a || fa) && t != a && (k == B_ADD || (k == B_SUB && (o.f & F_BIMM)))) {
+                const i64 v = k == B_ADD ? o.imm : -o.imm;
+                if ((o.f & F_BIMM) && v == (i64)(i32)v) { e.rm(0, w == 8, 0x8D, t, a, (i32)v); put(t, w); break; }
+                if (!(o.f & F_BIMM) && (b || fb) && t != b) { e.mi(0, w == 8, 0x8D, t, a, b, 0, 0); put(t, w); break; }
+            }
             if (code) { put(alu(code, ext), w); break; }
         }
         if ((o.cc == B_SHL || o.cc == B_SHR) && (o.f & F_BIMM)) {
@@ -739,7 +814,8 @@ HD void encode(Enc& e, const Op* ops, u32 n, u32 idx, const Frame& fr) {
     case OP_EXT:
         {
             const u32 t = o.cc == 16 ? (u32)RAX : target();
-            get_a(t, w >= 8 ? 8 : w, sg);
+            const bool done = fa && !sg && extends_result(ops[idx - 1], w);
+            get_a(t, w >= 8 || done ? 8 : w, sg);
             put(t, o.cc >= 8 ? 8 : o.cc);
         }
         if (o.cc == 16) {

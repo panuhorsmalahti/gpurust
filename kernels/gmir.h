@@ -27,8 +27,8 @@ enum OpCode : u8 {
     OP_CONST,     // dst:w = imm
     OP_COPY,      // dst = a, c bytes
     // Copies, loads and stores with w = 16 are of vectors.
-    OP_LOAD,      // dst = *(ptr in a + imm), c bytes ; cc = 1: volatile, like for OP_STORE
-    OP_STORE,     // *(ptr in a + imm) = b, c bytes ; F_BIMM: the number b, sign-extended
+    OP_LOAD,      // dst = *(ptr in a + imm), c bytes ; cc = 1: volatile, like for OP_STORE ; cc = INDEXED + k: + (b << k)
+    OP_STORE,     // *(ptr in a + imm) = b, c bytes ; F_BIMM: the number b, sign-extended ; cc = INDEXED + k: + (dst << k)
     OP_LEA,       // dst = &a ; F_STACK: dst = rbp + c, or rsp + c if cc == 1,
                   // or the start of the frame of function b without the huge area, + imm if cc == 2
     OP_SYMADDR,   // dst = &symbol c + imm ; cc = SymAccess ; S_SECREL: a = _tls_index
@@ -84,6 +84,7 @@ enum OpFlags : u8 { F_SIGNED = 1, F_BIMM = 2, F_FLOAT = 4, F_STACK = 8,
                    F_RSP = 16, F_RBX = 32 /* what slots are relative to, instead of rbp */,
                    F_TARGET = 64 /* control may arrive here from elsewhere */,
                    F_MEM = 128 /* Windows cleanup code: registers do not hold variables here */ };
+enum : u8 { INDEXED = 8 }; // cc of loads and stores that add another variable to the address
 enum SymAccess : u8 { S_DIRECT, S_GOT, S_TLS, S_SECREL, S_GUARD }; // S_GUARD: dst = the stack protector's secret, c unused
 enum RelKind : u8 { REL_PC, REL_CALL, REL_GOT, REL_TPOFF, REL_SECREL };
 

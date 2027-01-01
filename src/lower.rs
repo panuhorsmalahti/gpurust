@@ -3704,7 +3704,10 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 let el = self.layout(ga.type_at(0)).size.bytes();
                 let (p, q) = (self.scalar(v[0]), self.scalar(v[1]));
                 let r = self.bin(bin::SUB, 8, false, p, Rhs::S(q));
-                let r = self.bin(bin::DIV, 8, name == "ptr_offset_from", r, Rhs::I(el as i64));
+                // There is no remainder.
+                let signed = name == "ptr_offset_from";
+                let r = if el.is_power_of_two() { self.bin(bin::SHR, 8, signed, r, Rhs::I(el.trailing_zeros() as i64)) }
+                    else { self.bin(bin::DIV, 8, signed, r, Rhs::I(el as i64)) };
                 self.write_s(d, r);
             }
             "caller_location" => {

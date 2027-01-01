@@ -63,8 +63,8 @@ fn refs(o: &Op) -> ([(Field, u32, How); 4], usize) {
         // Undefined from now on
         op::DEAD | op::FILL => add(Dst, o.c, Write),
         op::COPY => { add(A, o.c, Read); add(Dst, o.c, Write) }
-        op::LOAD => { add(A, 8, Read); add(Dst, o.c, Write) }
-        op::STORE => { add(A, 8, Read); if !imm { add(B, o.c, Read) } }
+        op::LOAD => { add(A, 8, Read); if o.cc >= INDEXED { add(B, 8, Read) } add(Dst, o.c, Write) }
+        op::STORE => { add(A, 8, Read); if !imm { add(B, o.c, Read) } if o.cc >= INDEXED { add(Dst, 8, Read) } }
         op::LEA => { if o.f & F_STACK == 0 { add(A, 0, Opaque) } add(Dst, 8, Write) }
         op::SYMADDR => { if o.cc == access::SECREL { add(A, 4, Read) } add(Dst, 8, Write) }
         op::BIN | op::CMP | op::OVF => {
@@ -215,6 +215,7 @@ fn put_together(m: &mut Module, bodies: Vec<Body>) {
         drop_markers(&mut b, true);
         call_memcpy(&mut b, m);
         compact(&mut b);
+        if f_regs > 0 { index_addresses(&mut b) }
         if f_regs > 0 && let Some(used) = assign_registers(&mut b, m.funcs[i].win != 0) { m.funcs[i].regs = used | REGS_CHOSEN }
         let (at, first) = (m.ops.len() as u32, m.locals.len() as u32);
         // Slots that share a scope become neighbours. Only used ones are left.
@@ -1124,8 +1125,17 @@ fn known_values(b: &mut Body) -> bool {
                             }
                         {
                             new = constant((o.dst, o.doff), if o.op == op::CMP { 1 } else { w }, v);
+                        } else if o.op == op::BIN && !sg && w <= 8 && (y as u64).is_power_of_two() && y > 1 && matches!(o.cc, bin::DIV | bin::REM)
+                            || o.op == op::BIN && o.cc == bin::MUL && y > 1 && (y as u64).is_power_of_two()
+                        {
+                            let (cc, imm) = match o.cc {
+                                bin::DIV => (bin::SHR, y.trailing_zeros() as i64),
+                                bin::REM => (bin::AND, y - 1),
+                                _ => (bin::SHL, y.trailing_zeros() as i64),
+                            };
+                            new = Op { cc, b: 0, boff: 0, f: o.f | F_BIMM, imm, ..o };
                         } else if o.op == op::BIN && y == 0 && matches!(o.cc, bin::ADD | bin::SUB | bin::OR | bin::XOR | bin::SHL | bin::SHR)
-                            || o.op == op::BIN && y == 1 && o.cc == bin::MUL
+                            || o.op == op::BIN && y == 1 && matches!(o.cc, bin::MUL | bin::DIV)
                         {
                             new = Op { op: op::COPY, w: 0, cc: 0, f: keep, c: w, dst: o.dst, doff: o.doff, a: o.a, aoff: o.aoff, ..Default::default() };
                         }
@@ -1813,7 +1823,7 @@ const SYSV_SAVED: [u8; 5] = [3, 12, 13, 14, 15];
 const WIN_FREE: [u8; 4] = [8, 9, 10, 11];
 const SYSV_FREE: [u8; 6] = [6, 7, 8, 9, 10, 11];
 /// Vector registers count from 16. Windows functions preserve most of them, which would cost too much.
-const WIN_FLOAT: [u8; 2] = [19, 20];
+const WIN_FLOAT: [u8; 4] = [19, 20, 17, 18];
 const SYSV_FLOAT: [u8; 12] = [19, 20, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31];
 
 /// Which of the other registers, as a bit mask, a record changes.
@@ -1821,11 +1831,12 @@ fn spoils(o: &Op) -> u32 {
     match o.op {
         op::NOP | op::CONST | op::COPY | op::LOAD | op::STORE | op::LEA | op::SYMADDR | op::CMP | op::UN | op::EXT | op::SELECT
         | op::JMP | op::BRZ | op::BRNZ | op::BREQ | op::RETGET | op::RETSET | op::RET | op::TRAP | op::FENCE | op::PAUSE
-        | op::SETAL | op::FBIN | op::FCMP | op::FSQRT | op::I2F | op::F2I | op::F2F => 0,
+        | op::SETAL | op::FBIN | op::FCMP | op::FSQRT | op::I2F | op::F2F => 0,
         op::BIN | op::OVF if o.w <= 8 => 0,
         // Those of parameters are in use from the start of the function.
         op::ARG | op::PARAM => if o.f & F_STACK != 0 { 0 } else { 1 << waits_in(o) },
-        op::VEC => if o.w <= 16 { 0 } else { !0 },
+        op::VEC if o.w > 16 => !0,
+        op::VEC | op::F2I => 7 << 16,
         _ => !0,
     }
 }
@@ -1854,13 +1865,67 @@ fn fits_float(o: &Op, f: Field) -> (bool, bool) {
     let size = o.w == 4 || o.w == 8;
     match o.op {
         op::CONST => (size, false),
-        op::COPY | op::LOAD | op::STORE => (!(o.op != op::COPY && f == Field::A) && (o.c == 4 || o.c == 8), false),
+        op::COPY => (o.c == 4 || o.c == 8, false),
+        op::LOAD | op::STORE => (f == if o.op == op::LOAD { Field::Dst } else { Field::B } && (o.c == 4 || o.c == 8), false),
         op::FBIN | op::FSQRT | op::F2F => (size, true),
         op::FCMP | op::F2I => (size && f != Field::Dst, true),
         op::I2F => (f == Field::Dst, true),
         op::ARG | op::RETSET | op::PARAM | op::RETGET => (size && o.f & F_FLOAT != 0 && o.f & F_STACK == 0, false),
         _ => (false, false),
     }
+}
+
+/// Loads and stores add two registers by themselves, and shift one of them by up to 3.
+fn index_addresses(b: &mut Body) {
+    let sum = |o: &Op| o.op == op::BIN && o.cc == bin::ADD && o.w == 8 && o.f & (F_BIMM | F_MEM) == 0 && o.a != o.b;
+    let access = |o: &Op| matches!(o.op, op::LOAD | op::STORE) && o.cc == 0 && scalar(o.c) && o.f & F_MEM == 0;
+    if !b.recs.windows(2).any(|r| sum(&r[0].o) && access(&r[1].o)) { return }
+    let Some(life) = lifetimes(b) else { return };
+    let from = blocks(b, true);
+    // The last record that reads what record i writes, if all that do are in its block.
+    let last = |b: &Body, i: usize, end: usize| {
+        let d = b.recs[i].o.dst as usize;
+        if !life.tracked[d] { return None }
+        let x = life.spans[d].iter().find(|x| x.0 == 2 * i as u32 + 1)?;
+        (x.1 % 2 == 0 && x.1 < 2 * end as u32).then_some(x.1 as usize / 2)
+    };
+    let writes = |b: &Body, s: u32, range: std::ops::Range<usize>| b.recs[range].iter().any(|r| {
+        let (fields, n) = refs(&r.o);
+        fields[..n].iter().any(|&(f, _, how)| how != How::Read && get(&r.o, f).0 == s)
+    });
+    for k in 0..from.len() - 1 {
+        let (start, end) = (from[k] as usize, from[k + 1] as usize);
+        for i in start..end {
+            let o = b.recs[i].o;
+            if !sum(&o) || !life.tracked[o.a as usize] || !life.tracked[o.b as usize] || o.dst == o.a || o.dst == o.b { continue }
+            let Some(e) = last(b, i, end) else { continue };
+            let users = b.recs[i + 1..=e].iter().all(|r| {
+                let (fields, n) = refs(&r.o);
+                fields[..n].iter().all(|&(f, _, how)| get(&r.o, f).0 != o.dst || f == Field::A && access(&r.o) || r.o.op == op::LOAD && how == How::Write)
+            });
+            if !users || writes(b, o.a, i..e) || writes(b, o.b, i..e) { continue }
+            let (mut base, mut index, mut shift, mut shifted) = (o.a, o.b, 0, None);
+            for (x, y) in [(o.b, o.a), (o.a, o.b)] {
+                let Some(h) = (start..i).rev().find(|h| writes(b, x, *h..h + 1)) else { continue };
+                let s = b.recs[h].o;
+                if s.op != op::BIN || s.cc != bin::SHL || s.w != 8 || s.f & (F_BIMM | F_MEM) != F_BIMM || !(0..4).contains(&s.imm) { continue }
+                if !life.tracked[s.a as usize] || last(b, h, end) != Some(i) || writes(b, s.a, h..e) { continue }
+                let only = b.recs[h + 1..i].iter().all(|r| { let (v, n) = refs(&r.o); v[..n].iter().all(|f| get(&r.o, f.0).0 != x) });
+                if !only { continue }
+                (base, index, shift, shifted) = (y, s.a, s.imm as u8, Some(h));
+                break;
+            }
+            for r in &mut b.recs[i + 1..=e] {
+                if access(&r.o) && r.o.a == o.dst {
+                    r.o.a = base;
+                    r.o.cc = INDEXED + shift;
+                    if r.o.op == op::LOAD { r.o.b = index } else { r.o.dst = index }
+                }
+            }
+            for h in std::iter::once(i).chain(shifted) { b.recs[h].o = Op { f: b.recs[h].o.f & !(F_BIMM | F_SIGNED), ..Default::default() } }
+        }
+    }
+    compact(b);
 }
 
 /// Gives registers to the most used variables. Returns what goes into `Func::regs`, or None if the
@@ -1882,6 +1947,8 @@ fn assign_registers(b: &mut Body, win: bool) -> Option<u32> {
     let mut weight = vec![0u32; b.slots.len()];
     // First and last reference, and how many.
     let mut seen = vec![(u32::MAX, 0u32, 0u32); b.slots.len()];
+    // Used as the second part of an address, which cannot come straight from the record before.
+    let mut index = vec![false; b.slots.len()];
     let mut level = 0;
     for (i, r) in b.recs.iter().enumerate() {
         level += depth[i];
@@ -1893,6 +1960,7 @@ fn assign_registers(b: &mut Body, win: bool) -> Option<u32> {
             let (can, does) = fits_float(&r.o, f);
             float[s] &= can && off == 0;
             arithmetic[s] |= does;
+            index[s] |= r.o.cc >= INDEXED && matches!((r.o.op, f), (op::LOAD, Field::B) | (op::STORE, Field::Dst));
             weight[s] = weight[s].saturating_add(1 << (3 * level.min(5)));
             seen[s] = (seen[s].0.min(i as u32), i as u32, seen[s].2 + 1);
         }
@@ -1911,7 +1979,7 @@ fn assign_registers(b: &mut Body, win: bool) -> Option<u32> {
         b.slots[s].reg = 0;
         // What one record passes to the next needs no place at all.
         float[s] &= arithmetic[s];
-        float[s] || ok[s] && seen[s].2 >= 2 && !(seen[s].2 == 2 && seen[s].1 - seen[s].0 == 1)
+        float[s] || ok[s] && seen[s].2 >= 2 && !(seen[s].2 == 2 && !index[s] && seen[s].1 - seen[s].0 == 1)
     }).collect();
     list.sort_by_key(|&s| (std::cmp::Reverse(weight[s]), s));
     let mut taken: Vec<Vec<(u32, u32)>> = vec![vec![]; free.len() + saved.len()];

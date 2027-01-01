@@ -37,6 +37,9 @@ pub const F_RBX: u8 = 32;
 pub const F_TARGET: u8 = 64;
 pub const F_MEM: u8 = 128;
 /// How `SYMADDR` reaches its symbol.
+/// `cc` of loads and stores that add another variable to the address, shifted left by up to 3: `b` of
+/// a load, `dst` of a store.
+pub const INDEXED: u8 = 8;
 pub mod access {
     consts!(u8; DIRECT GOT TLS SECREL GUARD);
 }
