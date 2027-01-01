@@ -7,7 +7,8 @@ cd "$(dirname "$0")/.."
 export RUSTUP_TOOLCHAIN=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
 sysroot=$(rustc --print sysroot)
 case "$(uname -s)" in
-    Linux) export LD_LIBRARY_PATH="$sysroot/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ;;
+    # Windows also looks next to the program.
+    Linux) export LD_LIBRARY_PATH="$PWD/target/${GPURUST_BUILD:-debug}:$sysroot/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ;;
     *) export PATH="$(cygpath "$sysroot")/bin:$PATH" ;;
 esac
 [ "${GPURUST_BACKEND:-gpu}" = cpu ] && flags=--cpu || flags=
