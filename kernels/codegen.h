@@ -563,7 +563,8 @@ HD void encode(Enc& e, const Op* ops, u32 n, u32 idx, const Frame& fr) {
             return b;
         }
         if ((o.f & F_BIMM) && !imm) e.movi(RCX, o.imm);
-        get_a(t, w, false);
+        // Instructions of 32 bits ignore the upper half, and clear it in their result.
+        if (wide || t != (fa ? (u32)RAX : slot_reg(fr, o, o.a)) || (t == RAX && !fa)) get_a(t, w, false);
         if (imm && mul) { e.rr(0, wide, 0x69, t, t); e.d((u32)o.imm); }
         else if (imm && compare && o.imm == 0) e.rr(0, wide, 0x85, t, t);
         else if (imm) e.alu8(ext, wide, t, (i32)o.imm);
@@ -695,11 +696,8 @@ HD void encode(Enc& e, const Op* ops, u32 n, u32 idx, const Frame& fr) {
             const u32 k = o.cc - INDEXED, x = (o.f & F_BIMM) ? (u32)NO_XMM : slot_xmm(fr, o, o.b);
             u32 a = fa ? 0 : slot_reg(fr, o, o.a), b = slot_reg(fr, o, o.dst);
             if (!b) { b = RCX; get(RCX, 8, false, o.dst, o.doff); }
-            if (!a) { // the whole address in rcx, as the value may need rax
-                if (b != RCX) e.rr(0, 1, 0x8B, RCX, b);
-                if (k) e.shi(4, 1, RCX, k);
-                if (fa) e.rr(0, 1, 0x03, RCX, RAX); else e.rm(0, 1, 0x03, RCX, SB, SLOT(o.a, o.aoff));
-            }
+            if (fa && ((o.f & F_BIMM) || x != NO_XMM || slot_reg(fr, o, o.b))) a = RAX;
+            else if (!a) { a = RDX; get_a(RDX, 8, false); } // as the value needs rax
             u32 v = RAX;
             if (x == NO_XMM && !(o.f & F_BIMM) && !fb) {
                 v = slot_reg(fr, o, o.b);
@@ -709,7 +707,7 @@ HD void encode(Enc& e, const Op* ops, u32 n, u32 idx, const Frame& fr) {
             const u32 code = x != NO_XMM ? 0x0F11 : (o.f & F_BIMM) ? (o.c == 1 ? 0xC6 : 0xC7) : o.c == 1 ? 0x88 : 0x89;
             const u32 reg = x != NO_XMM ? x : (o.f & F_BIMM) ? 0 : v;
             const bool wide = x == NO_XMM && o.c == 8, byte = x == NO_XMM && o.c == 1;
-            if (a) e.mi(pfx, wide, code, reg, a, b, k, (i32)o.imm, byte); else e.rm(pfx, wide, code, reg, RCX, (i32)o.imm, byte);
+            e.mi(pfx, wide, code, reg, a, b, k, (i32)o.imm, byte);
             if (o.f & F_BIMM) {
                 e.b(o.b);
                 if (o.c > 1) e.b(o.b >> 8);
@@ -936,20 +934,23 @@ HD void encode(Enc& e, const Op* ops, u32 n, u32 idx, const Frame& fr) {
             put(to, w);
             break;
         }
+        if (w <= 8) {
+            const u32 b = fb ? 0 : slot_reg(fr, o, o.b), c = slot_reg(fr, o, o.c), t = target(), to = t == b || t == c ? (u32)RAX : t;
+            if (fb) get_b(RCX, w, false);
+            get_a(to, w, false);
+            if (!fb && !b) get_b(RCX, w, false);
+            if (c) e.rr(0, 0, 0x84, c, c, true); else { e.rm(0, 0, 0x80, 7, SB, SLOT(o.c, 0)); e.b(0); }
+            e.rr(0, 1, 0x0F44, to, b ? b : (u32)RCX);
+            put(to, w);
+            break;
+        }
+        get(RDX, 1, false, o.c, 0);
         for (u32 i = 0; i < w; i += 8) {
-            u32 ww = w > 8 ? 8 : w;
-            if (w > 8) {
-                e.ld(RAX, 8, false, SB, SLOT(o.a, o.aoff + i));
-                e.ld(RCX, 8, false, SB, SLOT(o.b, o.boff + i));
-            } else {
-                if (fb) get_b(RCX, ww, false);
-                get_a(RAX, ww, false);
-                if (!fb) get_b(RCX, ww, false);
-            }
-            get(RDX, 1, false, o.c, 0);
+            e.ld(RAX, 8, false, SB, SLOT(o.a, o.aoff + i));
+            e.ld(RCX, 8, false, SB, SLOT(o.b, o.boff + i));
             e.rr(0, 0, 0x85, RDX, RDX);
             e.rr(0, 1, 0x0F44, RAX, RCX);
-            if (w > 8) e.st(RAX, 8, SB, SLOT(o.dst, o.doff + i)); else put(RAX, ww);
+            e.st(RAX, 8, SB, SLOT(o.dst, o.doff + i));
         }
         break;
     case OP_JMP:

@@ -13,6 +13,8 @@ pub mod values;
 fn limit(how: Inline) -> usize {
     match how { Inline::Never => 0, Inline::Small => 60, Inline::Medium => 100, Inline::Large => 600 }
 }
+/// How often calls of a function to itself are inlined.
+const RECURSION: usize = 2;
 /// Functions stop growing at this size.
 const LARGE: usize = 4000;
 /// Larger copies are not split.
@@ -187,14 +189,100 @@ pub fn run(m: &mut Module) {
                     stack.extend(new.into_iter().filter(|g| state[*g] == 0));
                     continue;
                 }
-                let fits = m.funcs[f].regs > 0 && m.inline[f] != Inline::Never && inlinable(&bodies[f], limit(m.inline[f]));
+                let may = m.funcs[f].regs > 0 && m.inline[f] != Inline::Never;
+                // A recursive function does a few levels at once.
+                for _ in 0..RECURSION {
+                    let own = |r: &Rec| r.o.op == op::CALL && by_sym.get(&r.o.c) == Some(&f);
+                    if !may || !bodies[f].recs.iter().any(own) || !inlinable(&bodies[f], limit(Inline::Small)) { break }
+                    let level = bodies[f].clone();
+                    inline(&mut bodies[f], &mut debug, |sym| (by_sym.get(&sym) == Some(&f)).then_some((f as u32, &level)));
+                    optimize(&mut bodies[f], &names);
+                }
+                let fits = may && inlinable(&bodies[f], limit(m.inline[f]));
                 state[f] = if fits { 2 } else { 3 };
             }
         }
     }
     m.debug = debug;
     m.data = names.data;
+    drop_unused(m, &mut bodies);
     put_together(m, bodies);
+}
+
+/// The symbol that a record refers to.
+fn symbol_of(o: &mut Op) -> Option<&mut u32> {
+    match o.op {
+        op::CALL | op::SYMADDR => Some(&mut o.c),
+        op::TAIL if o.cc == 0 => Some(&mut o.c),
+        op::FUNC if o.a != u32::MAX => Some(&mut o.a),
+        _ => None,
+    }
+}
+
+/// Removes private functions and constants that nothing refers to any more, mostly because all calls
+/// were inlined.
+fn drop_unused(m: &mut Module, bodies: &mut Vec<Body>) {
+    // Assembly and debug info refer to functions in other ways.
+    if m.debug.is_some() || !m.asm.is_empty() || !m.shims.is_empty() { return }
+    let n = m.syms.len();
+    #[derive(Copy, Clone)]
+    enum Item { Func(usize), Data(usize) }
+    let mut items = vec![None; n];
+    for (i, s) in m.func_syms.iter().enumerate() { items[*s as usize] = Some(Item::Func(i)) }
+    for (i, d) in m.data.iter().enumerate() {
+        for s in d.aliases.iter().chain([&d.sym]) { items[*s as usize] = Some(Item::Data(i)) }
+    }
+    let mut used = vec![false; n];
+    let mut work: Vec<u32> = (0..n as u32).filter(|s| !matches!(m.syms[*s as usize].linkage, Linkage::Local | Linkage::Import)).collect();
+    work.extend(m.aliases.iter().flat_map(|a| [a.0, a.1]).chain(m.personality));
+    if let Some((a, b)) = m.filters { work.extend([a, b]) }
+    work.extend(m.data.iter().filter(|d| d.retain || d.section.is_some()).map(|d| d.sym));
+    let (mut funcs, mut data) = (vec![false; bodies.len()], vec![false; m.data.len()]);
+    while let Some(s) = work.pop() {
+        let Some(u) = used.get_mut(s as usize) else { continue };
+        if std::mem::replace(u, true) { continue }
+        match items[s as usize] {
+            Some(Item::Func(i)) if !std::mem::replace(&mut funcs[i], true) =>
+                work.extend(bodies[i].recs.iter_mut().filter_map(|r| symbol_of(&mut r.o).map(|s| *s))),
+            Some(Item::Data(i)) if !std::mem::replace(&mut data[i], true) => {
+                let d = &m.data[i];
+                work.extend(d.aliases.iter().chain([&d.sym]).copied().chain(d.relocs.iter().chain(&d.relative).map(|r| r.1)));
+            }
+            _ => {}
+        }
+    }
+    // What is left gets new numbers.
+    fn keep<T>(v: &mut Vec<T>, which: &[bool]) { let mut i = 0; v.retain(|_| { i += 1; which[i - 1] }) }
+    let number = |which: &[bool]| { let mut k = 0; which.iter().map(|u| { k += *u as u32; k.wrapping_sub(1) }).collect::<Vec<u32>>() };
+    let (sym, func) = (number(&used), number(&funcs));
+    let new = |s: &mut u32| if let Some(x) = sym.get(*s as usize) { *s = *x };
+    keep(&mut m.syms, &used);
+    keep(bodies, &funcs);
+    keep(&mut m.funcs, &funcs);
+    keep(&mut m.func_syms, &funcs);
+    keep(&mut m.func_align, &funcs);
+    keep(&mut m.func_section, &funcs);
+    keep(&mut m.inline, &funcs);
+    keep(&mut m.funclets, &funcs);
+    keep(&mut m.data, &data);
+    for r in bodies.iter_mut().flat_map(|b| &mut b.recs) {
+        if let Some(s) = symbol_of(&mut r.o) { new(s) }
+        match r.o.op {
+            op::FUNC | op::RET | op::FUNCLET | op::FUNCRET => r.o.c = func[r.o.c as usize],
+            op::TAIL => r.o.b = func[r.o.b as usize],
+            op::LEA if r.o.f & F_STACK != 0 && r.o.cc == 2 => r.o.b = func[r.o.b as usize],
+            _ => {}
+        }
+    }
+    m.func_syms.iter_mut().for_each(new);
+    m.aliases.iter_mut().for_each(|a| { new(&mut a.0); new(&mut a.1) });
+    m.personality.iter_mut().for_each(new);
+    if let Some((a, b)) = &mut m.filters { new(a); new(b) }
+    for d in &mut m.data {
+        new(&mut d.sym);
+        d.aliases.iter_mut().for_each(new);
+        d.relocs.iter_mut().chain(&mut d.relative).for_each(|r| new(&mut r.1));
+    }
 }
 
 // --- between the module and separate functions ---

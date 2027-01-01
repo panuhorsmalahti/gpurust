@@ -131,6 +131,8 @@ Each pass is local to a function, except inlining, which only reads already fini
 - remove cleanup code that does nothing
 - fill and copy large values where they end up, instead of in temporary variables
 
+Small recursive functions are inlined into themselves twice, so that one call does several levels. Private functions and constants that nothing uses any more are dropped.
+
 Last, blocks are ordered so that loops test their condition at the end and code that panics is out of the way, and variables get registers. Unlike the allocator for debug builds (section 15), this one knows exactly when each variable is needed. It also uses registers that calls change, for variables that no call interrupts, and vector registers for floating point and 16-byte vectors. Array indexes become part of the address, and divisions by constants become multiplications or shifts. Variables that stay in memory share it with others that are never needed at the same time.
 
 **On the GPU, these passes need another design.** They walk through a function from start to end, so the simple port is one GPU thread per function. A prototype of one pass, on the 34,301 functions (1.7 million records) of a release build of `tests/crates`, took on a GTX 1060:
@@ -273,12 +275,12 @@ What the generated code then achieves, in milliseconds (`-O`):
 
 | Benchmark | LLVM | gpurust | gpurust before section 5.2 |
 |---|---:|---:|---:|
-| Sieve | 10.4 | 11.6 | 52.0 |
-| Matrix product | 0.5 | 1.0 | 4.2 |
-| Integer loop | 44.6 | 44.0 | 44.3 |
-| Sorting | 4.6 | 8.6 | 64.3 |
-| Hash map | 1.6 | 4.9 | 35.2 |
-| Recursive calls | 10.9 | 29.3 | 29.1 |
+| Sieve | 10.3 | 11.5 | 52.0 |
+| Matrix product | 0.5 | 0.9 | 4.2 |
+| Integer loop | 44.4 | 44.6 | 44.3 |
+| Sorting | 4.8 | 6.8 | 64.3 |
+| Hash map | 1.6 | 4.6 | 35.2 |
+| Recursive calls | 10.8 | 10.7 | 29.1 |
 
 **Fair baselines:** `rustc` debug with LLVM, `rustc` with Cranelift, and both with the parallel frontend. Report cold and warm times, and end-to-end `cargo build` time. Beating Cranelift is the real test.
 

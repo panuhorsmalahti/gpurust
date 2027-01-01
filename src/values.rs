@@ -611,14 +611,15 @@ pub(super) fn sink_tests(b: &mut Body) {
             _ => continue,
         };
         let u = c[s as usize];
-        if u.reads != 1 || u.writes != 1 || u.opaque > 0 || target[i] { continue }
-        let j = u.writer as usize;
-        if j + 1 >= i || i - j > 12 || b.recs[j].o.op != op::CMP || b.recs[j].o.w > 8 || b.recs[j].o.f != o.f & !(F_BIMM | F_SIGNED) | b.recs[j].o.f & (F_BIMM | F_SIGNED) { continue }
+        if u.writes != 1 || u.opaque > 0 || target[i] { continue }
+        // Others that moved before changed the numbers of records.
+        let Some(j) = (i.saturating_sub(12)..i).rev().find(|j| b.recs[*j].o.op == op::CMP && b.recs[*j].o.dst == s) else { continue };
+        if j + 1 >= i || b.recs[j].o.w > 8 || b.recs[j].o.f != o.f & !(F_BIMM | F_SIGNED) | b.recs[j].o.f & (F_BIMM | F_SIGNED) { continue }
         let t = b.recs[j].o;
         let fine = (j + 1..i).all(|k| !target[k] && {
             let r = &b.recs[k];
             let (fields, n) = refs(&r.o);
-            !is_branch(&r.o) && !ends_block(&r.o) && r.call.is_none() && fields[..n].iter().all(|&(f, w, how)| how == How::Read || {
+            !is_branch(&r.o) && !ends_block(&r.o) && r.call.is_none() && fields[..n].iter().all(|&(f, w, how)| if how == How::Read { get(&r.o, f).0 != s } else {
                 let x = get(&r.o, f);
                 let hit = |y: u32| x.0 <= y && y <= x.0 + reaches_rest(&b.slots, x, w) as u32;
                 !hit(t.a) && (t.f & F_BIMM != 0 || !hit(t.b))
