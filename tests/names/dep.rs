@@ -13,3 +13,9 @@ pub mod both {}
 #[macro_export] macro_rules! chain { ($n:ident) => { $crate::chain!(@ $n); }; (@ hidden) => { pub fn hidden_chained() {} }; (@ $n:ident) => { $crate::dep_items!($n); }; }
 #[macro_export(local_inner_macros)] macro_rules! inner_macros { ($n:ident) => { dep_items!($n); }; }
 #[macro_export] macro_rules! other_items { ($n:ident) => { pub struct $n; }; }
+// For types.rs
+pub struct Hidden<T>(T);
+pub type Shown<'a, T = u8, const N: usize = 2> = (&'a Hidden<T>, [T; N]);
+pub trait Fixed<T>: Iterator<Item = (T, <u8 as Sort>::Name)> {}
+pub trait Sort { type Name; }
+impl Sort for u8 { type Name = u16; }

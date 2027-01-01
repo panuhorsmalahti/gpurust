@@ -46,7 +46,7 @@ unsafe extern "C" {
     fn cpu_resolve(s: *const u8, words: *const Word, n: u32, crates: *const Crate, crate_count: u32, crate_root: *const u32, t: *const Names, before: *const u32,
         meanings: *mut Meaning, queries: *const Query, query_count: u32, answers: *mut Meaning, several: *mut u32, around: *const Around, from: u32, rules: *mut u32) -> u32;
     fn cpu_bodies(s: *const u8, words: *const Word, n: u32, crates: *const Crate, crate_count: u32, crate_root: *const u32, t: *const Names, known: *const Meaning, around: *const Around,
-        input: *const BodiesInput, constant: *mut u32, bindings: *mut Binding, answers: *mut Answer, left: *mut u32);
+        input: *const BodiesInput, constant: *mut u32, bindings: *mut Binding, answers: *mut Answer, left: *mut u32, types: *const Lowered);
 }
 
 /// What a node of the syntax tree stands for, see `kernels/bodies.h`
@@ -65,7 +65,28 @@ struct BodiesInput { nodes: *const Node, groups: *const u32, node_count: u32, gr
 #[derive(Copy, Clone)]
 struct GpuBodiesInput { input: BodiesInput, parent: u64, owner: u64, which: u64, constant: u64, bindings: u64, head: u64, next: u64, buckets: u32, pad: u32, around: Around }
 /// The syntax tree of a crate, as if its words were the first, and what macros wrote
-pub struct Bodies<'a> { pub syntax: &'a Syntax, pub marks: &'a [Mark] }
+pub struct Bodies<'a> { pub syntax: &'a Syntax, pub marks: &'a [Mark], pub types: Option<&'a ForeignTypes> }
+
+/// As in `kernels/types.h`
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct Term { pub kind: u32, pub value: u32, pub first: u32, pub count: u32 }
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct Info { pub kind: u32, pub params: u32, pub param_count: u32, pub body: u32, pub parent: u32, pub supers: u32, pub super_count: u32 }
+/// A part of a type, in front of those in it
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct Part { pub kind: u32, pub value: u32, pub count: u32 }
+/// What the types in signatures need from other crates. info: for each thing
+#[derive(Clone, Default)]
+pub struct ForeignTypes { pub info: Vec<Info>, pub defaults: Vec<u32>, pub supers: Vec<u32>, pub terms: Vec<Term>, pub args: Vec<u32> }
+#[repr(C)]
+struct Lowered { info: *const Info, defaults: *const u32, supers: *const u32, terms: *const Term, term_count: u32, arg_count: u32, args: *const u32, at: *mut u32, to: *mut std::ffi::c_void, keep: extern "C" fn(*mut std::ffi::c_void, *const Part, u32) }
+extern "C" fn keep(to: *mut std::ffi::c_void, parts: *const Part, count: u32) { if count > 0 { unsafe { (*to.cast::<Vec<Part>>()).extend_from_slice(std::slice::from_raw_parts(parts, count as usize)) } } }
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct GpuTypes { rank: u64, param_at: u64, made_head: u64, made_next: u64, bound_head: u64, bound_next: u64, node_of: u64, param_node: u64, info: u64, defaults: u64, supers: u64, first_node: u32, first_extra: u32, answers: u64, terms: u64 }
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -92,6 +113,8 @@ pub struct Resolved {
     pub scopes: Vec<Scope>, modules: std::collections::HashMap<u32, u32>, pub entries: Vec<Entry>, pub meanings: Vec<Meaning>,
     pub answers: Vec<(Meaning, u32)>, pub rounds: u32,
     pub bindings: Vec<Binding>, pub bodies: Vec<Answer>,
+    /// The signatures of items and fields, and where that of each node starts
+    pub signatures: Vec<Part>, pub signature_at: Vec<u32>,
 }
 
 impl Resolved {
@@ -143,7 +166,7 @@ pub fn resolve_cpu(text: &Text, words: &[Word], from: usize, crates: &[Crate], f
     unsafe { cpu_lists(&names, head.as_mut_ptr(), next.as_mut_ptr(), globs.as_mut_ptr()) }
     let none = Meaning { res: [NONE; 3], vis: [NONE; 3] };
     let modules = scopes.iter().enumerate().skip(root as usize).filter(|s| s.1.thing != NONE).map(|(i, s)| (s.thing, i as u32)).collect();
-    let mut out = Resolved { modules, items, item_scope, own_scope, scopes, meanings: vec![none; entries.len()], entries, answers: vec![], rounds: 0, rules: vec![NONE; words.len()], bindings: vec![], bodies: vec![] };
+    let mut out = Resolved { modules, items, item_scope, own_scope, scopes, meanings: vec![none; entries.len()], entries, answers: vec![], rounds: 0, rules: vec![NONE; words.len()], bindings: vec![], bodies: vec![], signatures: vec![], signature_at: vec![] };
     let inside = Around { items: out.items.as_ptr(), around: around.as_ptr(), count: out.items.len() as u32, at: scope_at.as_ptr(), root };
     let run = |queries: &[Query], meanings: &mut [Meaning], rules: &mut [u32]| {
         let (mut answers, mut several) = (vec![none; queries.len()], vec![0; queries.len()]);
@@ -160,16 +183,19 @@ pub fn resolve_cpu(text: &Text, words: &[Word], from: usize, crates: &[Crate], f
     out.meanings = meanings.clone();
     out.rounds = first.0;
     out.rules = rules.clone();
-    if let Some(Bodies { syntax, marks }) = bodies {
+    if let Some(Bodies { syntax, marks, types }) = bodies {
         let count = syntax.nodes.len();
         let input = BodiesInput { nodes: syntax.nodes.as_ptr(), groups: syntax.groups.as_ptr(), node_count: count as u32, group_count: syntax.groups.len() as u32, shift: from as u32, pad: 0,
             marks: marks.as_ptr(), constant: foreign.constant.as_ptr() };
         let (mut constant, mut left) = (vec![0; count], 0);
         (out.bindings, out.bodies) = (vec![Binding::default(); count], vec![Answer::default(); count]);
         let roots = [&foreign.crate_root[..], &[root]].concat();
+        out.signature_at = vec![0; count + 1];
+        let types = types.map(|t| Lowered { info: t.info.as_ptr(), defaults: t.defaults.as_ptr(), supers: t.supers.as_ptr(), terms: t.terms.as_ptr(), term_count: t.terms.len() as u32,
+            arg_count: t.args.len() as u32, args: t.args.as_ptr(), at: out.signature_at.as_mut_ptr(), to: (&raw mut out.signatures).cast(), keep });
         unsafe {
             cpu_bodies(text.bytes.as_ptr(), words.as_ptr(), n, crates.as_ptr(), crates.len() as u32, roots.as_ptr(), &names, out.meanings.as_ptr(), &inside, &input,
-                constant.as_mut_ptr(), out.bindings.as_mut_ptr(), out.bodies.as_mut_ptr(), &mut left)
+                constant.as_mut_ptr(), out.bindings.as_mut_ptr(), out.bodies.as_mut_ptr(), &mut left, types.as_ref().map_or(std::ptr::null(), |t| t))
         }
         if left != 0 { return None }
     }
@@ -182,9 +208,9 @@ static NAMES: Program = Program {
     name: "names",
     source: include_str!("../kernels/names.cu"),
     headers: &[("lexer.h", include_str!("../kernels/lexer.h")), ("items.h", include_str!("../kernels/items.h")), ("syntax.h", include_str!("../kernels/syntax.h")),
-        ("macros.h", include_str!("../kernels/macros.h")), ("resolve.h", include_str!("../kernels/resolve.h")), ("bodies.h", include_str!("../kernels/bodies.h")), ("chain.h", include_str!("../kernels/chain.h")), SCAN],
+        ("macros.h", include_str!("../kernels/macros.h")), ("resolve.h", include_str!("../kernels/resolve.h")), ("bodies.h", include_str!("../kernels/bodies.h")), ("types.h", include_str!("../kernels/types.h")), ("chain.h", include_str!("../kernels/chain.h")), SCAN],
     kernels: &["l_exits", "l_files", "l_roots", "l_places", "l_follow", "l_entries", "l_starts", "l_list", "i_next", "i_real", "i_items",
-        "n_steps", "n_in_modules", "n_in_bodies", "n_blocks", "n_is_item", "n_items", "n_ends", "n_largest", "n_around", "n_is_scope", "n_scopes", "n_visible", "n_collect", "n_lists", "n_definitions", "n_macros", "n_resolve", "n_answer", "n_calls", "b_parents", "b_owners", "b_constants", "b_bindings", "b_answers",
+        "n_steps", "n_in_modules", "n_in_bodies", "n_blocks", "n_is_item", "n_items", "n_ends", "n_largest", "n_around", "n_is_scope", "n_scopes", "n_visible", "n_collect", "n_lists", "n_definitions", "n_macros", "n_resolve", "n_answer", "n_calls", "b_parents", "b_owners", "b_constants", "b_bindings", "b_answers", "t_is_param", "t_params", "t_bounds", "t_order", "t_lower", "t_write",
         "k_scan_reduce", "k_scan_totals", "k_scan_apply"],
 };
 
@@ -296,8 +322,8 @@ impl GpuNames {
         let rules = g.alloc(4 * n)?;
         g.run("n_calls", n, &[input, known, depth, from as u64, items, around, k, scope_at, root as u64, rules, left])?;
         if g.download::<u32>(left, 1)?[0] != 0 { return Ok(None) }
-        let (mut bindings, mut stands) = (vec![], vec![]);
-        if let Some(Bodies { syntax, marks }) = bodies {
+        let (mut bindings, mut stands, mut signatures, mut signature_at) = (vec![], vec![], vec![], vec![]);
+        if let Some(Bodies { syntax, marks, types }) = bodies {
             let nodes = syntax.nodes.len();
             let buckets = nodes.next_power_of_two();
             let none = |n: usize| -> R<u64> { let p = g.alloc(4 * n.max(1))?; g.fill(p, NONE, n)?; Ok(p) };
@@ -314,6 +340,35 @@ impl GpuNames {
             g.run("b_answers", nodes, &[input, known, b, answer, left])?;
             if g.download::<u32>(left, 1)?[0] != 0 { return Ok(None) }
             (bindings, stands) = (g.download(binding, nodes)?, g.download(answer, nodes)?);
+            if let Some(types) = types {
+                let first_node = types.terms.len() as u32;
+                let (rank, param_node, foreign_terms) = (g.zeros(nodes + 1)?, none(n)?, put(g, &types.terms)?);
+                let mut x = GpuTypes { rank, param_at: 0, made_head: none(nodes)?, made_next: none(nodes)?, bound_head: none(nodes)?, bound_next: none(nodes)?, node_of, param_node, info: put(g, &types.info)?,
+                    defaults: put(g, &types.defaults)?, supers: put(g, &types.supers)?, first_node, first_extra: first_node + nodes as u32, answers: answer, terms: foreign_terms };
+                let t = put(g, &[x])?;
+                g.run("t_is_param", nodes, &[input, known, b, t, rank])?;
+                x.param_at = g.alloc(4 * total(rank, nodes)?.max(1))?;
+                g.upload(t, &[x])?;
+                g.run("t_params", nodes, &[input, known, b, t, x.param_at, param_node, x.made_head, x.made_next])?;
+                let (head, next) = (none(nodes)?, none(nodes)?);
+                g.run("t_bounds", nodes, &[input, known, b, t, head, next])?;
+                g.run("t_order", nodes, &[input, known, b, t, head, next, x.bound_head, x.bound_next])?;
+                let (term_at, arg_at) = (g.zeros(nodes + 1)?, g.zeros(nodes + 1)?);
+                g.run("t_lower", nodes, &[input, known, b, t, 0, 0, term_at, arg_at, types.args.len() as u64, left])?;
+                let (extra, more) = (total(term_at, nodes)?, total(arg_at, nodes)?);
+                let (terms, args) = (g.alloc(size_of::<Term>() * (x.first_extra as usize + extra))?, g.alloc(4 * (types.args.len() + more).max(1))?);
+                g.upload(terms, &types.terms)?;
+                g.upload(args, &types.args)?;
+                g.run("t_lower", nodes, &[input, known, b, t, terms, args, term_at, arg_at, types.args.len() as u64, left])?;
+                if g.download::<u32>(left, 1)?[0] != 0 { return Ok(None) }
+                let at = g.zeros(nodes + 1)?;
+                let list = put(g, &syntax.nodes)?;
+                g.run("t_write", nodes, &[list, nodes as u64, first_node as u64, terms, args, at, 0])?;
+                let size = total(at, nodes)?;
+                let out = g.alloc(size_of::<Part>() * size.max(1))?;
+                g.run("t_write", nodes, &[list, nodes as u64, first_node as u64, terms, args, at, out])?;
+                (signatures, signature_at) = (g.download(out, size)?, g.download(at, nodes + 1)?);
+            }
         }
         let scopes: Vec<Scope> = g.download(scopes, scope_count)?;
         Ok(Some(Resolved {
@@ -321,7 +376,7 @@ impl GpuNames {
             items: g.download(items, count)?, item_scope: g.download(item_scope, count)?, own_scope: g.download(own_scope, count)?,
             modules: scopes.iter().enumerate().skip(root).filter(|s| s.1.thing != NONE).map(|(i, s)| (s.thing, i as u32)).collect(), scopes,
             entries: g.download(entries, all)?, meanings: g.download(known, all)?,
-            answers: g.download::<Meaning>(answers, asked)?.into_iter().zip(g.download::<u32>(several, asked)?).collect(), rounds, bindings, bodies: stands,
+            answers: g.download::<Meaning>(answers, asked)?.into_iter().zip(g.download::<u32>(several, asked)?).collect(), rounds, bindings, bodies: stands, signatures, signature_at,
         }))
     }
 }

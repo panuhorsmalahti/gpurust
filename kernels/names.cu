@@ -1,5 +1,5 @@
 // Resolves the imports of a crate on the GPU. The code is in resolve.h, which the CPU uses as well.
-#include "bodies.h"
+#include "types.h"
 #include "chain.h"
 #define FAN 16u
 
@@ -227,4 +227,60 @@ extern "C" __global__ void b_answers(const Input* in, const Meaning* known, cons
     Bodies r = bodies(*in, known, *b);
     answers[j] = r.answer(j);
     if (r.left) *left = 1;
+}
+
+// --- types --- see lower_types
+struct TypesInput { TypeLists l; const Answer* answers; const Term* foreign_terms; };
+static __device__ Types types(const Input& in, const Meaning* known, const BodiesInput& b, const TypesInput& x) {
+    Types r;
+    (Bodies&)r = bodies(in, known, b);
+    r.l = x.l; r.answers = x.answers; r.foreign_terms = x.foreign_terms;
+    r.terms = nullptr; r.args = nullptr; r.next_term = r.next_arg = 0;
+    return r;
+}
+extern "C" __global__ void t_is_param(const Input* in, const Meaning* known, const BodiesInput* b, const TypesInput* x, u32* rank) {
+    const u32 j = self();
+    if (j < b->node_count) rank[j] = types(*in, known, *b, *x).is_param(j);
+}
+// The lists of TypeLists
+extern "C" __global__ void t_params(const Input* in, const Meaning* known, const BodiesInput* b, const TypesInput* x, u32* param_at, u32* param_node, u32* head, u32* next) {
+    const u32 j = self();
+    if (j >= b->node_count) return;
+    const Types r = types(*in, known, *b, *x);
+    if (x->l.rank[j] != x->l.rank[j + 1]) { param_at[x->l.rank[j]] = j; param_node[r.from(j)] = j; }
+    const u32 f = r.made_for(j);
+    if (f != NONE) next[j] = atomicExch(&head[f], j);
+}
+extern "C" __global__ void t_bounds(const Input* in, const Meaning* known, const BodiesInput* b, const TypesInput* x, u32* head, u32* next) {
+    const u32 j = self();
+    if (j >= b->node_count) return;
+    const u32 k = types(*in, known, *b, *x).bound_key(j);
+    if (k != NONE) next[j] = atomicExch(&head[k], j);
+}
+// The same lists by the order of the nodes
+extern "C" __global__ void t_order(const Input* in, const Meaning* known, const BodiesInput* b, const TypesInput* x, const u32* head, const u32* next, u32* first, u32* then) {
+    const u32 j = self();
+    if (j >= b->node_count) return;
+    for (u32 k = head[j]; k != NONE; k = next[k]) if (k < first[j]) first[j] = k;
+    const u32 key = types(*in, known, *b, *x).bound_key(j);
+    if (key == NONE) return;
+    for (u32 k = head[key]; k != NONE; k = next[k]) if (k > j && k < then[j]) then[j] = k;
+}
+// Without terms, this counts them and their arguments.
+extern "C" __global__ void t_lower(const Input* in, const Meaning* known, const BodiesInput* b, const TypesInput* x, Term* terms, u32* args, u32* term_at, u32* arg_at, u32 first_arg, u32* left) {
+    const u32 j = self();
+    if (j >= b->node_count) return;
+    Types r = types(*in, known, *b, *x);
+    if (terms) { r.terms = terms; r.args = args; r.next_term = x->l.first_extra + term_at[j]; r.next_arg = first_arg + arg_at[j]; }
+    r.lower(j);
+    if (!terms) { term_at[j] = r.made; arg_at[j] = r.used; }
+    if (r.left) *left = 1;
+}
+extern "C" __global__ void t_write(const Node* nodes, u32 count, u32 first_node, const Term* terms, const u32* args, u32* at, Part* out) {
+    const u32 j = self();
+    if (j >= count || !Types::has_signature(nodes[j].kind)) return;
+    Writer x;
+    x.terms = terms; x.args = args;
+    const u32 size = x.write(first_node + j, out ? out + at[j] : nullptr);
+    if (!out) at[j] = size;
 }

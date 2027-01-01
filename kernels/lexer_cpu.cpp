@@ -1,6 +1,6 @@
 #include <cstring>
 // The lexer for the CPU, for differential testing.
-#include "bodies.h"
+#include "types.h"
 #include <vector>
 
 // Reads n bytes, the last of which ends a file. out has room for a token per byte.
@@ -299,8 +299,41 @@ extern "C" u32 cpu_resolve(const u8* s, const Word* words, u32 n, const Crate* c
 
 struct BodiesInput { const Node* nodes; const u32* groups; u32 node_count, group_count, shift, pad; const Mark* marks; const u32* foreign_constant; };
 // What each node of the syntax tree stands for. The bindings are for the GPU to compare.
+// What cpu_bodies makes of types. Both lists start with those of other crates.
+struct Lowered { const Info* info; const u32 *defaults, *supers; const Term* terms; u32 term_count, arg_count; const u32* args; u32* at; void* to; void (*keep)(void* to, const Part* out, u32 count); };
+static bool lower_types(const Bodies& b, const Answer* answers, const u32* node_of, const Lowered& o) {
+    const u32 count = b.node_count;
+    Types r;
+    (Bodies&)r = b;
+    r.answers = answers; r.foreign_terms = o.terms;
+    std::vector<u32> rank(count + 1), param_at, made_head(count, NONE), made_next(count, NONE), bound_head(count, NONE), bound_next(count, NONE), param_node(b.n, NONE);
+    for (u32 j = 0; j < count; j++) { rank[j] = (u32)param_at.size(); if (r.is_param(j)) { param_at.push_back(j); param_node[r.from(j)] = j; } }
+    rank[count] = (u32)param_at.size();
+    r.l = {rank.data(), param_at.data(), made_head.data(), made_next.data(), bound_head.data(), bound_next.data(), node_of, param_node.data(), o.info, o.defaults, o.supers, o.term_count, o.term_count + count};
+    for (u32 j = 0; j < count; j++) { const u32 f = r.made_for(j); if (f != NONE) { made_next[j] = made_head[f]; made_head[f] = j; } }
+    for (u32 j = count; j--;) { const u32 k = r.bound_key(j); if (k != NONE) { bound_next[j] = bound_head[k]; bound_head[k] = j; } }
+    std::vector<u32> term_at(count + 1), arg_at(count + 1);
+    r.terms = nullptr; r.args = nullptr; r.next_term = r.next_arg = 0;
+    u32 extra = o.term_count + count, args = o.arg_count;
+    for (u32 j = 0; j < count; j++) { term_at[j] = extra; arg_at[j] = args; r.lower(j); extra += r.made; args += r.used; }
+    std::vector<Term> terms(o.terms, o.terms + o.term_count); terms.resize(extra);
+    std::vector<u32> all_args(o.args, o.args + o.arg_count); all_args.resize(args);
+    std::vector<Part> out;
+    r.terms = terms.data(); r.args = all_args.data();
+    for (u32 j = 0; j < count; j++) { r.next_term = term_at[j]; r.next_arg = arg_at[j]; r.lower(j); }
+    Writer x;
+    x.terms = r.terms; x.args = r.args;
+    for (u32 pass = 0; pass < 2; pass++) {
+        u32 at = 0;
+        for (u32 j = 0; j < count; j++) { o.at[j] = at; if (Types::has_signature(r.kind(j))) at += x.write(r.term(j), pass ? out.data() + at : nullptr); }
+        o.at[count] = at;
+        out.resize(at);
+    }
+    o.keep(o.to, out.data(), (u32)out.size());
+    return r.left;
+}
 extern "C" void cpu_bodies(const u8* s, const Word* words, u32 n, const Crate* crates, u32 crate_count, const u32* crate_root, const Names* t, const Meaning* known, const Around* around,
-                           const BodiesInput* in, u32* constant, Binding* bindings, Answer* answers, u32* left) {
+                           const BodiesInput* in, u32* constant, Binding* bindings, Answer* answers, u32* left, Lowered* types) {
     const u32 count = in->node_count;
     std::vector<Macro> macros;
     Bodies r;
@@ -329,4 +362,5 @@ extern "C" void cpu_bodies(const u8* s, const Word* words, u32 n, const Crate* c
     }
     for (u32 j = 0; j < count; j++) answers[j] = r.answer(j);
     *left = r.left;
+    if (types) *left |= lower_types(r, answers, node_of.data(), *types);
 }

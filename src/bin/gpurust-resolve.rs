@@ -12,7 +12,7 @@ extern crate rustc_session;
 extern crate rustc_span;
 use rustc_codegen_gpu::{lexer::{GpuLexer, Item, Tables, Word, Syntax, items_of, syntax_cpu}, lexer_check::*, names::*, world::*};
 use rustc_hir::{def::*, def_id::*};
-use rustc_middle::ty::{TyCtxt, Visibility};
+use rustc_middle::ty::{self, Ty, TyCtxt, Visibility};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -20,7 +20,7 @@ const SPACES: [&str; 3] = ["type", "value", "macro"];
 fn space<T>(res: &Res<T>) -> Option<usize> { res.ns().map(|n| match n { Namespace::TypeNS => 0, Namespace::ValueNS => 1, Namespace::MacroNS => 2 }) }
 
 /// Everything that other crates export, from their metadata
-struct Other { all: Foreign, macros: Vec<(u32, u32, String)>, modules: HashMap<DefId, u32>, queue: Vec<DefId>, things: HashMap<Res<!>, u32>, names: Vec<String> }
+struct Other { all: Foreign, macros: Vec<(u32, u32, String)>, modules: HashMap<DefId, u32>, queue: Vec<DefId>, things: HashMap<Res<!>, u32>, names: Vec<String>, list: Vec<Res<!>>, types: ForeignTypes, known: HashMap<(u32, u32, Vec<u32>), u32> }
 
 impl Other {
     fn scope(&mut self, thing: u32) -> u32 {
@@ -33,6 +33,7 @@ impl Other {
         let k = self.names.len() as u32;
         self.things.insert(res, k);
         self.names.push(format!("{res:?}"));
+        self.list.push(res);
         self.all.module_of.push(NONE);
         self.all.macro_word.push(NONE);
         self.all.constant.push(matches!(res, Res::Def(DefKind::Const { .. } | DefKind::AssocConst { .. } | DefKind::Ctor(_, CtorKind::Const), _)) as u32);
@@ -54,9 +55,150 @@ impl Other {
     fn crate_root(&mut self, c: CrateNum) -> u32 { let k = self.thing(Res::Def(DefKind::Mod, c.as_def_id())); self.all.module_of[k as usize] }
 }
 
+/// Kinds of terms in `kernels/types.h`
+mod term {
+    pub const NONE: u32 = 0; pub const THING: u32 = 1; pub const PARAM: u32 = 2; pub const REF: u32 = 3; pub const POINTER: u32 = 5; pub const SLICE: u32 = 7; pub const ARRAY: u32 = 8; pub const TUPLE: u32 = 9;
+    pub const NEVER: u32 = 10; pub const FN: u32 = 11; pub const DYN: u32 = 12; pub const BOUND: u32 = 13; pub const BINDING: u32 = 14; pub const OPAQUE: u32 = 15; pub const INFER: u32 = 16; pub const VALUE: u32 = 17;
+    pub const LITERAL: u32 = 18; pub const MINUS: u32 = 19; pub const CONST: u32 = 20; pub const PROJECTION: u32 = 21; pub const IMPL: u32 = 22; pub const VARIADIC: u32 = 23;
+}
+
+/// All parameters of an item, with those of the impl or trait around it
+fn all_params(tcx: TyCtxt, item: DefId) -> Vec<ty::GenericParamDef> {
+    let g = tcx.generics_of(item);
+    let mut v = g.parent.map_or(vec![], |p| all_params(tcx, p));
+    v.extend(g.own_params.iter().cloned());
+    v
+}
+fn is_lifetime(p: &ty::GenericParamDef) -> bool { matches!(p.kind, ty::GenericParamDefKind::Lifetime) }
+
+/// The types of rustc as terms. Lifetimes are left out. item: whose parameters these are
+impl Other {
+    fn term(&mut self, kind: u32, value: u32, args: Vec<u32>) -> u32 {
+        if let Some(t) = self.known.get(&(kind, value, args.clone())) { return *t }
+        let (t, first) = (self.types.terms.len() as u32, self.types.args.len() as u32);
+        self.types.terms.push(Term { kind, value, first, count: args.len() as u32 });
+        self.types.args.extend(&args);
+        self.known.insert((kind, value, args), t);
+        t
+    }
+    fn param(&mut self, tcx: TyCtxt, item: DefId, index: u32) -> u32 {
+        let before = all_params(tcx, item).iter().filter(|p| p.index < index && !is_lifetime(p)).count();
+        self.term(term::PARAM, before as u32, vec![])
+    }
+    fn arg<'tcx>(&mut self, tcx: TyCtxt<'tcx>, item: DefId, a: ty::GenericArg<'tcx>) -> Option<u32> {
+        match a.kind() { ty::GenericArgKind::Lifetime(_) => None, ty::GenericArgKind::Type(t) => Some(self.ty(tcx, item, t)), ty::GenericArgKind::Const(c) => Some(self.constant(tcx, item, c)) }
+    }
+    fn args<'tcx>(&mut self, tcx: TyCtxt<'tcx>, item: DefId, args: impl IntoIterator<Item = ty::GenericArg<'tcx>>) -> Vec<u32> { args.into_iter().filter_map(|a| self.arg(tcx, item, a)).collect() }
+    fn def(&mut self, tcx: TyCtxt, id: DefId) -> u32 { self.thing(Res::Def(tcx.def_kind(id), id)) }
+    fn constant<'tcx>(&mut self, tcx: TyCtxt<'tcx>, item: DefId, c: ty::Const<'tcx>) -> u32 {
+        match c.kind() {
+            ty::ConstKind::Param(p) => self.param(tcx, item, p.index),
+            ty::ConstKind::Value(v) => {
+                let Some(x) = v.try_to_leaf() else { return self.term(term::LITERAL, 0, vec![]) };
+                let bits = x.to_bits_unchecked();
+                let (negative, size) = (matches!(v.ty.kind(), ty::Int(_)) && x.to_int(x.size()) < 0, if matches!(v.ty.kind(), ty::Int(_)) { x.to_int(x.size()).unsigned_abs() } else { bits });
+                let t = match u32::try_from(size) { Ok(v) => self.term(term::VALUE, v, vec![]), Err(_) => self.term(term::LITERAL, 0, vec![]) };
+                if negative { self.term(term::MINUS, 0, vec![t]) } else { t }
+            }
+            _ => self.term(term::CONST, 0, vec![]),
+        }
+    }
+    fn bound<'tcx>(&mut self, tcx: TyCtxt<'tcx>, item: DefId, t: ty::TraitRef<'tcx>) -> u32 {
+        let (thing, args) = (self.def(tcx, t.def_id), self.args(tcx, item, t.args));
+        self.term(term::BOUND, thing, args)
+    }
+    fn signature<'tcx>(&mut self, tcx: TyCtxt<'tcx>, item: DefId, s: ty::FnSig<'tcx>) -> u32 {
+        let abi = s.abi().as_str();
+        let flags = s.safety().is_unsafe() as u32 | (s.c_variadic() as u32) << 1 | if abi == "Rust" { 0 } else { (name_hash(abi) as u32 & 0xfffffff) << 2 };
+        let args = s.inputs_and_output.iter().map(|t| self.ty(tcx, item, t)).collect();
+        self.term(term::FN, flags, args)
+    }
+    fn ty<'tcx>(&mut self, tcx: TyCtxt<'tcx>, item: DefId, t: Ty<'tcx>) -> u32 {
+        let (kind, value, args) = match t.kind() {
+            ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Float(_) | ty::Str => {
+                let name = t.to_string();
+                let p = rustc_hir::PrimTy::ALL.into_iter().find(|p| p.name_str() == name).unwrap();
+                (term::THING, self.thing(Res::PrimTy(p)), vec![])
+            }
+            ty::Adt(d, a) => (term::THING, self.def(tcx, d.did()), self.args(tcx, item, a)),
+            ty::Foreign(d) => (term::THING, self.def(tcx, d), vec![]),
+            ty::Array(t, n) => (term::ARRAY, 0, vec![self.ty(tcx, item, t), self.constant(tcx, item, n)]),
+            ty::Slice(t) => (term::SLICE, 0, vec![self.ty(tcx, item, t)]),
+            ty::RawPtr(t, m) => (term::POINTER + m.is_mut() as u32, 0, vec![self.ty(tcx, item, t)]),
+            ty::Ref(_, t, m) => (term::REF + m.is_mut() as u32, 0, vec![self.ty(tcx, item, t)]),
+            ty::Never => (term::NEVER, 0, vec![]),
+            ty::Tuple(t) => (term::TUPLE, 0, t.iter().map(|t| self.ty(tcx, item, t)).collect()),
+            ty::Param(p) => return self.param(tcx, item, p.index),
+            ty::FnPtr(..) => return self.signature(tcx, item, t.fn_sig(tcx).skip_binder()),
+            ty::Dynamic(list, _) => {
+                let any = self.term(term::INFER, 0, vec![]);
+                let args = list.iter().map(|p| match p.skip_binder() {
+                    ty::ExistentialPredicate::Trait(t) => { let (thing, mut args) = (self.def(tcx, t.def_id), vec![any]); args.extend(self.args(tcx, item, t.args)); self.term(term::BOUND, thing, args) }
+                    ty::ExistentialPredicate::Projection(p) => { let (thing, t) = (self.def(tcx, p.def_id), self.arg(tcx, item, p.term.into_arg())); self.term(term::BINDING, thing, t.into_iter().collect()) }
+                    ty::ExistentialPredicate::AutoTrait(d) => { let thing = self.def(tcx, d); self.term(term::BOUND, thing, vec![any]) }
+                }).collect();
+                (term::DYN, 0, args)
+            }
+            ty::Alias(_, a) => match a.kind {
+                ty::AliasTyKind::Projection { def_id } if !tcx.is_impl_trait_in_trait(def_id) => {
+                    let of = tcx.parent(def_id);
+                    let count = tcx.generics_of(of).count();
+                    let t = self.bound(tcx, item, ty::TraitRef::new_from_args(tcx, of, tcx.mk_args(&a.args.iter().take(count).collect::<Vec<_>>())));
+                    let (thing, own) = (self.def(tcx, def_id), self.args(tcx, item, a.args.iter().skip(count)));
+                    (term::PROJECTION, thing, [vec![t], own].concat())
+                }
+                _ => (term::OPAQUE, 0, vec![]),
+            },
+            _ => (term::NONE, 0, vec![]),
+        };
+        self.term(kind, value, args)
+    }
+    /// What signatures need to know about each thing
+    fn describe(&mut self, tcx: TyCtxt) {
+        let mut k = 0;
+        while k < self.list.len() {
+            let mut info = Info { kind: 4, params: self.types.defaults.len() as u32, param_count: 0, body: NONE, parent: NONE, supers: self.types.supers.len() as u32, super_count: 0 };
+            if let Res::PrimTy(_) = self.list[k] { info.kind = 0 }
+            if let Res::Def(kind, id) = self.list[k] {
+                info.kind = match kind { DefKind::Struct | DefKind::Enum | DefKind::Union | DefKind::ForeignTy => 0, DefKind::TyAlias => 1, DefKind::Trait => 2, DefKind::AssocTy => 3, _ => 4 };
+                if info.kind < 4 {
+                    for p in tcx.generics_of(id).own_params.clone() {
+                        let d = match p.kind {
+                            ty::GenericParamDefKind::Lifetime => continue,
+                            ty::GenericParamDefKind::Type { has_default: true, .. } => self.ty(tcx, id, tcx.type_of(p.def_id).skip_binder()),
+                            ty::GenericParamDefKind::Const { has_default: true, .. } => self.constant(tcx, id, tcx.const_param_default(p.def_id).skip_binder()),
+                            _ => NONE,
+                        };
+                        self.types.defaults.push(d);
+                        info.param_count += 1;
+                    }
+                }
+                if info.kind == 1 { info.body = self.ty(tcx, id, tcx.type_of(id).skip_binder()) }
+                if info.kind == 2 {
+                    let mut supers = vec![];
+                    for (c, _) in tcx.explicit_super_clauses_of(id).skip_binder() { 
+                        let b = match c.kind().skip_binder() {
+                            ty::ClauseKind::Trait(t) => self.bound(tcx, id, t.trait_ref),
+                            ty::ClauseKind::Projection(p) => { let (thing, t) = (self.def(tcx, p.def_id()), self.arg(tcx, id, p.term.into_arg())); self.term(term::BINDING, thing, t.into_iter().collect()) }
+                            _ => continue,
+                        };
+                        supers.push(b);
+                    }
+                    info.supers = self.types.supers.len() as u32;
+                    info.super_count = supers.len() as u32;
+                    self.types.supers.extend(supers);
+                }
+                if info.kind == 3 { let p = tcx.parent(id); if matches!(tcx.def_kind(p), DefKind::Trait) { info.parent = self.def(tcx, p) } }
+            }
+            self.types.info.push(info);
+            k += 1;
+        }
+    }
+}
+
 /// crates: the files that they were compiled to, or for those of the standard library their names
 fn other_crates(tcx: TyCtxt, crates: &[String], edition: u32, no_std: bool) -> Other {
-    let mut o = Other { all: Foreign::default(), modules: HashMap::new(), queue: vec![], things: HashMap::new(), names: vec![], macros: vec![] };
+    let mut o = Other { all: Foreign::default(), modules: HashMap::new(), queue: vec![], things: HashMap::new(), names: vec![], macros: vec![], list: vec![], types: ForeignTypes::default(), known: HashMap::new() };
     let places = [(); 4].map(|_| o.scope(NONE));
     let same = |a: &Path, b: &Path| a.file_name() == b.file_name();
     let mut found: BTreeMap<String, CrateNum> = BTreeMap::new();
@@ -81,11 +223,12 @@ fn other_crates(tcx: TyCtxt, crates: &[String], edition: u32, no_std: bool) -> O
         from_file.or(found.get(n)).copied()
     }).collect();
     o.all.crate_root = compiled.iter().map(|c| c.map_or(NONE, |c| o.crate_root(c))).collect();
-    while let Some(id) = o.queue.pop() {
+    let all = |o: &mut Other| while let Some(id) = o.queue.pop() {
         let module = o.modules[&id];
         let main = tcx.module_children(id).iter();
         for c in main { if c.vis.is_public() { o.add(module, c.ident.as_str(), c.res) } }
-    }
+    };
+    all(&mut o);
     // std::prelude::rust_20xx
     let mut prelude = found.get(if no_std { "core" } else { "std" }).map(|c| c.as_def_id());
     for name in ["prelude", &format!("rust_{edition}")] {
@@ -93,6 +236,9 @@ fn other_crates(tcx: TyCtxt, crates: &[String], edition: u32, no_std: bool) -> O
     }
     let prelude = prelude.and_then(|p| o.modules.get(&p).copied()).unwrap_or(places[2]);
     o.all.places = Places { root: 0, all_crates: places[0], extern_prelude: places[1], prelude, primitives: places[2] };
+    // Types need things that are not public.
+    o.describe(tcx);
+    while !o.queue.is_empty() { all(&mut o); o.types.info.clear(); o.types.defaults.clear(); o.types.supers.clear(); o.describe(tcx) }
     // rustc adds `extern crate std` or core to every crate. Globs only see it in the 2015 edition.
     let first = if no_std { "core" } else { "std" };
     if let Some(c) = found.get(first).filter(|_| edition == 2015) {
@@ -106,11 +252,24 @@ fn other_crates(tcx: TyCtxt, crates: &[String], edition: u32, no_std: bool) -> O
         let c = if tcx.crate_name(id.krate).as_str() == "alloc" { Some(0) } else { compiled.iter().position(|c| *c == Some(id.krate)) };
         if let Some(c) = c { o.macros.push((*k, c as u32, tcx.item_name(*id).to_string())) }
     }
+    o.types.info.push(Info { kind: 4, params: 0, param_count: 0, body: NONE, parent: NONE, supers: 0, super_count: 0 });
+    o.list.push(Res::Err);
     o.all.module_of.push(NONE); // the root of this crate
     o.all.macro_word.push(NONE);
     o.all.constant.push(0);
     o.names.push("crate".into());
     o
+}
+
+fn local_path(tcx: TyCtxt, id: DefId) -> String {
+    let path = tcx.def_path(id).to_string_no_crate_verbose();
+    // Without numbers of things with the same path
+    format!("crate{}", path.split("::").filter(|p| !p.starts_with("{extern")).map(|p| p.split_once('#').map_or(p, |x| if p.starts_with('{') { p } else { x.0 })).collect::<Vec<_>>().join("::"))
+}
+fn in_body_of(tcx: TyCtxt, id: DefId) -> bool {
+    let mut p = id;
+    while let Some(up) = tcx.opt_parent(p) { p = up; if matches!(tcx.def_kind(p), DefKind::Fn | DefKind::AssocFn | DefKind::Const { .. } | DefKind::AssocConst { .. } | DefKind::Static { .. } | DefKind::AnonConst | DefKind::Closure) { return true } }
+    false
 }
 
 struct Compare { cpu: bool, base: PathBuf, library: Vec<PathBuf>, result: i32 }
@@ -165,11 +324,7 @@ impl Compare {
     }
     fn compare(&self, tcx: TyCtxt) -> i32 {
         // What rustc found
-        let local = |id: DefId| {
-            let path = tcx.def_path(id).to_string_no_crate_verbose();
-            // Without numbers of things with the same path
-            format!("crate{}", path.split("::").filter(|p| !p.starts_with("{extern")).map(|p| p.split_once('#').map_or(p, |x| if p.starts_with('{') { p } else { x.0 })).collect::<Vec<_>>().join("::"))
-        };
+        let local = |id: DefId| local_path(tcx, id);
         let (mut theirs, mut unclear): (Listed, BTreeSet<(String, String)>) = Default::default();
         let resolutions = tcx.resolutions(());
         let text_of = |res: Res<!>| match res.opt_def_id() {
@@ -177,7 +332,7 @@ impl Compare {
             _ => format!("{res:?}"),
         };
         // Names of things inside of bodies, where the path does not tell which one it is
-        let in_body = |id: DefId| { let mut p = id; while let Some(up) = tcx.opt_parent(p) { p = up; if matches!(tcx.def_kind(p), DefKind::Fn | DefKind::AssocFn | DefKind::Const | DefKind::AssocConst | DefKind::Static { .. } | DefKind::AnonConst | DefKind::Closure) { return true } } false };
+        let in_body = |id: DefId| in_body_of(tcx, id);
         let owner = |id: DefId| match tcx.def_kind(id) { DefKind::Impl { .. } => "impl".into(), _ => tcx.opt_item_name(id).map_or("?".into(), |n| n.to_string()) };
         // Other queries remove the tree.
         let (tree, no_std) = {
@@ -246,7 +401,7 @@ impl Compare {
         let (from, counts) = world.expand(&source, |_, _| ());
         let parsed = self.parse(&world, from);
         let starts: BTreeSet<u32> = parsed.2.nodes.iter().filter(|n| n.kind == 97).map(|n| n.start + from as u32).collect();
-        let bodies = Bodies { syntax: &parsed.2, marks: &world.marks };
+        let bodies = Bodies { syntax: &parsed.2, marks: &world.marks, types: Some(&other.types) };
         let word = |w: u32| { let w = world.words[w as usize]; std::str::from_utf8(&world.text.bytes[w.start as usize..w.end as usize]).unwrap().trim_start_matches("r#").to_string() };
         let mut asked: Vec<(u32, String)> = vec![];
         let resolved = resolve_cpu(&world.text, &world.words, from, &world.crates, &other.all, Some(&bodies), &mut |r| {
@@ -291,8 +446,16 @@ impl Compare {
             g.resolve(&world.text, &world.words, from, &world.crates, &other.all, Some(&bodies), &[]).unwrap_or_else(|e| fail(e));
             println!("Names: CPU {:.1} ms, GPU {:.1} ms", on_cpu.as_secs_f64() * 1e3, time.elapsed().as_secs_f64() * 1e3);
             let Some(g) = gpu else { fail("left to rustc on the GPU") };
+            if let Some(k) = (0..g.signature_at.len().min(r.signature_at.len()).saturating_sub(1)).find(|k| {
+                let of = |r: &Resolved| r.signatures[r.signature_at[*k] as usize..r.signature_at[*k + 1] as usize].to_vec();
+                of(&g) != of(&r)
+            }) {
+                let n = parsed.2.nodes[k];
+                let of = |r: &Resolved| r.signatures[r.signature_at[k] as usize..r.signature_at[k + 1] as usize].to_vec();
+                println!("signature of {}: {:?} on the GPU, or {:?}", concat(&world.text, &parsed.0[n.start as usize..(n.end as usize).min(n.start as usize + 60)]), of(&g), of(&r));
+            }
             for (what, same) in [("items", g.items == r.items), ("modules", g.scopes == r.scopes && g.item_scope == r.item_scope && g.own_scope == r.own_scope), ("entries", g.entries == r.entries),
-                ("imports", g.meanings == r.meanings), ("names", g.answers == r.answers), ("macros", g.rules == r.rules), ("variables", g.bindings == r.bindings), ("paths", g.bodies == r.bodies), ("rounds", g.rounds == r.rounds)] { if !same { fail(format!("DIFFERENT {what} on the GPU")) } }
+                ("imports", g.meanings == r.meanings), ("names", g.answers == r.answers), ("macros", g.rules == r.rules), ("variables", g.bindings == r.bindings), ("paths", g.bodies == r.bodies), ("signatures", g.signatures == r.signatures && g.signature_at == r.signature_at), ("rounds", g.rounds == r.rounds)] { if !same { fail(format!("DIFFERENT {what} on the GPU")) } }
         }
         let mut path = vec![String::from("?"); r.scopes.len()];
         path[other.all.scopes.len()] = "crate".into();
@@ -316,7 +479,8 @@ impl Compare {
                 called.entry(things + 2 * w).or_insert_with(|| format!("{}::{}", path[e.module as usize], word(w)));
             }
         }
-        let what = |t: u32| if t < things { other.names[t as usize].clone() } else if (t - things) % 2 == 1 { format!("{}::{{constructor#0}}", called.get(&(t - 1)).map_or("?", |s| s)) } else { called.get(&t).cloned().unwrap_or_else(|| format!("? {}", word((t - things) / 2))) };
+        let names = other.names.clone();
+        let what = |t: u32| if t < things { names[t as usize].clone() } else if (t - things) % 2 == 1 { format!("{}::{{constructor#0}}", called.get(&(t - 1)).map_or("?", |s| s)) } else { called.get(&t).cloned().unwrap_or_else(|| format!("? {}", word((t - things) / 2))) };
         // What the paths of nodes stand for
         let root = other.all.scopes.len();
         let mut in_block = vec![false; r.scopes.len()];
@@ -376,6 +540,73 @@ impl Compare {
         };
         syntax += self.syntax(tree, &world, &parsed, &means);
         println!("{} paths", r.bodies.iter().filter(|a| a.kind != 0).count());
+        // The types in signatures, as text. The order in `dyn` does not matter.
+        fn show(p: &[Part], at: &mut usize, thing: &dyn Fn(u32) -> String) -> String {
+            let x = p[*at];
+            *at += 1;
+            let mut a: Vec<String> = (0..x.count).map(|_| show(p, at, thing)).collect();
+            if x.kind == term::DYN { a.sort(); a.dedup() }
+            let a = a.join(", ");
+            match x.kind {
+                term::THING if a.is_empty() => thing(x.value),
+                term::THING => format!("{}<{a}>", thing(x.value)), term::PARAM => format!("#{}", x.value), 3 => format!("&{a}"), 4 => format!("&mut {a}"), 5 => format!("*const {a}"), 6 => format!("*mut {a}"),
+                term::SLICE => format!("[{a}]"), term::ARRAY => format!("[{a};]"), term::TUPLE => format!("({a})"), term::NEVER => "!".into(), term::FN => format!("fn {:x}({a})", x.value), term::DYN => format!("dyn({a})"),
+                term::BOUND => format!("{}<{a}>", thing(x.value)), term::BINDING => format!("{} = {a}", if x.value == NONE { "?".into() } else { thing(x.value) }), term::OPAQUE => "impl".into(), term::INFER => "_".into(), term::VALUE => x.value.to_string(),
+                term::LITERAL => "literal".into(), term::MINUS => format!("-{a}"), term::CONST => "{const}".into(), term::PROJECTION => format!("{}::[{a}]", thing(x.value)), term::IMPL => format!("impl {a}"), term::VARIADIC => "...".into(),
+                _ => "???".into(),
+            }
+        }
+        let called_here = |t: u32| if in_body.contains(&t) { format!("in a body: {}", word((t - things) / 2)) } else { what(t) };
+        let mut signatures: BTreeMap<String, i32> = BTreeMap::new();
+        let mut count = 0;
+        for (j, n) in nodes.iter().enumerate() {
+            let (a, b) = (r.signature_at[j] as usize, r.signature_at[j + 1] as usize);
+            if a == b { continue }
+            let label = if n.kind == 94 { "field".to_string() } else {
+                let i = item_of[&(n.start + from as u32)];
+                // Not for modules, macros, traits and others
+                if !matches!(i.kind, 4 | 5 | 7 | 10 | 16) { continue }
+                if (r.signatures[a].kind, r.signatures[a].value) == (term::NONE, 2) { continue }
+                item_name(i)
+            };
+            count += 1;
+            *signatures.entry(format!("{label}: {}", show(&r.signatures[a..b], &mut 0, &called_here))).or_default() += 1;
+        }
+        let parts = r.signatures.len();
+        let mut only_rustc = vec![];
+        for id in tcx.iter_local_def_id() {
+            let id = id.to_def_id();
+            // Not what derive macros and the like made
+            let mut up = Some(id);
+            let mut derived = false;
+            while let Some(p) = up { derived |= matches!(tcx.def_span(p).ctxt().outer_expn_data().kind, rustc_span::ExpnKind::Macro(rustc_span::MacroKind::Attr | rustc_span::MacroKind::Derive, _) | rustc_span::ExpnKind::AstPass(_)); up = tcx.opt_parent(p) }
+            if derived { continue }
+            let t = match tcx.def_kind(id) {
+                DefKind::Fn | DefKind::AssocFn => other.signature(tcx, id, tcx.fn_sig(id).skip_binder().skip_binder()),
+                DefKind::AssocTy if tcx.associated_item(id).is_impl_trait_in_trait() || !tcx.associated_item(id).defaultness(tcx).has_value() => continue,
+                DefKind::Static { nested: true, .. } => continue, // made by evaluating constants
+                DefKind::TyAlias | DefKind::AssocTy | DefKind::Const { .. } | DefKind::AssocConst { .. } | DefKind::Static { .. } => other.ty(tcx, id, tcx.type_of(id).skip_binder()),
+                DefKind::Field => other.ty(tcx, { let p = tcx.parent(id); if tcx.def_kind(p) == DefKind::Variant { tcx.parent(p) } else { p } }, tcx.type_of(id).skip_binder()),
+                DefKind::Impl { of_trait } => {
+                    let mut parts = vec![other.ty(tcx, id, tcx.type_of(id).skip_binder())];
+                    if of_trait { parts.push(other.bound(tcx, id, tcx.impl_trait_ref(id).skip_binder())) }
+                    other.term(term::IMPL, 0, parts)
+                }
+                _ => continue,
+            };
+            let label = match tcx.def_kind(id) { DefKind::Field => "field".into(), DefKind::Impl { .. } => "impl".into(), _ => tcx.item_name(id).to_string() };
+            fn write(o: &Other, t: u32, out: &mut Vec<Part>) { let x = o.types.terms[t as usize]; out.push(Part { kind: x.kind, value: x.value, count: x.count }); for k in 0..x.count { write(o, o.types.args[(x.first + k) as usize], out) } }
+            let mut parts = vec![];
+            write(&other, t, &mut parts);
+            let text = show(&parts, &mut 0, &|t| match other.list[t as usize] { Res::Def(_, id) if id.is_local() => if in_body_of(tcx, id) { format!("in a body: {}", tcx.item_name(id)) } else { local_path(tcx, id) }, _ => other.names[t as usize].clone() });
+            let text = format!("{label}: {text}");
+            match signatures.get_mut(&text) { Some(c) if *c > 0 => *c -= 1, _ => only_rustc.push(text) }
+        }
+        let only_here: Vec<String> = signatures.into_iter().flat_map(|(t, c)| std::iter::repeat_n(t, c.max(0) as usize)).collect();
+        for t in &only_rustc { println!("signature only by rustc: {t}") }
+        for t in &only_here { println!("signature only here: {t}") }
+        println!("{count} signatures with {parts} parts: {} only by rustc, {} only here", only_rustc.len(), only_here.len());
+        let wrong_types = only_rustc.len().max(only_here.len());
         let (mut ours, mut also): (Listed, BTreeSet<(String, String)>) = Default::default();
         for ((m, name), (a, several)) in asked.iter().zip(&r.answers) {
             for s in 0..3 {
@@ -396,7 +627,7 @@ impl Compare {
         let imports = r.entries.iter().filter(|e| e.kind != 0).count();
         println!("{} names in {} modules, {imports} imports in {} rounds: {missing} only by rustc, {extra} only here, {vis} with another visibility; {} stand for several things",
             theirs.len(), r.scopes.len() - other.all.scopes.len(), r.rounds, unclear.len());
-        (syntax > 0 || counts.by_name > 0 || extra > 0 || vis > 0 || theirs.is_empty() || missing > std::env::var("MISSING").ok().and_then(|m| m.parse().ok()).unwrap_or(0)) as i32
+        (syntax > 0 || wrong_types > 0 || counts.by_name > 0 || extra > 0 || vis > 0 || theirs.is_empty() || missing > std::env::var("MISSING").ok().and_then(|m| m.parse().ok()).unwrap_or(0)) as i32
     }
 }
 

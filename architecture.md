@@ -283,7 +283,7 @@ A lookup follows the glob imports of a module, instead of copying all names into
 
 **Hygiene** is a number per word, its mark: which call wrote it, and which mark the word had in the macro. Variables and labels have to have the same mark as their uses. If a name that a macro wrote has no such variable, it is looked up again from the place where the macro is defined, with the mark that it had there.
 
-`tests/names.sh` compares what each path, variable, label and lifetime stands for with rustc's, including traits in bounds,, as part of the syntax trees. For the 96 crates above, all 679,113 are the same, and all trees of 1,121 of the 1,206 UI tests. Three tests differ only here: two need the hygiene of `macro` instead of `macro_rules!`, and one has an import that rustc warns about.
+`tests/names.sh` compares what each path, variable, label and lifetime stands for with rustc's, including traits in bounds, as part of the syntax trees. For the 96 crates above, all 679,113 are the same, and all trees of 1,121 of the 1,206 UI tests. Three tests differ only here: two need the hygiene of `macro` instead of `macro_rules!`, and one has an import that rustc warns about.
 
 | All names, paths and imports once | GPU | One core of the CPU |
 |---|---|---|
@@ -305,6 +305,25 @@ First collect all item signatures, then check bodies in parallel, one per warp:
 - Trait goals use an explicit stack, not recursion, with strict depth and step limits.
 - Solved goals **without inference variables** go into a shared cache.
 - A body exceeding any limit is sent to rustc.
+
+**Implemented so far:** the signatures, in `kernels/types.h`: the types of fields, constants, functions, aliases and impls, without lifetimes. Builds do not use them yet. A usual compiler converts a type when something asks for it, and then everything that this one needs. Here, that takes two steps in which no thread waits for another:
+
+1. Every node of the syntax tree with a type makes its own *terms*. A term can name those of other nodes by their number before they exist. An alias like `io::Result<T>` is the term of its definition and a list of what its parameters are, and nothing is replaced yet. The same goes for defaults of parameters and for `Self`.
+2. Every signature is written out by its own thread, which replaces parameters on the way, with a stack and limits. Two that are the same are then equal word for word.
+
+`T::Item` needs more: a thread looks through the bounds of `T`, then through the traits that those need, until one has a type with this name. Bounds count only inside of the item that they are written for. In `dyn Trait`, types that are fixed by other traits that it needs are added as well.
+
+What other crates have, such as defaults, aliases and the traits that a trait needs, comes from rustc's metadata in the same form.
+
+`tests/names.sh` compares all signatures with rustc's `type_of`, `fn_sig` and `impl_trait_ref`. For the 96 crates of section 6.3, all 108,177 are the same, on the GPU as well. In 1,206 UI tests, 7,080 signatures were compared. Apart from tests with syntax or macros that are missing here, the 5 tests that differ use trait aliases or `checked_type_aliases`, which are experimental. The values of large constants and the abstract type behind `impl Trait` are not compared.
+
+| Names, paths, imports and signatures | GPU | One core of the CPU |
+|---|---|---|
+| `tokio` | **37 ms** | 52 ms |
+| `rayon` | **21 ms** | **21 ms** |
+| `zerocopy` | **54 ms** | 71 ms |
+
+Next are the other conditions of `where`, the impls of every trait, and then bodies.
 
 Known dependencies between bodies: `impl Trait` return types, auto-trait leakage through them, and constants used in types. These need ordering or deferral.
 
@@ -549,6 +568,7 @@ The measurements in section 8 fail the gate for debug builds: the stages planned
 | `kernels/macros.h`, `kernels/macros.cu`, `src/macros.rs` | Expands macro calls (section 6.3) |
 | `kernels/builtin.rs`, `kernels/builtin_panic.rs` | What macros that are built into rustc become, as rules |
 | `kernels/resolve.h`, `kernels/names.cu` | Modules and imports (section 6.3) |
+| `kernels/types.h` | Types in signatures (section 6.4) |
 | `kernels/chain.h` | Finds the real tokens and items among all possible ones, for every program on the GPU that needs them |
 | `src/world.rs`, `src/bin/gpurust-expand.rs` | Expand crates with what they need, and compare the macros with those of rustc |
 | `src/names.rs`, `src/bin/gpurust-resolve.rs` | Resolve imports, and compare the names in all modules with those of rustc |
