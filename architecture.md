@@ -279,7 +279,7 @@ Each milestone ends in a gate. If a gate fails, stop and reconsider rather than 
 ## 11. Testing
 
 **Final acceptance gate:** pass the tests in [`rust-lang/rust/tests`](https://github.com/rust-lang/rust/tree/main/tests). Suites that inspect another backend's internals, such as `codegen-llvm`, cannot apply to any non-LLVM backend. Every exclusion must be listed with a reason, and nothing may be skipped silently. 
-**Status on 2027-01-01:** 4,136 of 4,142 executable `tests/ui` tests pass on Linux in CPU mode, and 4,125 of 4,130 on Windows on the GPU (both 99.9%). One of the Windows failures is a timeout that did not happen again. About 200 more on each are skipped with a reason. Some cannot be judged because they also fail with LLVM under `tests/ui.py`: 11 on Windows, and 41 on Linux, most of them because of a mistake in the runner that has since been corrected. Tests that only check compiler errors are not counted: they never reach code generation.
+**Status on 2027-01-01:** 4,164 of 4,170 executable `tests/ui` tests pass on Linux in CPU mode, and 4,125 of 4,130 on Windows on the GPU (both 99.9%). One of the Windows failures is a timeout that did not happen again. About 200 more on each are skipped with a reason. Some cannot be judged because they also fail with LLVM under `tests/ui.py`: 11 on Windows and 13 on Linux. Tests that only check compiler errors are not counted: they never reach code generation.
 
 | Blocked by | Tests affected |
 |---|---:|
