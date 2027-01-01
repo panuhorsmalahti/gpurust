@@ -206,6 +206,34 @@ speedup = 1 / ((1 - p) + p / s)
 
 The shares above are illustrative. The real split [varies by crate](https://kobzol.github.io/rust/rustc/2024/03/15/rustc-what-takes-so-long.html), and M0 measures it. Linking also stays on the CPU.
 
+**Measured on 2027-01-01** with `scripts/bench.sh`: debug builds of `tests/crates` and its dependencies on 8 hardware threads, without incremental compilation. Best of three, in seconds:
+
+| Backend | All crates | Last crate and linking |
+|---|---:|---:|
+| LLVM | 13.9 | 1.31 |
+| Cranelift | 13.4 | 1.37 |
+| gpurust, GPU | 13.0 | 1.19 |
+| gpurust, CPU encoder | 12.8 | 1.15 |
+
+Where the 55 CPU-seconds of such a build go (the build scripts and proc macros, built with LLVM, are included):
+
+| Phase | Seconds |
+|---|---:|
+| Type checking | 16.1 |
+| Borrow checking and other MIR checks | 11.1 |
+| Trait coherence | 6.1 |
+| Writing metadata | 5.3 |
+| Macro expansion | 4.1 |
+| Code generation | 3.9 |
+| Linking and archives | 3.2 |
+| Collecting monomorphizations | 2.9 |
+| Parsing | 0.1 |
+
+- **The backend share is well below the table above**, so the M0 gate ("backend share justifies the work") fails for debug builds of ordinary crates.
+- **Batch size matters.** The GTX 1060 encodes 25 million records per second in large batches, about six times one CPU core. Units of ordinary crates have about 3,500 records, where fixed costs of about 2 ms per batch cancel that.
+- **The next planned stages would gain little.** Monomorphization is 5% of the time, and parsing 0.2%. Only type and borrow checking are large, and those are the main research risk (M5, M6).
+- rustc's parallel frontend (`-Zthreads`) and LLD gained at most 3% here.
+
 **Fair baselines:** `rustc` debug with LLVM, `rustc` with Cranelift, and both with the parallel frontend. Report cold and warm times, and end-to-end `cargo build` time. Beating Cranelift is the real test.
 
 **Best fit:** large clean builds with many monomorphized functions. **Poor fit:** small incremental edits, where little parallel work exists.
@@ -251,11 +279,11 @@ Each milestone ends in a gate. If a gate fails, stop and reconsider rather than 
 ## 11. Testing
 
 **Final acceptance gate:** pass the tests in [`rust-lang/rust/tests`](https://github.com/rust-lang/rust/tree/main/tests). Suites that inspect another backend's internals, such as `codegen-llvm`, cannot apply to any non-LLVM backend. Every exclusion must be listed with a reason, and nothing may be skipped silently. 
-**Status on 2027-01-01, CPU mode:** 4,173 of 4,182 executable `tests/ui` tests pass on Linux, and 4,154 of 4,162 on Windows (both 99.8%). About 170 more on each are skipped with a reason, and 9 cannot be judged because they also fail with LLVM under `tests/ui.py`. Tests that only check compiler errors are not counted: they never reach code generation.
+**Status on 2027-01-01:** 4,136 of 4,142 executable `tests/ui` tests pass on Linux in CPU mode, and 4,125 of 4,130 on Windows on the GPU (both 99.9%). One of the Windows failures is a timeout that did not happen again. About 200 more on each are skipped with a reason. Some cannot be judged because they also fail with LLVM under `tests/ui.py`: 11 on Windows, and 41 on Linux, most of them because of a mistake in the runner that has since been corrected. Tests that only check compiler errors are not counted: they never reach code generation.
 
 | Blocked by | Tests affected |
 |---|---:|
-| Stack frames that are too large, causing overflow | 3 |
+| Stack frames that are too large, causing overflow | 2 |
 | Stack frames larger than 2 GiB | 2 |
 | Stack protectors (`-Zstack-protector`) | 1 |
 | Tail calls that need more argument space than the caller has | 1 |
@@ -289,19 +317,22 @@ Each milestone ends in a gate. If a gate fails, stop and reconsider rather than 
 
 ## 14. Next steps
 
-Implementation comes before profiling and benchmarks, by decision. The M0 measurements move to before the M2 gate.
+The measurements in section 8 fail a gate, so the order of what follows needs a decision. Candidates:
 
-0. **Top priority: Linux support** (section 16). Next: test on a Linux machine with an NVIDIA GPU.
-1. Share stack space between values that are not in use at the same time.
-2. Register allocation, so values stop round-tripping through the stack.
-3. Move monomorphization to the GPU (M2).
+1. **Linux support** (section 16): test on a Linux machine with an NVIDIA GPU.
+2. **Workloads that suit the GPU:** programs dominated by code generation, and optimized builds, where LLVM takes most of the time. The latter needs an optimizer (section 5.2).
+3. **Type checking on the GPU** (M5), ahead of M2 and M4, because that is where the time goes. High risk.
+4. Monomorphization on the GPU (M2).
 
 ## 15. Current implementation
 
 | Path | Role |
 |---|---|
 | `src/lower.rs` | CPU: monomorphized MIR to GMIR |
-| `src/gpu.rs` | Loads CUDA and NVRTC, runs the kernels |
+| `src/gpu.rs` | Chooses between the GPU and the CPU reference |
+| `src/cuda.rs` | Loads CUDA and NVRTC, runs the kernels |
+| `src/batch.rs` | The thread that owns the GPU; compiles waiting units together |
+| `src/server.rs` | Lets the compiler processes of a build use the GPU context of `cargo gpurust` |
 | `src/abi.rs` | CPU: assigns arguments to registers and stack slots, for Win64 and System V |
 | `src/x86.rs` | CPU: table of vector instructions |
 | `src/asm.rs` | CPU: inline and global assembly, and rare LLVM intrinsics |
@@ -309,11 +340,19 @@ Implementation comes before profiling and benchmarks, by decision. The M0 measur
 | `src/eh.rs` | CPU: Linux unwind and exception tables, from the record offsets the GPU computes |
 | `src/coff.rs`, `src/elf.rs` | CPU: object file writers; the first also makes the Windows unwind tables |
 | `kernels/codegen.h` | x86-64 encoder, shared by the GPU and the CPU reference |
-| `kernels/kernels.cu` | Frame layout, sizing, prefix sums, encoding |
+| `kernels/kernels.cu` | Registers, frame layout, sizing, prefix sums, encoding |
 
-**What runs on the GPU:** stack frame layout, instruction selection, encoding, branch resolution and relocation generation. **What does not yet:** everything up to and including MIR lowering, and object file writing.
+**What runs on the GPU:** register allocation, stack frame layout, instruction selection, encoding, branch resolution and relocation generation. **What does not yet:** everything up to and including MIR lowering, and object file writing.
 
-**Difference from section 5.3:** each GMIR record loads its inputs from the stack and stores its result, and branches have a fixed size. Records are therefore independent, and the GPU encodes one record **per lane** instead of one function per warp. The cost is slow generated code. Register allocation will bring back per-function work.
+**Difference from section 5.3:** the GPU encodes one GMIR record **per lane** instead of one function per warp, and branches have a fixed size. Values get registers as follows:
+
+- Every record adds its references to a count per slot, weighted by loop depth, and extends the range of records in which the slot is in use. Loop depth is a prefix sum over backward jumps.
+- Each function then gives callee-saved registers (5 on Linux, 7 on Windows) to its most used scalars. Slots that are in use at different times share one. Slots whose address is taken stay in memory. This is the only step that runs per function.
+- Pairs of scalars have two slots, so that each half can have a register.
+- A record takes its operand straight from the previous record's result if possible, and a branch uses the flags of the comparison before it.
+- Frame offsets are prefix sums over the slots. Temporaries of different statements share memory.
+
+Threads exchange records within a block before encoding, so that neighbouring lanes encode the same kind.
 
 **Unwinding.** Linux uses the usual `.eh_frame` and exception tables; cleanup code continues in the frame of its function. Windows runs cleanup code on top of the stack of the code that panicked, so there it is a separate function (`FUNCLET`) that reaches its parent's slots through `rbp`. Its tables are for `__C_specific_handler` rather than the C++ handler that LLVM uses. That handler destroys the exception when a `catch_unwind` stops it, so a filter function moves the panic payload to the catching frame first.
 

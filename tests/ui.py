@@ -104,6 +104,8 @@ def build(src, rev, d, dest, gpu, env, test_dir, aux_name=None):
     cmd += common_flags(d) + externs
     if "extern crate libc" in src.read_text(encoding="utf-8", errors="replace"):
         cmd += ["--extern", f"libc={LIBC}"]
+        if LIBC.with_suffix(".rmeta").exists():  # the rlib may hold only a stub of the metadata
+            cmd += ["--extern", f"libc={LIBC.with_suffix('.rmeta')}"]
     if aux_name:
         cmd += ["--out-dir", dest, "--crate-type", aux_name]
         if aux_name == "proc-macro":

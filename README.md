@@ -82,10 +82,10 @@ The first compilation takes several seconds longer, because it builds the GPU ke
 | `GPURUST_BACKEND=gpu` | Generate code on the GPU (default). Fails if there is no usable GPU; it never falls back silently. |
 | `GPURUST_BACKEND=cpu` | Run the same encoder on the CPU, for debugging |
 | `GPURUST_BACKEND=verify` | Run both and require byte-identical output |
-| `GPURUST_STATS=1` | Print function, record and byte counts |
+| `GPURUST_STATS=1` | Print timings, and function, record and byte counts |
 | `GPURUST_NVRTC=<path>` | Use a different NVRTC DLL |
 
-`gpurust` passes the backend path to `rustc`, followed by your own arguments. `cargo gpurust` does the same for your crate and its dependencies, while build scripts and proc macros keep using LLVM.
+`gpurust` passes the backend path to `rustc`, followed by your own arguments. `cargo gpurust` does the same for your crate and its dependencies, while build scripts and proc macros keep using LLVM. It also holds one GPU context for the whole build, because starting CUDA in every compiler process would take longer than generating the code.
 
 ### Tests
 
@@ -106,7 +106,7 @@ bash scripts/fetch-rust-tests.sh && python tests/ui.py
 flowchart LR
     SRC["Rust source"] --> RUSTC["rustc on CPU<br/>parse, type check,<br/>borrow check, MIR"]
     RUSTC --> GMIR["Exporter on CPU<br/>MIR to GMIR"]
-    GMIR --> FRAME["GPU<br/>frame layout"]
+    GMIR --> FRAME["GPU<br/>registers and<br/>frame layout"]
     FRAME --> SIZE["GPU<br/>instruction sizes"]
     SIZE --> SCAN["GPU<br/>prefix sums"]
     SCAN --> EMIT["GPU<br/>encode x86-64"]
@@ -114,7 +114,8 @@ flowchart LR
 ```
 
 - **A flat IR.** The exporter turns MIR into GMIR, an array of 40-byte records. Types, layouts and trait calls are already resolved, so the GPU sees only sizes, stack slots and symbols.
-- **Independent records.** Each record loads its inputs from the stack, computes, and stores its result. No record depends on its neighbours, so every GPU thread can encode one alone.
+- **Independent records.** Each record says where its inputs and its result live. To encode one, a GPU thread looks only at the record, its direct neighbours and the frame layout, so all records are encoded at once.
+- **Registers without a serial pass.** All records count the uses of each variable in parallel. Each function then gives its most used variables registers, and a value used by the very next record skips the stack entirely.
 - **Two passes.** The first pass measures each instruction. Prefix sums turn those sizes into offsets, and the second pass writes the bytes, branch targets and relocations.
 - **Deterministic by design.** Offsets come from prefix sums, not from the order in which threads finish.
 - **One encoder, two targets.** The GPU kernels and the CPU reference share [`kernels/codegen.h`](kernels/codegen.h), so `verify` mode can catch GPU-specific bugs.
@@ -124,11 +125,11 @@ flowchart LR
 ## Current Limitations
 
 - **Only code generation runs on the GPU.** `rustc` still does the rest of the work on the CPU.
-- **Slow generated code.** There is no register allocation yet, so every value goes through the stack.
+- **Small gains so far.** Debug builds of a program with many popular crates take about 7% less time than with LLVM. Code generation is a small part of those builds, and the CPU version of the encoder is just as fast on them.
+- **Generated code is like a debug build.** In small benchmarks it takes 1 to 2.5 times as long as LLVM's unoptimized code.
 - **Debug info has line numbers only.** Backtraces and breakpoints work, but debuggers cannot show variables.
 - **No optimization across crates.** Builds that ask for LTO work, but get a warning and no LTO.
 - **Some work still goes to LLVM.** Inline assembly is assembled by the installed `rustc`, and so are rare CPU instructions such as AVX-512.
-- **Large stack frames.** Values do not share stack space yet, so deeply recursive programs can run out of stack.
 - **Windows and Linux on x86-64, NVIDIA only.** Only one GPU has been tested, on Windows. Linux programs are tested with the same encoder running on the CPU, not yet on a Linux machine with a GPU.
 
 ---
@@ -139,12 +140,13 @@ flowchart LR
 - [x] `gpurust` and `cargo gpurust` commands
 - [x] Linux code generation, tested in CI
 - [ ] Linux on a real NVIDIA GPU ([plan](architecture.md#16-platforms)), the current top priority
-- [ ] Rust's own `tests/ui` suite: 99.8% of the tests that run a program pass, on Linux and on Windows ([details](architecture.md#11-testing))
+- [ ] Rust's own `tests/ui` suite: 99.9% of the tests that run a program pass, on Linux and on Windows ([details](architecture.md#11-testing))
 - [x] Unwinding, thread-locals, SIMD and inline assembly
 - [x] Popular crates such as `serde`, `tokio`, `regex` and `rayon`
 - [x] Line numbers in backtraces and debuggers
-- [ ] Register allocation
-- [ ] Monomorphization on the GPU, and the first benchmarks against Cranelift
+- [x] Register allocation
+- [x] First benchmarks against LLVM and Cranelift (`scripts/bench.sh`)
+- [ ] Monomorphization on the GPU
 - [ ] Lexing, parsing, macro expansion and name resolution on the GPU
 - [ ] Type checking and borrow checking on the GPU
 - [ ] macOS on Apple Silicon, using Metal
