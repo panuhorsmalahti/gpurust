@@ -32,7 +32,7 @@ use rustc_symbol_mangling::mangle_internal_symbol;
 
 use crate::gmir::Input;
 use crate::timer::Timer;
-use crate::module::{Linkage, Module};
+use crate::module::{Inline, Linkage, Module};
 use crate::lower::{ModCx, lower_fn};
 use crate::{asm, coff, elf, gpu, opt};
 
@@ -73,7 +73,14 @@ fn lower_cgu(tcx: TyCtxt<'_>, name: Symbol) -> Module {
                 lower_fn(&mut cx, i, link(data.linkage));
                 if let Some(a) = cx.m.func_align.get_mut(at) {
                     *a = align;
-                    cx.m.no_inline[at] |= matches!(tcx.codegen_instance_attrs(i.def).inline, InlineAttr::Never);
+                    if cx.m.inline[at] != Inline::Never {
+                        cx.m.inline[at] = match tcx.codegen_instance_attrs(i.def).inline {
+                            InlineAttr::Never => Inline::Never,
+                            InlineAttr::None => Inline::Small,
+                            InlineAttr::Hint => Inline::Medium,
+                            InlineAttr::Always | InlineAttr::Force { .. } => Inline::Large,
+                        };
+                    }
                 }
                 cx.foreign_alias(i.def_id(), link);
             }

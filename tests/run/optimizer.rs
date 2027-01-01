@@ -55,6 +55,12 @@ fn drops(n: u32) -> u32 {
     c.get()
 }
 
+fn moves(a: &mut [u16; 5], b: &mut [u16; 5], i: usize) -> u16 {
+    std::mem::swap(a, b);
+    a.swap(i, 4);
+    unsafe { std::ptr::copy(a.as_ptr(), a.as_mut_ptr().add(1), 3) };
+    a[1] + std::mem::replace(&mut b[i], 9)
+}
 fn main() {
     println!("{} {}", deep(bb(5), bb(3)), bigger(bb(1)));
     let mut v = make(bb(200), bb(70000));
@@ -68,4 +74,6 @@ fn main() {
     println!("{:#x} {:x?} {}", parts(bb(0x1122334455667788)), overlap(bb([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])), volatile());
     println!("{:?}", sorted((0..60).map(|i| (i * 7 % 31, (i * 13 % 9) as i8 - 4)).collect()));
     println!("{:?} {:?} {}", casts(bb(-7)), casts(bb(7)), drops(bb(10)));
+    let (mut a, mut b) = ([1, 2, 3, 4, 5], [10, 20, 30, 40, 50]);
+    println!("{} {a:?} {b:?}", moves(&mut a, &mut b, bb(2)));
 }

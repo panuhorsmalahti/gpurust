@@ -106,7 +106,7 @@ struct Op {
 // share memory with those of other statements: scope is 1 + the first slot of the statement.
 // Slots for pairs of scalars come in two parts, where the second one is `glued`: in memory, it directly
 // follows the first. `width` is the size of the scalar in a slot, which is all that a register keeps.
-struct Local { u32 size, scope, func; u8 log_align, width, glued, unused; };
+struct Local { u32 size, scope, func; u8 log_align, width, glued, once; };
 
 struct Func {
     u32 op_start, op_count;

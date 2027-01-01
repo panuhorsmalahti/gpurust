@@ -505,7 +505,7 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
         });
         cx.m.func_syms.push(sym);
         cx.m.func_align.push(1);
-        cx.m.no_inline.push(false);
+        cx.m.inline.push(Inline::Small);
         cx.m.statements.push((cx.m.ops.len() as u32, 0));
         cx.m.funclets.push(u32::MAX);
         let first_call = cx.m.calls.len();
@@ -611,7 +611,7 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
         {
             for l in &mut self.cx.m.locals[self.statement.1..] {
                 l.width *= (l.scope == 0) as u8;
-                l.unused = (l.scope != 0) as u8;
+                l.once = (l.scope != 0) as u8;
             }
         }
         debug_assert!(![o.dst, o.a, o.b].iter().any(|s| *s != 0 && self.retired.contains(s)) || matches!(o.op, op::STORE | op::THUNK), "use of a retired slot: {o:?}");
@@ -3142,7 +3142,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             "nontemporal_store", "ptr_offset_from", "ptr_offset_from_unsigned", "caller_location", "catch_unwind",
             "compare_bytes", "sqrt", "black_box", "raw_eq", "fadd_fast", "fsub_fast", "fmul_fast",
             "fdiv_fast", "frem_fast", "fadd_algebraic", "fsub_algebraic", "fmul_algebraic", "fdiv_algebraic",
-            "frem_algebraic", "float_to_int_unchecked", "va_arg",
+            "frem_algebraic", "float_to_int_unchecked", "va_arg", "select_unpredictable",
         ];
         const SIMD: &[&str] = &[
             "simd_eq", "simd_ne", "simd_lt", "simd_le", "simd_gt", "simd_ge", "simd_add", "simd_sub", "simd_mul",
@@ -3160,7 +3160,8 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             "simd_reduce_and", "simd_reduce_or", "simd_reduce_xor", "simd_reduce_min", "simd_reduce_max",
         ];
         let forced = self.tcx.sess.opts.unstable_opts.force_intrinsic_fallback && !info.must_be_overridden;
-        let fallback = forced || name == "sqrt" && !matches!(float_size(ga.type_at(0)), Some(4 | 8));
+        let fallback = forced || name == "sqrt" && !matches!(float_size(ga.type_at(0)), Some(4 | 8))
+            || name == "select_unpredictable" && !(self.layout(ga.type_at(0)).backend_repr.is_scalar() && self.layout(ga.type_at(0)).size.bytes() <= 8);
         if fallback || !HANDLED.contains(&name) && !SIMD.contains(&name) && !name.starts_with("atomic_") {
             if info.must_be_overridden {
                 self.unsup(&format!("the `{name}` intrinsic"));
@@ -3169,7 +3170,8 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             return Some(Instance::new_raw(inst.def_id(), ga));
         }
         let v: Vec<V<'tcx>> = args.iter().map(|a| self.operand(&a.node)).collect();
-        if target.is_none() {
+        // With MIR optimizations, asserts that always fail have no target.
+        if target.is_none() && !name.starts_with("assert_") {
             if name != "abort_immediate" {
                 self.unsup(&format!("the diverging `{name}` intrinsic"));
             }
@@ -3235,6 +3237,11 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 }
             }
             "saturating_add" | "saturating_sub" | "rotate_left" | "rotate_right" | "arith_offset" | "ptr_mask" | "ctlz" | "ctlz_nonzero" | "cttz" | "cttz_nonzero" | "ctpop" | "bitreverse" | "bswap" => self.int_op(name, d, &v),
+            "select_unpredictable" => {
+                let (c, x, y) = (self.scalar(v[0]), self.scalar(v[1]), self.scalar(v[2]));
+                let r = self.select(c, d.layout.size.bytes(), x, y);
+                self.write_s(d, r);
+            }
             "assert_inhabited" | "assert_zero_valid" | "assert_mem_uninitialized_valid" => {
                 let ty = ga.type_at(0);
                 let req = layout::ValidityRequirement::from_rustc_intrinsic(self.tcx.item_name(inst.def_id()));
@@ -3279,7 +3286,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             }
             "black_box" => {
                 let f = self.r.fidx;
-                self.r.cx.m.no_inline[f] = true;
+                self.r.cx.m.inline[f] = Inline::Never;
                 self.write(d, v[0])
             }
             "catch_unwind" => {
@@ -3655,7 +3662,79 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
     }
 
     /// Vector operations, expanded lane by lane.
+    /// Operations on whole vectors that are one or a few SSE2 instructions.
+    fn simd_128(&mut self, name: &str, d: Place<'tcx>, v: &[V<'tcx>]) -> bool {
+        let Some(last) = v.last().filter(|v| v.layout.size.bytes() == 16 && v.layout.ty.is_simd()) else {
+            // Bytes in all lanes, as in searches through hash tables.
+            if name == "splat" && d.layout.size.bytes() == 16 && v[0].layout.size.bytes() == 1 {
+                let x = self.scalar(v[0]);
+                let x = self.ext(x, 1, 8, false);
+                let x = self.bin(bin::MUL, 8, false, x, Rhs::I(0x0101_0101_0101_0101));
+                let t = (self.slot(16, 16), 0);
+                self.copy(t, x, 8);
+                self.copy((t.0, 8), x, 8);
+                let r = self.val(t, d.layout);
+                self.write(d, r);
+                return true;
+            }
+            return false;
+        };
+        let (_, ty) = last.layout.ty.simd_size_and_type(self.tcx);
+        let float = float_size(ty);
+        let w = self.layout(ty).size.bytes();
+        let int = float.is_none().then(|| w.trailing_zeros() as usize);
+        if w > 8 {
+            return false;
+        }
+        const SSE: i64 = 1 << vec::PFX | 1 << vec::MAP | 4 << vec::AW | 4 << vec::BW;
+        let of = |list: [u8; 4]| int.map(|i| list[i]).filter(|o| *o != 0).map(|o| (o, SSE, false));
+        let fp = |o: u8| match float {
+            Some(4) => Some((o, SSE & !(1 << vec::PFX), false)),
+            Some(8) => Some((o, SSE, false)),
+            _ => None,
+        };
+        let insn = match name {
+            "add" => of([0xFC, 0xFD, 0xFE, 0xD4]).or_else(|| fp(0x58)),
+            "sub" => of([0xF8, 0xF9, 0xFA, 0xFB]).or_else(|| fp(0x5C)),
+            "mul" => of([0, 0xD5, 0, 0]).or_else(|| fp(0x59)),
+            "div" => fp(0x5E),
+            "and" => of([0xDB; 4]),
+            "or" => of([0xEB; 4]),
+            "xor" => of([0xEF; 4]),
+            "eq" => of([0x74, 0x75, 0x76, 0]),
+            "gt" if is_signed(ty) => of([0x64, 0x65, 0x66, 0]),
+            "lt" if is_signed(ty) => of([0x64, 0x65, 0x66, 0]).map(|(o, bits, _)| (o, bits, true)),
+            "bitmask" => {
+                let (opcode, bits) = match w {
+                    1 => (0xD7, SSE),
+                    4 => (0x50, SSE & !(1 << vec::PFX)),
+                    8 => (0x50, SSE),
+                    _ => return false,
+                };
+                let x = self.part(v[0], 0, 16);
+                let t = self.tmp(4);
+                let imm = bits | vec::RES_GPR << vec::RES | 1 << vec::UNARY;
+                self.op(Op { op: op::VEC, w: 4, cc: opcode, dst: t.0, a: x.0, aoff: x.1, b: x.0, boff: x.1, imm, ..Default::default() });
+                let r = self.val(t, d.layout);
+                self.write(d, r);
+                return true;
+            }
+            _ => None,
+        };
+        let Some((opcode, imm, swap)) = insn.filter(|_| v.len() == 2 && d.layout.size.bytes() == 16) else { return false };
+        let (x, y) = if swap { (v[1], v[0]) } else { (v[0], v[1]) };
+        let (x, y) = (self.part(x, 0, 16), self.part(y, 0, 16));
+        let t = (self.slot(16, 16), 0);
+        self.op(Op { op: op::VEC, w: 16, cc: opcode, dst: t.0, a: x.0, aoff: x.1, b: y.0, boff: y.1, imm, ..Default::default() });
+        let r = self.val(t, d.layout);
+        self.write(d, r);
+        true
+    }
+
     fn simd(&mut self, name: &str, d: Place<'tcx>, v: &[V<'tcx>]) {
+        if self.simd_128(name, d, v) {
+            return;
+        }
         let lanes = |fx: &mut Self, ty: Ty<'tcx>| {
             let (n, t) = ty.simd_size_and_type(fx.tcx);
             (n, fx.layout(t))

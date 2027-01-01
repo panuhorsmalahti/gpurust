@@ -64,8 +64,8 @@ pub struct Module {
     pub func_syms: Vec<u32>,
     /// Requested alignment of each function, parallel to `funcs`.
     pub func_align: Vec<u32>,
-    /// Functions that must not be merged into their callers, parallel to `funcs`.
-    pub no_inline: Vec<bool>,
+    /// Which functions to merge into their callers, parallel to `funcs`.
+    pub inline: Vec<Inline>,
     /// Where each statement starts: first record, and the scope of its slots.
     pub statements: Vec<(u32, u32)>,
     /// Windows: the `FUNCLET` record of each function with cleanup code, or `u32::MAX`; parallel to
@@ -89,4 +89,14 @@ pub struct Module {
     pub shims: String,
     /// The rustc that assembles it, and the target to pass.
     pub assembler: Option<(std::path::PathBuf, String)>,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Inline {
+    Never,
+    Small,
+    /// `#[inline]`
+    Medium,
+    /// `#[inline(always)]`
+    Large,
 }

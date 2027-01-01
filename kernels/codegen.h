@@ -444,22 +444,25 @@ HD void encode(Enc& e, const Op* ops, u32 n, u32 idx, const Frame& fr) {
     switch (o.op) {
     case OP_FUNC: {
         const Func& f = fr.funcs[o.c];
+        // Aligning the stack afterwards must not skip pages either.
+        const u32 size = f.frame_size + (f.max_align > 4096 ? f.max_align : 0);
         e.b(0x55);                       // push rbp
         e.rr(0, 1, 0x89, RSP, RBP);      // mov rbp, rsp
         // Each stack page must be touched in order, so that overflow always hits the guard page.
-        if (f.frame_size >= 4096 && o.cc == 1) {
-            e.rm(0, 1, 0x8D, R11, RSP, -(i32)(f.frame_size & ~4095u)); // lea r11, [rsp - pages]
+        if (size >= 4096 && o.cc == 1) {
+            e.rm(0, 1, 0x8D, R11, RSP, -(i32)(size & ~4095u)); // lea r11, [rsp - pages]
             u32 top = e.n;
             e.alui(5, 1, RSP, 4096);
             e.b(0x48); e.b(0x83); e.b(0x0C); e.b(0x24); e.b(0); // or qword [rsp], 0
             e.rr(0, 1, 0x39, R11, RSP);
             e.b(0x75); e.b(top - (e.n + 1)); // jne top
-            e.alui(5, 1, RSP, (i32)(f.frame_size & 4095));
-        } else if (f.frame_size >= 4096) {
-            e.b(0xB8); e.d(f.frame_size);
+            e.alui(5, 1, RSP, (i32)(size & 4095));
+        } else if (size >= 4096) {
+            e.b(0xB8); e.d(size);
             e.b(0xE8); e.rel(REL_CALL, o.a, 0);
             e.rr(0, 1, 0x29, RAX, RSP);
-        } else e.alui(5, 1, RSP, (i32)f.frame_size);
+        } else e.alui(5, 1, RSP, (i32)size);
+        if (size != f.frame_size) e.alui(0, 1, RSP, (i32)f.max_align);
         if (f.max_align > 16) e.alui(4, 1, RSP, -(i32)f.max_align);
         for (u32 i = 0; i < f.regs; i++) e.st(saved_reg(f.win, i), 8, RBP, -8 * (i32)(i + 1));
         break;
@@ -1027,7 +1030,7 @@ void note_use(const Op& o, u32 i, const Ref& r, const Local* locals, u32 nl, u32
     }
     // Variables may keep their value from one iteration to the next. Those of a statement do not,
     // and ones in statements that are loops themselves have no width.
-    const bool around = depth && !locals[r.slot].scope;
+    const bool around = depth && !locals[r.slot].scope && !locals[r.slot].once;
     MAX(u.not_first, around ? loops.not_first : ~i);
     MAX(u.last, around ? loops.last : i);
 }

@@ -85,7 +85,7 @@ pub struct Local {
     pub log_align: u8,
     pub width: u8,
     pub glued: u8,
-    pub unused: u8,
+    pub once: u8,
 }
 
 #[repr(C)]

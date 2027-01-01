@@ -6,7 +6,9 @@ use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use crate::{gmir::*, module::*};
 
 /// Functions with more records than this are not inlined.
-const SMALL: usize = 40;
+fn limit(how: Inline) -> usize {
+    match how { Inline::Never => 0, Inline::Small => 60, Inline::Medium => 100, Inline::Large => 600 }
+}
 /// Functions stop growing at this size.
 const LARGE: usize = 4000;
 /// Larger copies are not split.
@@ -128,6 +130,7 @@ pub fn run(m: &mut Module) {
     let mut bodies = take_apart(m);
     let by_sym: FxHashMap<u32, usize> = m.func_syms.iter().enumerate()
         .filter(|&(_, s)| matches!(m.syms[*s as usize].linkage, Linkage::Local | Linkage::Export)).map(|(i, s)| (*s, i)).collect();
+    let copies = m.syms.iter().enumerate().filter(|(_, s)| matches!(&*s.name, "memcpy" | "memmove")).map(|(i, _)| i as u32).collect();
     // Callees come before their callers, except in cycles.
     let n = bodies.len();
     let mut state = vec![0u8; n];
@@ -148,9 +151,9 @@ pub fn run(m: &mut Module) {
                     let g = *by_sym.get(&sym)?;
                     (state[g] == 2).then(|| &bodies[g])
                 });
-                optimize(&mut b);
+                optimize(&mut b, &copies);
                 bodies[f] = b;
-                let fits = m.funcs[f].regs > 0 && !m.no_inline[f] && inlinable(&bodies[f]);
+                let fits = m.funcs[f].regs > 0 && m.inline[f] != Inline::Never && inlinable(&bodies[f], limit(m.inline[f]));
                 state[f] = if fits { 2 } else { 3 };
             }
         }
@@ -276,9 +279,9 @@ fn put_together(m: &mut Module, bodies: Vec<Body>) {
 
 // --- inlining ---
 
-fn inlinable(b: &Body) -> bool {
+fn inlinable(b: &Body, limit: usize) -> bool {
     let size = b.recs.iter().filter(|r| !matches!(r.o.op, op::FUNC | op::PARAM | op::RET | op::RETSET | op::NOP)).count();
-    size <= SMALL && b.funclet == u32::MAX
+    size <= limit && b.funclet == u32::MAX
         && b.recs.iter().any(|r| r.o.op == op::RET)
         && b.recs.iter().all(|r| r.call.is_none_or(|c| c.0 == u32::MAX) && !matches!(r.o.op, op::SAVE | op::TAIL)
             && !(r.o.op == op::LEA && r.o.f & F_STACK != 0))
@@ -359,8 +362,7 @@ fn expand(b: &mut Body, old: &[Rec], k: usize, c: &Body, out: &mut Vec<Rec>) -> 
     // Slots of a function without loops are in use for just this statement.
     let scope = if has_loop(c) { 0 } else { site.scope };
     b.slots.extend(c.slots.iter().map(|l| {
-        // Flagged slots live through loops inside of a statement.
-        Local { scope: if l.unused != 0 { 0 } else { scope }, unused: 0, width: if l.unused != 0 && scalar(l.size) { l.size as u8 } else { l.width }, ..*l }
+        Local { scope, once: 0, ..*l }
     }));
     let mut results: Vec<((u32, u32), u32)> = vec![];
     for g in gets {
@@ -413,24 +415,40 @@ fn expand(b: &mut Body, old: &[Rec], k: usize, c: &Body, out: &mut Vec<Rec>) -> 
 
 // --- within a function ---
 
-fn optimize(b: &mut Body) {
+fn optimize(b: &mut Body, copies: &FxHashSet<u32>) {
     for s in 0..b.slots.len() {
         // Variables of a statement with loops: from here on, they count as variables of the function.
-        if b.slots[s].unused != 0 {
+        if b.slots[s].once != 0 {
             let l = &mut b.slots[s];
-            (l.scope, l.unused) = (0, 0);
+            (l.scope, l.once) = (0, 0);
             if scalar(l.size) { l.width = l.size as u8 }
         }
     }
     join_pairs(b);
-    for round in 0..4 {
+    for round in 0..10 {
         let mut changed = known_values(b);
+        changed |= open_copies(b, copies);
         changed |= remove_dead(b);
         changed |= split_slots(b);
         changed |= forward_copies(b);
         changed |= remove_dead(b);
         compact(b);
+        if let Some(life) = lifetimes(b) {
+            changed |= remove_unread(b, &life);
+            split_values(b, &life);
+            if let Some(life) = lifetimes(b) { changed |= merge_copies(b, life) }
+        }
         if !changed || round > 0 && b.recs.len() > LARGE { break }
+    }
+    if lifetimes(b).is_some() {
+        arrange(b);
+        // Repeated conditions get variables of their own.
+        if let Some(life) = lifetimes(b) { split_values(b, &life) }
+        // Now that code has moved, what was true for the variables of a statement may not be.
+        match lifetimes(b) {
+            Some(life) => mark_lifetimes(b, &life),
+            None => b.slots.iter_mut().for_each(|l| l.scope = 0),
+        }
     }
 }
 
@@ -490,6 +508,35 @@ fn compact(b: &mut Body) {
         if let Some((pad, _)) = &mut r.call && *pad != u32::MAX { *pad = at[*pad as usize] }
     }
     if b.funclet != u32::MAX { b.funclet = at[b.funclet as usize] }
+}
+
+/// Calls of memcpy and memmove for a few bytes: loads all of them, then stores them.
+fn open_copies(b: &mut Body, copies: &FxHashSet<u32>) -> bool {
+    let mut changed = false;
+    for k in 3..b.recs.len() {
+        let r = b.recs[k];
+        if r.o.op != op::CALL || !copies.contains(&r.o.c) || r.o.f & F_TARGET != 0 { continue }
+        if b.recs.get(k + 1).is_some_and(|n| n.o.op == op::RETGET) { continue }
+        let [to, from, len] = [b.recs[k - 3].o, b.recs[k - 2].o, b.recs[k - 1].o];
+        if [to, from, len].iter().any(|a| a.op != op::ARG || a.w != 8 || a.f & (F_STACK | F_FLOAT) != 0) { continue }
+        if (to.f | from.f) & F_BIMM != 0 || len.f & F_BIMM == 0 || !(0..=64).contains(&len.imm) { continue }
+        // In the order of the parameters, with either convention.
+        if !matches!((to.cc, from.cc, len.cc), (1, 2, 8) | (7, 6, 2)) { continue }
+        let n = len.imm as u32;
+        let base = r.o.f & (F_RSP | F_RBX | F_MEM);
+        let nop = Op { f: base, ..Default::default() };
+        for i in k - 2..=k { b.recs[i].o = nop }
+        b.recs[k - 3].o = Op { f: nop.f | to.f & F_TARGET, ..nop };
+        if n > 0 {
+            b.slots.push(Local { size: n, scope: r.scope, log_align: n.next_power_of_two().trailing_zeros().min(4) as u8, width: if scalar(n) { n as u8 } else { 0 }, ..Default::default() });
+            let s = b.slots.len() as u32 - 1;
+            b.recs[k - 1].o = Op { op: op::LOAD, a: from.a, aoff: from.aoff, c: n, dst: s, ..nop };
+            b.recs[k].o = Op { op: op::STORE, a: to.a, aoff: to.aoff, c: n, b: s, ..nop };
+        }
+        b.recs[k].call = None;
+        changed = true;
+    }
+    changed
 }
 
 #[derive(Copy, Clone, Default)]
@@ -597,6 +644,9 @@ fn known_values(b: &mut Body) -> bool {
                     Known::Address(s, off) if o.c == 8 => new = Op { op: op::LEA, a: s, aoff: off, c: 0, ..o },
                     _ => {}
                 },
+                op::EXT if scalar(w) && scalar(o.cc as u32) && o.cc <= o.w => {
+                    new = Op { op: op::COPY, w: 0, f: keep, cc: 0, c: o.cc as u32, ..o };
+                }
                 op::EXT if w <= 8 && o.cc <= 8 => if let Known::Const(v) = at(o.a, o.aoff) {
                     new = constant((o.dst, o.doff), o.cc as u32, extend(v, w, sg));
                 },
@@ -844,8 +894,10 @@ fn forward_copies(b: &mut Body) -> bool {
     let size = |s: u32| b.slots[s as usize].size;
     let simple = |s: S, w: u32| s.1 == 0 && scalar(w) && size(s.0) == w && c[s.0 as usize].opaque == 0;
     let mut copy_of: FxHashMap<u32, u32> = Default::default();
+    // Sums of a variable and a constant.
+    let mut sum_of: FxHashMap<u32, (u32, i64)> = Default::default();
     for i in 0..b.recs.len() {
-        if target[i] { copy_of.clear() }
+        if target[i] { copy_of.clear(); sum_of.clear() }
         let mut o = b.recs[i].o;
         let (fields, n) = refs(&o);
         for &(f, _, how) in &fields[..n] {
@@ -855,18 +907,30 @@ fn forward_copies(b: &mut Body) -> bool {
                 changed = true;
             }
         }
+        if let Some(&(from, by)) = sum_of.get(&o.a) && o.aoff == 0 {
+            let sum = o.op == op::BIN && o.cc == bin::ADD && o.w == 8 && o.f & F_BIMM != 0;
+            let total = o.imm.wrapping_add(by);
+            if (sum || matches!(o.op, op::LOAD | op::STORE)) && total == total as i32 as i64 {
+                (o.a, o.imm) = (from, total);
+                changed = true;
+            }
+        }
         for &(f, w, how) in &fields[..n] {
             if how == How::Write {
                 let s = get(&o, f);
                 for s in s.0..=s.0 + reaches_rest(&b.slots, s, w) as u32 {
                     copy_of.remove(&s);
                     copy_of.retain(|_, from| *from != s);
+                    sum_of.remove(&s);
+                    sum_of.retain(|_, from| from.0 != s);
                 }
             }
         }
         if o.op == op::COPY && o.a != o.dst && simple((o.dst, o.doff), o.c) && simple((o.a, o.aoff), o.c) {
             copy_of.insert(o.dst, o.a);
         }
+        if o.op == op::BIN && o.cc == bin::ADD && o.w == 8 && o.f & F_BIMM != 0 && o.a != o.dst
+            && simple((o.dst, o.doff), 8) && simple((o.a, o.aoff), 8) { sum_of.insert(o.dst, (o.a, o.imm)); }
         b.recs[i].o = o;
     }
 
@@ -898,4 +962,411 @@ fn forward_copies(b: &mut Body) -> bool {
         changed = true;
     }
     changed
+}
+
+// --- lifetimes ---
+
+/// Jumps and what follows them. `from[i]` is the first record of block `i`; one more entry ends the
+/// list. With `calls`, a call with a landing pad ends its block.
+fn blocks(b: &Body, calls: bool) -> Vec<u32> {
+    let t = targets(b);
+    let starts = |i: usize| i == 0 || t[i] || {
+        let r = &b.recs[i - 1];
+        is_branch(&r.o) || ends_block(&r.o) || calls && r.call.is_some_and(|c| c.0 != u32::MAX)
+    };
+    (0..b.recs.len()).filter(|&i| starts(i)).chain([b.recs.len()]).map(|i| i as u32).collect()
+}
+
+fn successors(r: &Rec, next: u32, mut each: impl FnMut(u32)) {
+    if is_branch(&r.o) { each(r.o.c) }
+    if r.o.op == op::THUNK { each(r.o.a); each(r.o.c) }
+    if let Some((pad, _)) = r.call && pad != u32::MAX { each(pad) }
+    if !ends_block(&r.o) { each(next) }
+}
+
+/// When each variable holds a value that is still needed. Record `i` reads at time 2i and writes at
+/// 2i + 1.
+struct Life {
+    /// Whether the rest is known for a slot: it is always read from its start and written as a whole.
+    tracked: Vec<bool>,
+    /// Inclusive stretches of time, in order.
+    spans: Vec<Vec<(u32, u32)>>,
+    defs: Vec<Vec<u32>>,
+    /// Times and slots of writes that nothing reads.
+    unread: FxHashSet<(u32, u32)>,
+}
+
+/// None if the function is too large.
+fn lifetimes(b: &Body) -> Option<Life> {
+    let n = b.slots.len();
+    let c = count(b);
+    let mut tracked: Vec<bool> = (0..n).map(|s| {
+        let pair = b.slots[s].glued != 0 || b.slots.get(s + 1).is_some_and(|l| l.glued != 0);
+        c[s].opaque == 0 && !c[s].odd && !pair && scalar(b.slots[s].size) && c[s].writes > 0
+    }).collect();
+    for r in &b.recs {
+        let (fields, k) = refs(&r.o);
+        for &(f, w, how) in &fields[..k] {
+            let s = get(&r.o, f).0 as usize;
+            if w > b.slots[s].size || how == How::Write && w != b.slots[s].size { tracked[s] = false }
+        }
+    }
+    let from = blocks(b, true);
+    let count = from.len() - 1;
+    let block_of = |i: u32| from.partition_point(|x| *x <= i) - 1;
+
+    // Only variables that some block reads before writing them can live across blocks.
+    let mut number = vec![u32::MAX; n];
+    let mut crossing = vec![];
+    let mut written = vec![u32::MAX; n];
+    for k in 0..count {
+        for r in &b.recs[from[k] as usize..from[k + 1] as usize] {
+            let (fields, m) = refs(&r.o);
+            for &(f, _, how) in &fields[..m] {
+                let s = get(&r.o, f).0 as usize;
+                if how == How::Read && tracked[s] && written[s] != k as u32 && number[s] == u32::MAX {
+                    number[s] = crossing.len() as u32;
+                    crossing.push(s);
+                }
+            }
+            for &(f, _, how) in &fields[..m] { if how == How::Write { written[get(&r.o, f).0 as usize] = k as u32 } }
+        }
+    }
+    let words = crossing.len().div_ceil(64);
+    if words * count > 1 << 20 { return None }
+    let (mut reads, mut kills) = (vec![0u64; words * count], vec![0u64; words * count]);
+    for k in 0..count {
+        for r in &b.recs[from[k] as usize..from[k + 1] as usize] {
+            let (fields, m) = refs(&r.o);
+            for want in [How::Read, How::Write] {
+                for &(f, _, how) in &fields[..m] {
+                    let x = number[get(&r.o, f).0 as usize];
+                    if how != want || x == u32::MAX { continue }
+                    let (at, bit) = (k * words + x as usize / 64, 1u64 << (x % 64));
+                    if how == How::Write { kills[at] |= bit } else if kills[at] & bit == 0 { reads[at] |= bit }
+                }
+            }
+        }
+    }
+    let mut next: Vec<Vec<u32>> = vec![vec![]; count];
+    let mut before: Vec<Vec<u32>> = vec![vec![]; count];
+    for k in 0..count {
+        successors(&b.recs[from[k + 1] as usize - 1], from[k + 1], |t| if (t as usize) < b.recs.len() {
+            let t = block_of(t) as u32;
+            next[k].push(t);
+            before[t as usize].push(k as u32);
+        });
+    }
+    let (mut live_in, mut live_out) = (reads.clone(), vec![0u64; words * count]);
+    let mut todo: Vec<u32> = (0..count as u32).collect();
+    let mut queued = vec![true; count];
+    while let Some(k) = todo.pop() {
+        let k = k as usize;
+        queued[k] = false;
+        let mut more = false;
+        for w in 0..words {
+            let out = next[k].iter().fold(0, |a, t| a | live_in[*t as usize * words + w]);
+            live_out[k * words + w] = out;
+            let new = reads[k * words + w] | out & !kills[k * words + w];
+            more |= new != live_in[k * words + w];
+            live_in[k * words + w] = new;
+        }
+        if more {
+            for &p in &before[k] { if !std::mem::replace(&mut queued[p as usize], true) { todo.push(p) } }
+        }
+    }
+
+    // Walking backwards gives the spans in reverse.
+    let mut spans: Vec<Vec<(u32, u32)>> = vec![vec![]; n];
+    let mut defs: Vec<Vec<u32>> = vec![vec![]; n];
+    let mut until = vec![u32::MAX; n];
+    let mut open = vec![];
+    let mut unread = FxHashSet::default();
+    for k in (0..count).rev() {
+        let (start, end) = (2 * from[k], 2 * from[k + 1] - 1);
+        for (w, bits) in live_out[k * words..(k + 1) * words].iter().enumerate() {
+            let mut bits = *bits;
+            while bits != 0 {
+                let s = crossing[w * 64 + bits.trailing_zeros() as usize];
+                until[s] = end;
+                open.push(s);
+                bits &= bits - 1;
+            }
+        }
+        for i in (from[k]..from[k + 1]).rev() {
+            let r = &b.recs[i as usize];
+            let (fields, m) = refs(&r.o);
+            for &(f, _, how) in &fields[..m] {
+                let s = get(&r.o, f).0 as usize;
+                if how == How::Write && tracked[s] {
+                    let to = std::mem::replace(&mut until[s], u32::MAX);
+                    if to == u32::MAX { unread.insert((2 * i + 1, s as u32)); }
+                    spans[s].push((2 * i + 1, if to == u32::MAX { 2 * i + 1 } else { to }));
+                    defs[s].push(2 * i + 1);
+                }
+            }
+            for &(f, _, how) in &fields[..m] {
+                let s = get(&r.o, f).0 as usize;
+                if how == How::Read && tracked[s] && until[s] == u32::MAX { until[s] = 2 * i; open.push(s) }
+            }
+        }
+        for s in open.drain(..) {
+            let to = std::mem::replace(&mut until[s], u32::MAX);
+            if to != u32::MAX { spans[s].push((start, to)) }
+        }
+    }
+    for s in 0..n { spans[s].reverse(); defs[s].reverse() }
+    Some(Life { tracked, spans, defs, unread })
+}
+
+impl Life {
+    fn live(&self, s: u32, time: u32) -> bool {
+        let v = &self.spans[s as usize];
+        let i = v.partition_point(|x| x.0 <= time);
+        i > 0 && time <= v[i - 1].1
+    }
+}
+
+/// Removes results that are never read.
+fn remove_unread(b: &mut Body, life: &Life) -> bool {
+    let mut changed = false;
+    for i in 0..b.recs.len() {
+        let o = b.recs[i].o;
+        if !pure(&o) { continue }
+        let (fields, n) = refs(&o);
+        let dead = fields[..n].iter().all(|&(f, _, how)| {
+            let s = get(&o, f).0;
+            how != How::Write || life.unread.contains(&(2 * i as u32 + 1, s))
+        });
+        if dead {
+            b.recs[i].o = Op { f: o.f & F_TARGET, ..Default::default() };
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Gives values that live within one block variables of their own.
+fn split_values(b: &mut Body, life: &Life) {
+    let from = blocks(b, true);
+    let mut left: Vec<u32> = life.defs.iter().map(|d| d.len() as u32).collect();
+    let mut now: FxHashMap<u32, u32> = Default::default();
+    for k in 0..from.len() - 1 {
+        now.clear();
+        for i in from[k]..from[k + 1] {
+            let mut o = b.recs[i as usize].o;
+            let (fields, n) = refs(&o);
+            for &(f, _, how) in &fields[..n] {
+                let s = get(&o, f);
+                if how == How::Read && let Some(new) = now.get(&s.0) { set(&mut o, f, (*new, s.1)) }
+            }
+            for &(f, _, how) in &fields[..n] {
+                let s = get(&b.recs[i as usize].o, f).0;
+                if how != How::Write || !life.tracked[s as usize] { continue }
+                now.remove(&s);
+                let v = &life.spans[s as usize];
+                let to = v[v.partition_point(|x| x.0 <= 2 * i + 1) - 1].1;
+                if left[s as usize] > 1 && to < 2 * from[k + 1] - 1 {
+                    left[s as usize] -= 1;
+                    b.slots.push(b.slots[s as usize]);
+                    let new = b.slots.len() as u32 - 1;
+                    now.insert(s, new);
+                    set(&mut o, f, (new, 0));
+                }
+            }
+            b.recs[i as usize].o = o;
+        }
+    }
+}
+
+/// Makes one variable of the two sides of a copy, unless one is written while the other is needed.
+fn merge_copies(b: &mut Body, mut life: Life) -> bool {
+    let mut into: Vec<u32> = (0..b.slots.len() as u32).collect();
+    fn find(into: &mut [u32], mut s: u32) -> u32 {
+        while into[s as usize] != s { into[s as usize] = into[into[s as usize] as usize]; s = into[s as usize] }
+        s
+    }
+    // Copies between the two sides do not count as writes.
+    let mut copies: FxHashMap<u32, (u32, u32)> = Default::default();
+    for (i, r) in b.recs.iter().enumerate() {
+        if r.o.op == op::COPY && life.tracked[r.o.a as usize] && life.tracked[r.o.dst as usize] {
+            copies.insert(2 * i as u32 + 1, (r.o.dst, r.o.a));
+        }
+    }
+    let mut changed = false;
+    for i in 0..b.recs.len() {
+        let o = b.recs[i].o;
+        if o.op != op::COPY { continue }
+        let (x, y) = (find(&mut into, o.dst), find(&mut into, o.a));
+        let (l, m) = (b.slots[x as usize], b.slots[y as usize]);
+        if x == y || !life.tracked[x as usize] || !life.tracked[y as usize] || l.size != m.size || o.c != l.size
+            || life.defs[x as usize].len() + life.defs[y as usize].len() > 200 { continue }
+        let clash = [(x, y), (y, x)].iter().any(|&(d, other)| life.defs[d as usize].iter().any(|t| {
+            life.live(other, *t) && !copies.get(t).is_some_and(|&(p, q)| {
+                let (p, q) = (find(&mut into, p), find(&mut into, q));
+                p == d && q == other
+            })
+        }));
+        if clash { continue }
+        let (sx, sy) = (std::mem::take(&mut life.spans[x as usize]), std::mem::take(&mut life.spans[y as usize]));
+        let mut all = [sx, sy].concat();
+        all.sort_unstable();
+        let mut merged: Vec<(u32, u32)> = vec![];
+        for s in all {
+            match merged.last_mut() {
+                Some(p) if s.0 <= p.1 => p.1 = p.1.max(s.1),
+                _ => merged.push(s),
+            }
+        }
+        life.spans[y as usize] = merged;
+        let d = std::mem::take(&mut life.defs[x as usize]);
+        life.defs[y as usize].extend(d);
+        life.defs[y as usize].sort_unstable();
+        life.defs[y as usize].dedup();
+        into[x as usize] = y;
+        let s = &mut b.slots[y as usize];
+        if l.scope != s.scope { s.scope = 0 }
+        s.log_align = s.log_align.max(l.log_align);
+        s.width = s.size as u8;
+        changed = true;
+    }
+    if changed {
+        for r in &mut b.recs {
+            let (fields, n) = refs(&r.o);
+            for &(f, ..) in &fields[..n] {
+                let s = get(&r.o, f);
+                let to = find(&mut into, s.0);
+                set(&mut r.o, f, (to, s.1));
+            }
+        }
+    }
+    changed
+}
+
+/// Tells the frame pass which variables hold no value outside of the records between their first and
+/// last use. For others, it has to assume that they live in all of the loops around these.
+fn mark_lifetimes(b: &mut Body, life: &Life) {
+    let mut seen = vec![(u32::MAX, 0u32); b.slots.len()];
+    for (i, r) in b.recs.iter().enumerate() {
+        let (fields, n) = refs(&r.o);
+        for &(f, ..) in &fields[..n] {
+            let s = &mut seen[get(&r.o, f).0 as usize];
+            *s = (s.0.min(i as u32), i as u32);
+        }
+    }
+    for (s, l) in b.slots.iter_mut().enumerate() {
+        l.once = 0;
+        if !life.tracked[s] { l.scope = 0; l.width = 0; continue }
+        let v = &life.spans[s];
+        let (Some(a), Some(z)) = (v.first(), v.last()) else { continue };
+        l.once = (a.0 >= 2 * seen[s].0 && z.1 <= 2 * seen[s].1 + 1) as u8;
+        if l.once == 0 { l.scope = 0 }
+        l.width = l.size as u8;
+    }
+}
+
+// --- order of the code ---
+
+/// Puts blocks where control gets to them without jumps, and code that ends in a panic last.
+fn arrange(b: &mut Body) {
+    // Where a jump finally arrives.
+    let arrive = |b: &Body, mut t: u32| {
+        for _ in 0..8 {
+            match b.recs.get(t as usize) {
+                Some(r) if r.o.op == op::JMP && r.o.f & F_MEM == 0 => t = r.o.c,
+                _ => break,
+            }
+        }
+        t
+    };
+    for i in 0..b.recs.len() {
+        if is_branch(&b.recs[i].o) && b.recs[i].o.f & F_MEM == 0 { b.recs[i].o.c = arrive(b, b.recs[i].o.c) }
+    }
+    compact(b);
+    let end = b.funclet.min(b.recs.len() as u32);
+    let from = blocks(b, false);
+    let count = from.partition_point(|x| *x < end);
+    if from[count] != end { return }
+    let block_of = |t: u32| from.partition_point(|x| *x <= t) - 1;
+    let last = |k: usize| &b.recs[from[k + 1] as usize - 1];
+    let cold: Vec<bool> = (0..count).map(|k| last(k).o.op == op::TRAP).collect();
+    let mut placed = vec![false; count];
+    let mut order: Vec<usize> = vec![];
+    let (mut todo, mut later) = (vec![0], vec![]);
+    // Code that only a funclet returns to.
+    for r in &b.recs[end as usize..] {
+        successors(r, end, |t| if t < end { later.push(block_of(t)) });
+    }
+    while let Some(k) = todo.pop().or_else(|| later.pop()) {
+        let mut k: usize = k;
+        while !std::mem::replace(&mut placed[k], true) {
+            order.push(k);
+            for r in &b.recs[from[k] as usize..from[k + 1] as usize] {
+                if let Some((pad, _)) = r.call && pad < end { later.push(block_of(pad)) }
+                if is_branch(&r.o) && r.o.op != op::JMP && r.o.c < end {
+                    let t = block_of(r.o.c);
+                    if cold[t] { later.push(t) } else { todo.push(t) }
+                }
+            }
+            let r = last(k);
+            let next = if r.o.op == op::JMP { r.o.c } else if ends_block(&r.o) { break } else { from[k + 1] };
+            if next >= end { break }
+            let way = block_of(next);
+            k = if cold[way] && matches!(r.o.op, op::BRZ | op::BRNZ) && r.o.c < end { later.push(way); block_of(r.o.c) } else { way };
+        }
+    }
+    let mut at = vec![u32::MAX; b.recs.len() + 1];
+    let mut out: Vec<Rec> = Vec::with_capacity(b.recs.len());
+    for (i, &k) in order.iter().enumerate() {
+        let follows = order.get(i + 1).map(|k| from[*k]);
+        let recs = &b.recs[from[k] as usize..from[k + 1] as usize];
+        at[from[k] as usize] = out.len() as u32;
+        out.extend(recs);
+        let r = recs[recs.len() - 1];
+        let next = if r.o.op == op::JMP { out.pop(); r.o.c } else if ends_block(&r.o) { continue } else { from[k + 1] };
+        if follows == Some(next) {
+            continue;
+        }
+        let jump = Rec { o: Op { op: op::JMP, f: r.o.f & F_RSP, c: next, ..Default::default() }, call: None, ..r };
+        // Loops test their condition at the end: repeats what is at the start of a short block.
+        let head = (next < end && placed_before(&at, next)).then(|| block_of(next)).filter(|h| {
+            let h = &b.recs[from[*h] as usize..from[*h + 1] as usize];
+            h.len() <= 6 && is_branch(&h[h.len() - 1].o) && h[h.len() - 1].o.op != op::JMP && h[..h.len() - 1].iter().all(|r| pure(&r.o))
+        });
+        if let Some(h) = head {
+            out.extend(&b.recs[from[h] as usize..from[h + 1] as usize]);
+            out.push(Rec { o: Op { c: from[h + 1], ..jump.o }, ..jump });
+        } else {
+            out.push(jump);
+        }
+    }
+    for i in end..b.recs.len() as u32 {
+        at[i as usize] = out.len() as u32;
+        out.push(b.recs[i as usize]);
+    }
+    at[b.recs.len()] = out.len() as u32;
+    for r in &mut out {
+        if is_branch(&r.o) { r.o.c = at[r.o.c as usize] }
+        if r.o.op == op::THUNK { (r.o.a, r.o.c) = (at[r.o.a as usize], at[r.o.c as usize]) }
+        if let Some((pad, _)) = &mut r.call && *pad != u32::MAX { *pad = at[*pad as usize] }
+    }
+    if b.funclet != u32::MAX { b.funclet = at[b.funclet as usize] }
+    b.recs = out;
+    // Two-way branches whose first way is not next: turn them around.
+    flip_branches(b);
+    compact(b);
+}
+
+fn placed_before(at: &[u32], t: u32) -> bool { at[t as usize] != u32::MAX }
+
+/// `if c goto next; goto x; next:` becomes `if !c goto x; next:`.
+fn flip_branches(b: &mut Body) {
+    let t = targets(b);
+    for i in 0..b.recs.len().saturating_sub(2) {
+        let (o, j) = (b.recs[i].o, b.recs[i + 1].o);
+        if matches!(o.op, op::BRZ | op::BRNZ) && j.op == op::JMP && o.c == i as u32 + 2 && !t[i + 1] {
+            b.recs[i].o = Op { op: if o.op == op::BRZ { op::BRNZ } else { op::BRZ }, c: j.c, ..o };
+            b.recs[i + 1].o = Op { f: j.f & F_RSP, ..Default::default() };
+        }
+    }
 }
