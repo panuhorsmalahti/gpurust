@@ -6,6 +6,9 @@ use smallvec::{SmallVec, smallvec};
 
 use crate::{debug::Debug, gmir::*, module::*};
 
+#[path = "values.rs"]
+pub mod values;
+
 /// Functions with more records than this are not inlined.
 fn limit(how: Inline) -> usize {
     match how { Inline::Never => 0, Inline::Small => 60, Inline::Medium => 100, Inline::Large => 600 }
@@ -141,11 +144,19 @@ pub fn run(m: &mut Module) {
     let by_sym: FxHashMap<u32, usize> = m.func_syms.iter().enumerate()
         .filter(|&(_, s)| matches!(m.syms[*s as usize].linkage, Linkage::Local | Linkage::Export)).map(|(i, s)| (*s, i)).collect();
     let named = |names: &[&str]| m.syms.iter().enumerate().filter(|(_, s)| names.contains(&&*s.name)).map(|(i, _)| i as u32).collect();
-    let mut names = Names { copies: named(&["memcpy"]), moves: named(&["memmove"]), fills: named(&["memset"]), linux: m.linux };
+    let mut names = Names { copies: named(&["memcpy"]), moves: named(&["memmove"]), fills: named(&["memset"]), resumes: named(&["_Unwind_Resume"]), linux: m.linux, constants: Default::default(), data: vec![], linkage: vec![] };
     names.moves.insert(MOVE);
+    names.linkage = m.syms.iter().map(|s| (s.linkage, s.tls)).collect();
+    for (i, d) in m.data.iter().enumerate().filter(|(_, d)| !d.writable) {
+        for s in d.aliases.iter().chain([&d.sym]) {
+            if matches!(names.linkage[*s as usize], (Linkage::Local | Linkage::Export, false)) { names.constants.insert(*s, i); }
+        }
+    }
+    names.data = std::mem::take(&mut m.data);
     // Callees come before their callers, except in cycles.
     let n = bodies.len();
     let mut state = vec![0u8; n];
+    let mut visits = vec![0u8; n];
     let mut stack = vec![];
     for root in 0..n {
         stack.push(root);
@@ -163,14 +174,26 @@ pub fn run(m: &mut Module) {
                     let g = *by_sym.get(&sym)?;
                     (state[g] == 2).then(|| (g as u32, &bodies[g]))
                 });
+                let calls = |b: &Body| b.recs.iter().filter(|r| r.o.op == op::CALL).map(|r| r.o.c).collect::<FxHashSet<u32>>();
+                let before = calls(&b);
                 optimize(&mut b, &names);
+                // Calls of a function that only became known now can still be inlined, after that function.
+                let mut new: Vec<usize> = calls(&b).difference(&before).filter_map(|s| by_sym.get(s).copied()).filter(|g| matches!(state[*g], 0 | 2)).collect();
                 bodies[f] = b;
+                visits[f] += 1;
+                if !new.is_empty() && visits[f] < 4 {
+                    new.sort();
+                    stack.push(f);
+                    stack.extend(new.into_iter().filter(|g| state[*g] == 0));
+                    continue;
+                }
                 let fits = m.funcs[f].regs > 0 && m.inline[f] != Inline::Never && inlinable(&bodies[f], limit(m.inline[f]));
                 state[f] = if fits { 2 } else { 3 };
             }
         }
     }
     m.debug = debug;
+    m.data = names.data;
     put_together(m, bodies);
 }
 
@@ -288,7 +311,7 @@ fn put_together(m: &mut Module, bodies: Vec<Body>) {
         (f.op_start, f.op_count) = (at, b.recs.len() as u32);
         (f.local_start, f.local_count) = (first, m.locals.len() as u32 - first);
         f.out_area = b.out_area;
-        if b.funclet != u32::MAX { m.funclets[i] = at + b.funclet }
+        m.funclets[i] = if b.funclet == u32::MAX { u32::MAX } else { at + b.funclet };
         // Inlining can make a frame so large that its prologue needs the stack probe of Windows.
         let bytes: u64 = m.locals[first as usize..].iter().map(|l| l.size as u64 + (1 << l.log_align)).sum::<u64>() + f.out_area as u64;
         if !m.linux && bytes >= 4000 {
@@ -468,7 +491,7 @@ fn optimize(b: &mut Body, names: &Names) {
     for round in 0..10 {
         drop_markers(b, false);
         drop_slots(b);
-        let mut changed = known_values(b);
+        let mut changed = known_values(b, names);
         changed |= name_copies(b, names);
         changed |= open_copies(b, names);
         changed |= follow_fills(b, names);
@@ -476,7 +499,14 @@ fn optimize(b: &mut Body, names: &Names) {
         changed |= split_slots(b);
         changed |= forward_copies(b);
         changed |= remove_dead(b);
+        changed |= drop_pads(b, names);
+        changed |= values::simplify_tests(b);
         shorten_jumps(b);
+        // Once the code is simpler
+        if round > 0 {
+            changed |= values::hoist(b);
+            changed |= values::reuse(b);
+        }
         changed |= select_values(b);
         let mut life = lifetimes(b);
         if let Some(l) = &life {
@@ -493,6 +523,7 @@ fn optimize(b: &mut Body, names: &Names) {
         // Repeated conditions get variables of their own.
         if let Some(life) = lifetimes(b) { split_values(b, &life); }
     }
+    values::sink_tests(b);
     mark_vectors(b);
 }
 
@@ -518,6 +549,57 @@ fn drop_slots(b: &mut Body) {
             set(&mut r.o, f, (at[s as usize], off));
         }
     }
+}
+
+/// Calls need no landing pad if the cleanup there has nothing left to do.
+fn drop_pads(b: &mut Body, names: &Names) -> bool {
+    if b.funclet == u32::MAX && !b.recs.iter().any(|r| matches!(r.call, Some((pad, PadAction::Cleanup)) if pad != u32::MAX)) { return false }
+    let nothing = |pad: u32| {
+        // Loops, which may run forever, take too many steps.
+        let (mut todo, mut steps) = (vec![pad as usize], 0);
+        while let Some(mut i) = todo.pop() {
+            loop {
+                steps += 1;
+                let Some(r) = b.recs.get(i).filter(|_| steps < 200) else { return false };
+                match r.o.op {
+                    op::FUNCRET => break,
+                    op::CALL if names.resumes.contains(&r.o.c) => break,
+                    op::THUNK => { i = r.o.a as usize; continue }
+                    op::JMP => { i = r.o.c as usize; continue }
+                    op::BRZ | op::BRNZ | op::BREQ => todo.push(r.o.c as usize),
+                    op::NOP | op::RETGET | op::ARG | op::DEAD => {}
+                    op::LOAD if r.o.cc == 0 => {}
+                    // All variables are gone afterwards.
+                    _ if pure(&r.o) => {}
+                    _ => return false,
+                }
+                i += 1;
+            }
+        }
+        true
+    };
+    let mut known: FxHashMap<u32, bool> = Default::default();
+    let mut gone = vec![];
+    for (i, r) in b.recs.iter().enumerate() {
+        if let Some((pad, PadAction::Cleanup)) = r.call && pad != u32::MAX && *known.entry(pad).or_insert_with(|| nothing(pad)) { gone.push(i) }
+    }
+    for i in &gone { b.recs[*i].call = Some((u32::MAX, PadAction::Cleanup)) }
+    // The separate function for cleanup on Windows may not be needed any more.
+    let mut changed = !gone.is_empty();
+    if b.funclet != u32::MAX {
+        let first = std::mem::replace(&mut b.funclet, u32::MAX) as usize;
+        let mut seen = vec![false; b.recs.len()];
+        let mut todo = vec![0];
+        while let Some(mut i) = todo.pop() {
+            while i < seen.len() && !std::mem::replace(&mut seen[i], true) {
+                successors(&b.recs[i], i as u32 + 1, |t| todo.push(t as usize));
+                if ends_block(&b.recs[i].o) { break }
+                i += 1;
+            }
+        }
+        if seen[first] { b.funclet = first as u32 } else { changed = true }
+    }
+    changed
 }
 
 /// Removes marks where variables end, from all or from those whose uses are known without.
@@ -786,6 +868,13 @@ struct Names {
     copies: FxHashSet<u32>,
     moves: FxHashSet<u32>,
     fills: FxHashSet<u32>,
+    /// Data that does not change, as an index into the next.
+    constants: FxHashMap<u32, usize>,
+    data: Vec<Data>,
+    /// Linkage of every symbol, and whether it is thread-local.
+    linkage: Vec<(Linkage, bool)>,
+    /// Continues unwinding after the cleanup.
+    resumes: FxHashSet<u32>,
     linux: bool,
 }
 
@@ -1045,10 +1134,10 @@ fn remove_dead(b: &mut Body) -> bool {
 }
 
 #[derive(Copy, Clone, PartialEq, Debug)]
-enum Known { No, Const(i64), Address(u32, u32) }
+enum Known { No, Const(i64), Address(u32, u32), Symbol(u32, i64) }
 
 /// Follows constants and addresses of slots through variables that are written once.
-fn known_values(b: &mut Body) -> bool {
+fn known_values(b: &mut Body, names: &Names) -> bool {
     let c = count(b);
     let size = |s: u32| b.slots[s as usize].size + b.slots.get(s as usize + 1).filter(|l| l.glued != 0).map_or(0, |l| l.size);
     let mut known = vec![Known::No; b.slots.len()];
@@ -1069,6 +1158,15 @@ fn known_values(b: &mut Body) -> bool {
                     && let Some(off) = inside(off, o.imm, o.c, size(s))
                 {
                     if s != o.dst { new = Op { op: op::COPY, a: s, aoff: off, imm: 0, ..o } }
+                } else if let Known::Symbol(s, off) = at(o.a, o.aoff) {
+                    match names.constant(s, off.wrapping_add(o.imm), o.c) {
+                        Known::Const(v) => new = constant((o.dst, o.doff), o.c, v),
+                        Known::Symbol(s, off) => new = names.address(s, off, (o.dst, o.doff), keep),
+                        _ => {}
+                    }
+                },
+                op::CALLP => if let Known::Symbol(s, 0) = at(o.a, o.aoff) {
+                    new = Op { op: op::CALL, a: 0, aoff: 0, c: s, ..o };
                 },
                 op::STORE if o.cc == 0 => if let Known::Address(s, off) = at(o.a, o.aoff)
                     && let Some(off) = inside(off, o.imm, o.c, size(s))
@@ -1082,6 +1180,7 @@ fn known_values(b: &mut Body) -> bool {
                 op::COPY if scalar(o.c) => match at(o.a, o.aoff) {
                     Known::Const(v) => new = constant((o.dst, o.doff), o.c, v),
                     Known::Address(s, off) if o.c == 8 => new = Op { op: op::LEA, a: s, aoff: off, c: 0, ..o },
+                    Known::Symbol(s, off) if o.c == 8 => new = names.address(s, off, (o.dst, o.doff), keep),
                     _ => {}
                 },
                 op::EXT if scalar(w) && scalar(o.cc as u32) && o.cc <= o.w => {
@@ -1116,6 +1215,10 @@ fn known_values(b: &mut Body) -> bool {
                             && let Some(off) = inside(off, y, 0, size(s))
                         {
                             new = Op { op: op::LEA, f: keep, dst: o.dst, doff: o.doff, a: s, aoff: off, ..Default::default() };
+                        } else if o.op == op::BIN && o.cc == bin::ADD && w == 8 && let Known::Symbol(s, off) = at(o.a, o.aoff)
+                            && let Some(off) = off.checked_add(y).filter(|x| *x == *x as i32 as i64)
+                        {
+                            new = names.address(s, off, (o.dst, o.doff), keep);
                         } else if let Known::Address(s, off) = at(o.a, o.aoff) && w == 8
                             && let Some(v) = match (o.op, o.cc) {
                                 // How well variables are aligned is known, and that they have an address.
@@ -1163,18 +1266,42 @@ fn known_values(b: &mut Body) -> bool {
                 changed = true;
             }
             // What this record leaves in a slot that nothing else writes.
-            if !matches!(new.op, op::CONST | op::LEA) { continue }
+            if !matches!(new.op, op::CONST | op::LEA | op::SYMADDR) { continue }
             let u = c[new.dst as usize];
             if new.doff == 0 && u.writes == 1 && u.opaque == 0 && !u.odd && u.writer == i as u32 {
                 known[new.dst as usize] = match new.op {
                     op::CONST if new.w <= 8 => Known::Const(new.imm),
                     op::LEA if new.f & F_STACK == 0 => Known::Address(new.a, new.aoff),
+                    op::SYMADDR if matches!(new.cc, access::DIRECT | access::GOT) => Known::Symbol(new.c, new.imm),
                     _ => Known::No,
                 };
             }
         }
     }
     changed
+}
+
+impl Names {
+    /// What is in memory that never changes.
+    fn constant(&self, s: u32, off: i64, w: u32) -> Known {
+        let Some(d) = self.constants.get(&s).map(|i| &self.data[*i]) else { return Known::No };
+        if off < 0 || off as u64 + w as u64 > d.bytes.len() as u64 || !scalar(w) { return Known::No }
+        let off = off as usize;
+        if d.relative.iter().any(|r| (r.0 as usize) < off + w as usize && off < r.0 as usize + 8) { return Known::No }
+        let mut bytes = [0; 8];
+        bytes[..w as usize].copy_from_slice(&d.bytes[off..off + w as usize]);
+        let v = i64::from_le_bytes(bytes);
+        match d.relocs.iter().find(|r| (r.0 as usize) < off + w as usize && off < r.0 as usize + 8) {
+            None => Known::Const(v),
+            Some(&(at, to)) if at as usize == off && w == 8 && v == v as i32 as i64
+                && matches!(self.linkage[to as usize], (Linkage::Import | Linkage::Export | Linkage::Local, false)) => Known::Symbol(to, v),
+            _ => Known::No,
+        }
+    }
+    fn address(&self, s: u32, off: i64, dst: S, f: u8) -> Op {
+        let cc = if self.linux && self.linkage[s as usize].0 != Linkage::Local { access::GOT } else { access::DIRECT };
+        Op { op: op::SYMADDR, cc, c: s, imm: off, f, dst: dst.0, doff: dst.1, ..Default::default() }
+    }
 }
 
 fn inside(off: u32, add: i64, len: u32, size: u32) -> Option<u32> {
@@ -1845,13 +1972,25 @@ fn spoils(o: &Op) -> u32 {
 /// in kernels/codegen.h.
 fn fits(o: &Op, f: Field) -> bool {
     if o.f & F_MEM != 0 { return false }
+    let w = o.w as u32;
     match o.op {
-        op::CONST | op::COPY | op::LOAD | op::STORE | op::SYMADDR | op::BIN | op::CMP | op::OVF | op::UN | op::EXT | op::SELECT
-        | op::BRZ | op::BRNZ | op::BREQ | op::CALLP | op::TAIL => true,
+        op::COPY => scalar(o.c),
+        op::LOAD | op::STORE => scalar(o.c) || f == Field::A,
+        op::EXT => w <= 8 && o.cc <= 8,
+        op::CONST | op::BIN | op::CMP | op::OVF | op::UN | op::SELECT | op::BRZ | op::BRNZ | op::BREQ => scalar(w),
+        op::SYMADDR | op::CALLP | op::TAIL => true,
         op::LEA => f == Field::Dst,
-        op::ARG | op::RETSET | op::PARAM | op::RETGET => o.f & F_FLOAT == 0,
+        op::ARG | op::RETSET | op::PARAM | op::RETGET => o.f & F_FLOAT == 0 && scalar(w),
         op::FCMP | op::F2I => f == Field::Dst,
         op::I2F => f == Field::A,
+        // Vector registers get their value from there.
+        op::VEC => match f {
+            Field::A => o.imm >> vec::AGPR & 1 != 0 || matches!(o.imm >> vec::AW & 7, 2 | 3),
+            Field::B => o.imm >> vec::UNARY & 1 != 0 && o.imm >> vec::AGPR & 1 != 0 || o.imm >> vec::BGPR & 1 != 0
+                || matches!(o.imm >> if o.imm >> vec::UNARY & 1 != 0 { vec::AW } else { vec::BW } & 7, 2 | 3),
+            Field::Dst => matches!(o.w, 4 | 8) || o.w < 4 && matches!((o.imm >> vec::RES & 7) as u8, vec::GPR | vec::FLAGS | vec::ECX),
+            Field::C => false,
+        },
         _ => false,
     }
 }
@@ -1865,8 +2004,15 @@ fn fits_float(o: &Op, f: Field) -> (bool, bool) {
     let size = o.w == 4 || o.w == 8;
     match o.op {
         op::CONST => (size, false),
-        op::COPY => (o.c == 4 || o.c == 8, false),
-        op::LOAD | op::STORE => (f == if o.op == op::LOAD { Field::Dst } else { Field::B } && (o.c == 4 || o.c == 8), false),
+        op::COPY => (matches!(o.c, 4 | 8 | 16), false),
+        op::LOAD | op::STORE => (f == if o.op == op::LOAD { Field::Dst } else { Field::B } && matches!(o.c, 4 | 8 | 16), false),
+        op::VEC => (match f {
+            Field::A => o.imm >> vec::AGPR & 1 == 0 && matches!(o.imm >> vec::AW & 7, 3 | 4),
+            Field::B if o.imm >> vec::UNARY & 1 != 0 => o.imm >> vec::AGPR & 1 == 0 && matches!(o.imm >> vec::AW & 7, 3 | 4),
+            Field::B => o.imm >> vec::BGPR & 1 == 0 && matches!(o.imm >> vec::BW & 7, 3 | 4),
+            Field::C => o.imm >> vec::HASC & 1 != 0,
+            Field::Dst => matches!(o.w, 4 | 8 | 16) && matches!((o.imm >> vec::RES & 7) as u8, vec::A | vec::XMM0),
+        }, true),
         op::FBIN | op::FSQRT | op::F2F => (size, true),
         op::FCMP | op::F2I => (size && f != Field::Dst, true),
         op::I2F => (f == Field::Dst, true),
@@ -1910,7 +2056,10 @@ fn index_addresses(b: &mut Body) {
                 let s = b.recs[h].o;
                 if s.op != op::BIN || s.cc != bin::SHL || s.w != 8 || s.f & (F_BIMM | F_MEM) != F_BIMM || !(0..4).contains(&s.imm) { continue }
                 if !life.tracked[s.a as usize] || last(b, h, end) != Some(i) || writes(b, s.a, h..e) { continue }
-                let only = b.recs[h + 1..i].iter().all(|r| { let (v, n) = refs(&r.o); v[..n].iter().all(|f| get(&r.o, f.0).0 != x) });
+                // Loads that were changed above may read it later than before.
+                let used = |r: &Rec, want| { let (v, n) = refs(&r.o); v[..n].iter().any(|&(f, _, how)| (how == How::Read) == want && get(&r.o, f).0 == x) };
+                let only = !b.recs[h + 1..i].iter().any(|r| used(r, true))
+                    && b.recs[i + 1..end].iter().find(|r| used(r, true) || used(r, false)).is_none_or(|r| !used(r, true));
                 if !only { continue }
                 (base, index, shift, shifted) = (y, s.a, s.imm as u8, Some(h));
                 break;
@@ -1942,13 +2091,15 @@ fn assign_registers(b: &mut Body, win: bool) -> Option<u32> {
         if is_branch(&r.o) && r.o.c as usize <= i { depth[r.o.c as usize] += 1; depth[i + 1] -= 1 }
     }
     let mut ok: Vec<bool> = (0..b.slots.len()).map(|s| life.tracked[s] && scalar(b.slots[s].size)).collect();
-    let mut float = ok.clone();
+    let mut float: Vec<bool> = (0..b.slots.len()).map(|s| life.tracked[s] && (scalar(b.slots[s].size) || b.slots[s].size == 16)).collect();
     let mut arithmetic = vec![false; b.slots.len()];
     let mut weight = vec![0u32; b.slots.len()];
     // First and last reference, and how many.
     let mut seen = vec![(u32::MAX, 0u32, 0u32); b.slots.len()];
-    // Used as the second part of an address, which cannot come straight from the record before.
+    // Used where it cannot come straight from the record before, like the second part of an address.
     let mut index = vec![false; b.slots.len()];
+    // Operands of instructions that first move others to xmm0 to xmm2.
+    let mut vector = vec![false; b.slots.len()];
     let mut level = 0;
     for (i, r) in b.recs.iter().enumerate() {
         level += depth[i];
@@ -1960,7 +2111,8 @@ fn assign_registers(b: &mut Body, win: bool) -> Option<u32> {
             let (can, does) = fits_float(&r.o, f);
             float[s] &= can && off == 0;
             arithmetic[s] |= does;
-            index[s] |= r.o.cc >= INDEXED && matches!((r.o.op, f), (op::LOAD, Field::B) | (op::STORE, Field::Dst));
+            vector[s] |= r.o.op == op::VEC;
+            index[s] |= r.o.op == op::VEC || r.o.op == op::STORE && r.o.cc >= INDEXED && f == Field::Dst;
             weight[s] = weight[s].saturating_add(1 << (3 * level.min(5)));
             seen[s] = (seen[s].0.min(i as u32), i as u32, seen[s].2 + 1);
         }
@@ -2008,7 +2160,7 @@ fn assign_registers(b: &mut Body, win: bool) -> Option<u32> {
             from >= to || spoiled[r][from as usize] == spoiled[r][to as usize]
         });
         let range = if float[s] { whole..free.len() } else { 0..whole };
-        let choice = range.into_iter().find(|&r| kept(r) && fits(&taken[r])).or_else(|| (0..saved.len()).filter(|_| !float[s]).find(|&r| {
+        let choice = range.into_iter().find(|&r| !(vector[s] && matches!(free[r], 16..19)) && kept(r) && fits(&taken[r])).or_else(|| (0..saved.len()).filter(|_| !float[s]).find(|&r| {
             // Another register must pay for saving and restoring it.
             (r < used || weight[s] >= 4) && fits(&taken[free.len() + r])
         }).map(|r| { used = used.max(r + 1); free.len() + r }));

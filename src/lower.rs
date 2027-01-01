@@ -23,12 +23,13 @@ use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
 use rustc_session::config::DebugInfo;
 use rustc_span::{Span, Spanned};
-use rustc_target::callconv::{ArgAbi, CastTarget, FnAbi, IndirectMode, PassMode};
+use rustc_target::callconv::{ArgAbi, ArgAttribute, ArgAttributes, CastTarget, FnAbi, IndirectMode, PassMode};
 use rustc_target::spec::{HasTargetSpec, Os, PanicStrategy, StackProtector, Target};
 
 use crate::abi::{Assign, Conv, Loc, SYSV, WIN64};
 use crate::asm::{AsmOperand, RegOperand, symbol_ref};
 use crate::debug::{Piece, Static, Value, Variable};
+use crate::opt::values::{FROZEN, LENT, SIZE, UNIQUE};
 use crate::types::Scope;
 use crate::{gmir::{self, *}, module::*};
 
@@ -576,6 +577,8 @@ pub struct Raw<'a, 'tcx> {
     /// Temporaries whose value went elsewhere, see `retarget`.
     /// Temporaries that hold a constant.
     consts: Vec<(u32, u128)>,
+    /// What the next call promises about pointers that it gets, see `values::LENT`.
+    promised: Vec<(S, i64)>,
     retired: rustc_data_structures::fx::FxHashSet<u32>,
 }
 
@@ -596,7 +599,7 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
         cx.m.funclets.push(u32::MAX);
         let first_call = cx.m.calls.len();
         let conv = if cx.m.linux { Conv::SysV } else { Conv::Win64 };
-        let mut r = Raw { cx, fidx, labels: vec![], first_call, pad: None, conv, callee_conv: conv, tail_area: None, pops: None, callee_pops: false, huge: 0, scope: 0, statement: (0, 0), label_at: 0, consts: vec![], retired: rustc_data_structures::fx::FxHashSet::default() };
+        let mut r = Raw { cx, fidx, labels: vec![], first_call, pad: None, conv, callee_conv: conv, tail_area: None, pops: None, callee_pops: false, huge: 0, scope: 0, statement: (0, 0), label_at: 0, consts: vec![], promised: vec![], retired: rustc_data_structures::fx::FxHashSet::default() };
         r.op(Op { op: op::FUNC, c: fidx as u32, a: u32::MAX, ..Default::default() });
         r
     }
@@ -926,12 +929,16 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
         let conv = std::mem::replace(&mut self.callee_conv, usual);
         let mut abi = Assign::new(conv);
         let pops = std::mem::take(&mut self.callee_pops);
+        let promised = std::mem::take(&mut self.promised);
         // Functions that remove their arguments can be given another size of them.
         let tail = self.tail_area.filter(|_| !pops);
         let (mut regs, mut stack) = (vec![], vec![]);
+        // Another argument can be the same pointer without that promise.
+        let single = |s: S| args.iter().filter(|a| matches!(a, Arg::Val(x, ..) if *x == s)).count() == 1;
         for &a in args {
             let mut put = |s: S, w: u64, f: u8, l: Loc| {
                 let mut o = Op { op: op::ARG, w: w as u8, f: f & F_SIGNED, a: s.0, aoff: s.1, ..Default::default() };
+                if let Some(p) = promised.iter().find(|p| p.0 == s && w == 8 && single(s)) { o.imm = p.1 }
                 if !matches!(l, Loc::Xmm(_)) && w <= 8 && s.1 == 0
                     && let Some(&(_, v)) = self.consts.iter().rev().take(8).find(|c| c.0 == s.0)
                 {
@@ -1032,6 +1039,11 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
     }
     fn call_lib(&mut self, name: &str, args: &[S], ret: bool) -> Option<S> {
         let c = self.cx.sym(name);
+        self.promised = match name {
+            "memcpy" | "memmove" => vec![(args[0], LENT), (args[1], FROZEN)],
+            "memset" => vec![(args[0], LENT)],
+            _ => vec![],
+        };
         self.call_c(Callee::Sym(c), args, ret)
     }
 }
@@ -1940,12 +1952,24 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         self.place_label(fine);
     }
 
+    fn optimized(&self) -> bool { self.tcx.sess.opts.optimize != rustc_session::config::OptLevel::No }
+
     fn leave(&mut self) {
         if let Some(s) = self.saved {
             self.op(Op { op: op::SAVE, dst: s, cc: 1, ..Default::default() });
         }
         let imm = self.r.pops.unwrap_or(0) as i64;
         self.op(Op { op: op::RET, imm, ..Default::default() });
+    }
+
+    /// Notes what Rust promises about a pointer in the parameter that was just received.
+    fn promise(&mut self, attrs: &ArgAttributes, owned: bool) {
+        let has = |a| attrs.regular.contains(a);
+        let valid = owned || has(ArgAttribute::NoFree);
+        if !valid || !has(ArgAttribute::NoAlias) { return }
+        let frozen = if has(ArgAttribute::ReadOnly) { FROZEN } else { 0 };
+        let size = attrs.pointee_size.bytes().min(1 << 20) as i64;
+        if let Some(o) = self.r.cx.m.ops.last_mut() && o.op == op::PARAM && o.w == 8 { o.imm = UNIQUE | frozen | size << SIZE }
     }
 
     fn receive_parts(&mut self, n: &mut Assign, t: u32, parts: &[Part]) {
@@ -1989,7 +2013,15 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 let p = self.stack(l);
                 let Base::Slot(s) = p.base else { unreachable!() };
                 let parts = self.scalar_parts(l);
-                self.receive_parts(n, s, &parts);
+                for (i, part) in parts.iter().enumerate() {
+                    if part.2 & PAIR != 0 || parts.len() > 2 { self.receive_parts(n, s, &parts[i..]); break }
+                    self.receive_parts(n, s, &[*part]);
+                    match &a.mode {
+                        PassMode::Direct(x) if parts.len() == 1 => self.promise(x, false),
+                        PassMode::Pair(x, y) if parts.len() == 2 => self.promise(if i == 0 { x } else { y }, false),
+                        _ => {}
+                    }
+                }
                 p
             }
             PassMode::Cast { .. } => unreachable!(),
@@ -2000,8 +2032,9 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 self.op(Op { op: op::LEA, f: F_STACK, c, dst: ptr.0, ..Default::default() });
                 Place { base: Base::Ptr(ptr), off: 0, meta: None, layout: l }
             }
-            PassMode::Indirect { .. } => {
+            PassMode::Indirect { attrs, .. } => {
                 let ptr = self.param(n, 8, false);
+                self.promise(attrs, true);
                 Place { base: Base::Ptr(ptr), off: 0, meta: None, layout: l }
             }
             PassMode::IndirectUnsized { .. } => {
@@ -2060,8 +2093,15 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             if same { fx.arg_ptrs.get(i).copied().flatten() } else { None }
         };
         let ptr = |s| Arg::Val(s, 8, 0);
+        let mut promised = vec![];
+        let promise = |attrs: &ArgAttributes| {
+            if attrs.regular.contains(ArgAttribute::ReadOnly | ArgAttribute::CapturesReadOnly) { FROZEN }
+            else if attrs.regular.contains(ArgAttribute::CapturesAddress) { LENT } else { 0 }
+        };
         if matches!(abi.ret.mode, PassMode::Indirect { .. }) {
-            out.push(ptr(self.addr(dest)));
+            let p = self.addr(dest);
+            promised.push((p, LENT));
+            out.push(ptr(p));
         }
         for (i, (&v, a)) in args.iter().zip(&abi.args).enumerate() {
             if i == 0 && let Some(p) = self_ptr {
@@ -2103,17 +2143,28 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                             parts.next();
                             out.push(Arg::Pair(self.part(v, off, 16)));
                         } else {
-                            out.push(Arg::Val(self.part(v, off, w), w, f));
+                            let s = self.part(v, off, w);
+                            match &a.mode {
+                                PassMode::Pair(_, y) if off > 0 => promised.push((s, promise(y))),
+                                PassMode::Direct(x) | PassMode::Pair(x, _) => promised.push((s, promise(x))),
+                                _ => {}
+                            }
+                            out.push(Arg::Val(s, w, f));
                         }
                     }
                 }
                 PassMode::Cast { .. } => unreachable!(),
                 PassMode::Indirect { mode, .. } if !self.tail && *mode != IndirectMode::OnStack && moved.get(i) == Some(&true)
-                    && let Kind::Mem(p) = v.k => out.push(ptr(self.addr(p))),
+                    && let Kind::Mem(p) = v.k => {
+                    let p = self.addr(p);
+                    promised.push((p, LENT));
+                    out.push(ptr(p));
+                }
                 PassMode::Indirect { attrs, mode, .. } => {
                     let t = self.stack(v.layout);
                     self.write(t, v);
                     let p = self.addr(t);
+                    promised.push((p, LENT));
                     out.push(if let Some(p) = reuse(self, i) && *mode != IndirectMode::OnStack {
                         replace.push((p, self.read(t)));
                         ptr(p)
@@ -2157,6 +2208,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         }
         self.r.callee_conv = conv;
         self.r.callee_pops = abi.conv == CanonAbi::RustTail;
+        self.r.promised = promised;
         self.call_with(callee, &out, abi.c_variadic);
         if let Some(s) = save {
             self.op(Op { op: op::SAVE, dst: s, cc: 1, ..Default::default() });
@@ -2689,7 +2741,13 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 let d = self.operand(discr);
                 let w = d.layout.size.bytes();
                 let s = self.scalar(d);
+                // The last case needs no test if there are no others.
+                let last = (self.optimized() && self.mir.basic_blocks[targets.otherwise()].is_empty_unreachable()).then(|| targets.iter().last()).flatten();
                 for (v, bb) in targets.iter() {
+                    if let Some((u, bb)) = last && u == v {
+                        let l = self.block(bb);
+                        return self.jmp(l);
+                    }
                     let l = self.block(bb);
                     if w == 16 {
                         let k = self.konst(v, 16);

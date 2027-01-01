@@ -63,6 +63,19 @@ unsafe fn moving(mut p: *mut u32, mut i: usize) -> [u32; 4] {
 #[inline(never)]
 fn same(v: &[u8], i: usize) -> u8 { unsafe { *v.as_ptr().add(i + i) } }
 
+/// One shifted number in two addresses
+#[inline(never)]
+unsafe fn shared(p: *mut u64, q: *mut u64, i: usize) -> u64 {
+    unsafe {
+        let k = i << 3;
+        let (x, y) = (p.byte_add(k), q.byte_add(k));
+        let (a, b) = (*x, *y);
+        *x = b;
+        *y = a + 1;
+        a * 10 + b
+    }
+}
+
 #[inline(never)]
 fn powers(a: u32, b: i32, c: u64, d: i64, e: u8, f: i16) -> String {
     format!("{} {} {} {} {} {} {} {} {} {} {} {} {} {} {}", a / 1, a / 8, a % 16, a / 0x8000_0000, a % 0x8000_0000, b / 8, b % 8, b.wrapping_mul(16),
@@ -111,6 +124,8 @@ fn main() {
     let mut v = [1, 2, 3, 4, 5, 6, 7, 8];
     println!("{:?} {:?}", unsafe { moving(v.as_mut_ptr(), black_box(1)) }, v);
     println!("{}", same(&[1, 2, 3, 4, 5, 6, 7], black_box(3)));
+    let (mut v, mut w) = ([1u64, 2, 3], [4u64, 5, 6]);
+    println!("{} {:?} {:?}", unsafe { shared(v.as_mut_ptr(), w.as_mut_ptr(), black_box(2)) }, v, w);
     for (a, b) in [(u32::MAX, i32::MIN), (123456789, -123456789), (17, 17), (0, -1)] {
         println!("{}", powers(a, b, (a as u64) << 20 | 99, (b as i64) << 20 | 5, a as u8, b as i16));
     }

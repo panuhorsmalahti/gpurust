@@ -59,6 +59,12 @@ pub mod vec {
     pub const BGPR: u32 = 31;
     pub const HASC: u32 = 32;
     pub const LENS: u32 = 33;
+    // Values of RES
+    pub const A: u8 = 0;
+    pub const GPR: u8 = 1;
+    pub const FLAGS: u8 = 2;
+    pub const ECX: u8 = 3;
+    pub const XMM0: u8 = 4;
     pub const RES_GPR: i64 = 1;
     pub const RES_FLAGS: i64 = 2;
     pub const RES_ECX: i64 = 3;

@@ -118,17 +118,20 @@ Unoptimized Rust is unusually slow, so a few cheap passes are worthwhile:
 
 Each pass is local to a function, except inlining, which only reads already finished callees.
 
-**Implemented** in `src/opt.rs`, for builds with optimizations only, and on the CPU so far. After inlining, these passes repeat until nothing changes:
+**Implemented** in `src/opt.rs` and `src/values.rs`, for builds with optimizations only, and on the CPU so far. After inlining, these passes repeat until nothing changes:
 
 - follow constants and the addresses of variables through variables that are written once, which turns most loads and stores into copies
+- read constants like vtables at compile time, which makes calls through known function pointers direct, so they can be inlined as well
 - replace small `memcpy` calls with a load and a store
 - split structs that no record needs as a whole
 - read the source of a copy instead of the copy, and fold added constants into addresses
 - compute when each variable is needed; remove unread results, give unrelated values separate variables, and merge both sides of a copy
-- replace a branch that only chooses a value by a conditional move
+- replace a branch that only chooses a value by a conditional move, and test the original value instead of a bool or number made from it
+- load a value before a loop instead of in every round, and reuse values that were already computed or loaded, as far as the promises of Rust's references show that nothing changes them
+- remove cleanup code that does nothing
 - fill and copy large values where they end up, instead of in temporary variables
 
-Last, blocks are ordered so that loops test their condition at the end and code that panics is out of the way, and variables get registers. Unlike the allocator for debug builds (section 15), this one knows exactly when each variable is needed. It also uses registers that calls change, for variables that no call interrupts, and vector registers for floating point. Variables that stay in memory share it with others that are never needed at the same time.
+Last, blocks are ordered so that loops test their condition at the end and code that panics is out of the way, and variables get registers. Unlike the allocator for debug builds (section 15), this one knows exactly when each variable is needed. It also uses registers that calls change, for variables that no call interrupts, and vector registers for floating point and 16-byte vectors. Array indexes become part of the address, and divisions by constants become multiplications or shifts. Variables that stay in memory share it with others that are never needed at the same time.
 
 **On the GPU, these passes need another design.** They walk through a function from start to end, so the simple port is one GPU thread per function. A prototype of one pass, on the 34,301 functions (1.7 million records) of a release build of `tests/crates`, took on a GTX 1060:
 
@@ -270,12 +273,12 @@ What the generated code then achieves, in milliseconds (`-O`):
 
 | Benchmark | LLVM | gpurust | gpurust before section 5.2 |
 |---|---:|---:|---:|
-| Sieve | 10.0 | 18.7 | 52.0 |
-| Matrix product | 0.5 | 1.9 | 4.2 |
-| Integer loop | 42.8 | 43.0 | 44.3 |
-| Sorting | 4.6 | 10.5 | 64.3 |
-| Hash map | 1.6 | 5.8 | 35.2 |
-| Recursive calls | 10.3 | 28.2 | 29.1 |
+| Sieve | 10.4 | 11.6 | 52.0 |
+| Matrix product | 0.5 | 1.0 | 4.2 |
+| Integer loop | 44.6 | 44.0 | 44.3 |
+| Sorting | 4.6 | 8.6 | 64.3 |
+| Hash map | 1.6 | 4.9 | 35.2 |
+| Recursive calls | 10.9 | 29.3 | 29.1 |
 
 **Fair baselines:** `rustc` debug with LLVM, `rustc` with Cranelift, and both with the parallel frontend. Report cold and warm times, and end-to-end `cargo build` time. Beating Cranelift is the real test.
 
@@ -388,7 +391,7 @@ The other suites do not apply:
 
 The measurements in section 8 fail the gate for debug builds: the stages planned next (M2, M4) cover 5% and 0.2% of the time. Release builds gain the most. The order of what follows:
 
-1. **Better release builds** (section 5.2): loads of values that do not change, and a data-parallel design for the passes.
+1. **Better release builds** (section 5.2): more inlining, smaller stack frames, and a data-parallel design for the passes.
 2. **Type checking** (M5), which is where most of the time goes. High risk.
 3. **Linux support** (section 16): test on a Linux machine with an NVIDIA GPU. This needs hardware.
 
@@ -397,7 +400,7 @@ The measurements in section 8 fail the gate for debug builds: the stages planned
 | Path | Role |
 |---|---|
 | `src/lower.rs` | CPU: monomorphized MIR to GMIR |
-| `src/opt.rs` | CPU: optimizations on GMIR for release builds |
+| `src/opt.rs`, `src/values.rs` | CPU: optimizations on GMIR for release builds |
 | `src/gpu.rs` | Chooses between the GPU and the CPU reference |
 | `src/cuda.rs` | Loads CUDA and NVRTC, runs the kernels |
 | `src/batch.rs` | The thread that owns the GPU; compiles waiting units together |
