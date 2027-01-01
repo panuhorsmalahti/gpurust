@@ -394,7 +394,7 @@ fn expand(b: &mut Body, old: &[Rec], k: usize, c: &Body, out: &mut Vec<Rec>) -> 
     let mut results: Vec<((u32, u32), u32)> = vec![];
     for g in gets {
         let set = c.recs.iter().filter(|r| r.o.op == op::RETSET && place(&r.o) == place(&g.o)).map(|r| r.o.w as u32).max()?;
-        if (set < g.o.w as u32) || c.recs.iter().any(|r| r.o.op == op::RETSET && place(&r.o) == place(&g.o) && r.o.w as u32 != set) { return None }
+        if set == 10 || (set < g.o.w as u32) || c.recs.iter().any(|r| r.o.op == op::RETSET && place(&r.o) == place(&g.o) && r.o.w as u32 != set) { return None }
         b.slots.push(Local { size: set, scope: site.scope, log_align: set.next_power_of_two().trailing_zeros().min(4) as u8, width: if scalar(set) { set as u8 } else { 0 }, ..Default::default() });
         results.push((place(&g.o), b.slots.len() as u32 - 1));
     }

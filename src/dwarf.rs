@@ -455,26 +455,50 @@ pub fn dwarf(m: &Module, code: &Code, places: &[Place]) -> Vec<Table> {
         w.t.add(parent, VARIABLE, attrs);
     }
 
-    line.bytes.extend_from_slice(&[0, 0, 0, 0, 4, 0, 0, 0, 0, 0]); // length, version, header length
+    // Length, version, header length. Version 5 has the sizes of addresses in between.
+    line.bytes.extend_from_slice(if d.version5 { &[0, 0, 0, 0, 5, 0, 8, 0, 0, 0, 0, 0] } else { &[0, 0, 0, 0, 4, 0, 0, 0, 0, 0] });
+    let start = line.bytes.len();
     line.bytes.extend_from_slice(&[1, 1, 1, -5i8 as u8, 14, 13, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1]);
     let split = |p: &str| p.rsplit_once('/').map_or((String::new(), p.to_owned()), |(d, f)| (d.to_owned(), f.to_owned()));
+    let sources = d.files.iter().any(|f| f.source.is_some());
     let mut dirs: Vec<String> = vec![];
     let mut names = vec![];
     for f in &d.files {
         let (dir, file) = split(&f.path);
         let at = if dir.is_empty() { 0 } else { dirs.iter().position(|x| *x == dir).unwrap_or_else(|| { dirs.push(dir); dirs.len() - 1 }) + 1 };
+        let first = names.len();
         cstr(&mut names, &file);
         uleb(&mut names, at as u64);
-        names.extend_from_slice(&[0, 0]); // time, size
+        if !d.version5 {
+            names.extend_from_slice(&[0, 0]); // time, size
+        } else if sources {
+            cstr(&mut names, f.source.as_deref().unwrap_or(""));
+        }
+        // Version 5 counts from 0, where it repeats the main file.
+        if d.version5 && first == 0 {
+            names.extend_from_within(..);
+        }
+    }
+    if d.version5 {
+        // What is known about directories and files: name (1), directory (2), source (0x2001).
+        line.bytes.extend_from_slice(&[1, 1, 8]);
+        uleb(&mut line.bytes, dirs.len() as u64 + 1);
+        cstr(&mut line.bytes, &d.directory);
     }
     for d in &dirs {
         cstr(&mut line.bytes, d);
     }
-    line.bytes.push(0);
-    line.bytes.extend(names);
-    line.bytes.push(0);
-    let header = (line.bytes.len() - 10) as u32;
-    line.bytes[6..10].copy_from_slice(&header.to_le_bytes());
+    if d.version5 {
+        line.bytes.extend_from_slice(if sources { &[3, 1, 8, 2, 15, 0x81, 0x40, 8] } else { &[2, 1, 8, 2, 15] });
+        uleb(&mut line.bytes, d.files.len() as u64 + !d.files.is_empty() as u64);
+        line.bytes.extend(names);
+    } else {
+        line.bytes.push(0);
+        line.bytes.extend(names);
+        line.bytes.push(0);
+    }
+    let header = (line.bytes.len() - start) as u32;
+    line.bytes[start - 4..start].copy_from_slice(&header.to_le_bytes());
 
     // The list of ranges of the unit ends at the first pair of zeros, so others go to the end.
     let mut more_ranges = Table::new("");

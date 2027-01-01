@@ -15,6 +15,8 @@ pub struct File {
     pub path: String,
     pub hash: SourceFileHashAlgorithm,
     pub hash_bytes: Vec<u8>,
+    /// The text, if it goes into the debug info too.
+    pub source: Option<String>,
 }
 
 #[derive(Copy, Clone, PartialEq)]
@@ -103,6 +105,9 @@ pub struct Static {
 #[derive(Default)]
 pub struct Debug {
     pub directory: String,
+    /// Whether to write line tables of DWARF 5.
+    pub version5: bool,
+    embed_source: bool,
     pub files: Vec<File>,
     /// In record order. Each applies until the next one or the end of the function.
     pub lines: Vec<Line>,
@@ -129,7 +134,7 @@ impl Debug {
     pub fn new(tcx: TyCtxt<'_>) -> Self {
         let directory = tcx.sess.source_map().working_dir().path(RemapPathScopeComponents::DEBUGINFO);
         let none = Site { callee: 0, file: 0, line: 0, column: 0, parent: 0, block: 0 };
-        Debug { directory: directory.to_string_lossy().into_owned(), sites: vec![none], full: tcx.sess.opts.debuginfo == DebugInfo::Full, scopes: matches!(tcx.sess.opts.debuginfo, DebugInfo::Limited | DebugInfo::Full), ..Default::default() }
+        Debug { directory: directory.to_string_lossy().into_owned(), sites: vec![none], version5: tcx.sess.dwarf_version() >= 5, embed_source: tcx.sess.opts.unstable_opts.embed_source, full: tcx.sess.opts.debuginfo == DebugInfo::Full, scopes: matches!(tcx.sess.opts.debuginfo, DebugInfo::Limited | DebugInfo::Full), ..Default::default() }
     }
 
     /// File, line and column.
@@ -140,7 +145,7 @@ impl Debug {
         let SourceFileAndLine { sf, line } = tcx.sess.source_map().lookup_line(span.lo()).ok()?;
         // Debuggers on Windows would step through each part of a line.
         let column = if tcx.sess.target.is_like_windows { 0 } else { (sf.relative_position(span.lo()) - sf.lines()[line]).to_u32() + 1 };
-        let directory = &self.directory;
+        let (directory, embed) = (&self.directory, self.embed_source);
         let files = &mut self.files;
         let file = *self.ids.entry(sf.stable_id).or_insert_with(|| {
             let path = match &sf.name {
@@ -152,7 +157,12 @@ impl Debug {
             if let Some(same) = files.iter().position(|f| f.path == path) {
                 return same as u32;
             }
-            files.push(File { path, hash: sf.src_hash.kind, hash_bytes: sf.src_hash.hash_bytes().to_vec() });
+            let source = embed.then(|| {
+                if let Some(s) = &sf.src { return Some(s.to_string()) }
+                tcx.sess.source_map().ensure_source_file_source_present(&sf);
+                sf.external_src.read().get_source().map(|s| s.to_string())
+            }).flatten();
+            files.push(File { path, hash: sf.src_hash.kind, hash_bytes: sf.src_hash.hash_bytes().to_vec(), source });
             files.len() as u32 - 1
         });
         Some((file, line as u32 + 1, column))

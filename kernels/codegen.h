@@ -846,11 +846,13 @@ HD void encode(Enc& e, const Op* ops, u32 n, u32 idx, const Frame& fr) {
     }
     case OP_RETGET:
         if (w == 16) e.rm(0, 0, 0x0F11, o.cc, SB, SLOT(o.dst, o.doff)); // movups
+        else if (w == 10) e.rm(0, 0, 0xDB, 7, SB, SLOT(o.dst, o.doff)); // fstp
         else if (o.f & F_FLOAT) fput(o.cc, w);
         else put(o.cc ? RDX : RAX, w);
         break;
     case OP_RETSET:
         if (w == 16) e.rm(0, 0, 0x0F10, o.cc, SB, SLOT(o.a, o.aoff));
+        else if (w == 10) e.rm(0, 0, 0xDB, 5, SB, SLOT(o.a, o.aoff)); // fld
         else if (o.f & F_FLOAT) fget(o.cc, w, o.a, o.aoff);
         else get_a(o.cc ? RDX : RAX, w, sg);
         break;

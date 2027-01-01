@@ -79,6 +79,9 @@ enum Arg {
     ByVal(S, u64, u64),
 }
 
+/// Size of the numbers of the x87 unit, C's `long double` on Linux. They are passed in memory and
+/// returned in registers of their own, and take up 16 bytes in memory.
+const X87: u64 = 10;
 /// One register's worth of a value: offset, size, flags. `PAIR` marks the low half of a 128-bit
 /// integer, whose high half follows.
 type Part = (u64, u64, u8);
@@ -1588,7 +1591,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         let (mut out, mut off) = (vec![], 0);
         for &r in &cast.prefix {
             out.push(part(off, r));
-            off += r.size.bytes();
+            off += if r.size.bytes() == X87 { 16 } else { r.size.bytes() };
         }
         off = cast.rest_offset.map_or(off, |o| o.bytes());
         let (unit, end) = (cast.rest.unit, off + cast.rest.total.bytes());
@@ -1599,13 +1602,13 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 off += 8;
             } else {
                 out.push(p);
-                off += p.1;
+                off += if p.1 == X87 { 16 } else { p.1 };
             }
         }
         for p in &mut out {
             if p.2 == 0 {
                 p.1 = 8;
-            } else if !matches!(p.1, 4 | 8 | 16) {
+            } else if !matches!(p.1, 4 | 8 | X87 | 16) {
                 self.unsup("passing vectors larger than 128 bits by value");
                 return vec![];
             }
@@ -1648,7 +1651,9 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
 
     fn set_ret(&mut self, parts: &[Part], s: impl Fn(&mut Self, Part) -> S) {
         let (mut ints, mut floats) = (0, 0);
-        for &p in parts {
+        // Those form a stack, with the first one at the top.
+        let order: Vec<_> = if parts.first().is_some_and(|p| p.1 == X87) { parts.iter().rev().collect() } else { parts.iter().collect() };
+        for &p in order {
             let v = s(self, p);
             let reg = if p.2 & F_FLOAT != 0 { &mut floats } else { &mut ints };
             self.r.op(Op { op: op::RETSET, w: p.1 as u8, cc: *reg, f: p.2 & !PAIR, a: v.0, aoff: v.1, ..Default::default() });
@@ -1805,6 +1810,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             return self.write(d, from(p));
         }
         let parts = if let PassMode::Indirect { .. } = arg.mode { vec![] } else { self.slot_parts(arg).unwrap_or_else(|| self.scalar_parts(d.layout)) };
+        let parts = if parts.iter().any(|p| p.1 == X87) { vec![] } else { parts };
         let floats = parts.iter().filter(|p| p.2 & F_FLOAT != 0).count() as i64;
         let ints = parts.len() as i64 - floats;
         let out = self.stack(d.layout);
@@ -1939,6 +1945,11 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
     fn receive_parts(&mut self, n: &mut Assign, t: u32, parts: &[Part]) {
         let mut hi = None;
         for &(off, w, f) in parts {
+            if w == X87 {
+                let l = Loc::Stack(n.stack_offset(16, 16));
+                self.param_to((t, off as u32), 16, l);
+                continue;
+            }
             let l = match hi.take() {
                 Some(l) => l,
                 None if f & PAIR != 0 => {
@@ -2071,7 +2082,9 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 if parts[..].first().is_some_and(|p| p.2 & PAIR != 0) {
                     out.push(Arg::Pair((t, 0)));
                 } else {
-                    out.extend(parts.iter().map(|&(off, w, f)| Arg::Val((t, off as u32), w, f)));
+                    for &(off, w, f) in &parts {
+                        out.push(if w == X87 { Arg::ByVal(self.lea((t, off as u32)), 16, 16) } else { Arg::Val((t, off as u32), w, f) });
+                    }
                 }
                 continue;
             }
