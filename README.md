@@ -135,7 +135,7 @@ flowchart LR
 - **Debuggers show variables in debug builds only.** Release builds have just line numbers. So that debuggers find them, variables stay in memory in debug builds; `debug = "line-tables-only"` in the profile gives faster programs.
 - **No optimization across crates.** Builds that ask for LTO work, but get a warning and no LTO.
 - **Some work still goes to LLVM.** Inline assembly is assembled by the installed `rustc`, and so are rare CPU instructions such as AVX-512.
-- **Windows and Linux on x86-64, NVIDIA only.** Only one GPU has been tested, on Windows. Linux programs are tested with the same encoder running on the CPU, not yet on a Linux machine with a GPU.
+- **Windows and Linux on x86-64, NVIDIA only.** Linux programs are tested with the same encoder running on the CPU, not yet on a Linux machine with a GPU.
 
 ---
 
