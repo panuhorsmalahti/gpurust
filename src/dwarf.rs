@@ -414,8 +414,9 @@ impl<'a> Writer<'a> {
             }
         }
         let ty = Val::Ref(self.types[v.ty as usize]);
-        let attrs = [(LOCATION, Val::Expression(x)), (NAME, text(&v.name)), (DECL_FILE, Val::Num(v.file as u64 + 1)), (DECL_LINE, Val::Num(v.line as u64)), (TYPE, ty)];
-        self.t.add(parent, if v.argument { PARAMETER } else { VARIABLE }, attrs);
+        let attrs = [(LOCATION, Val::Expression(x)), (DECL_FILE, Val::Num(v.file as u64 + 1)), (DECL_LINE, Val::Num(v.line as u64)), (TYPE, ty)].into_iter()
+            .chain((!v.name.is_empty()).then(|| (NAME, text(&v.name))));
+        self.t.add(parent, if v.argument.is_some() { PARAMETER } else { VARIABLE }, attrs);
     }
 }
 
@@ -527,7 +528,7 @@ pub fn dwarf(m: &Module, code: &Code, places: &[Place]) -> Vec<Table> {
         let mut todo = vec![(0, function)];
         while let Some((s, e)) = todo.pop() {
             let mut here = local.remove(&s).unwrap_or_default();
-            here.sort_by_key(|v| !v.argument);
+            here.sort_by_key(|v| v.argument.unwrap_or(u32::MAX));
             for v in here {
                 w.variable(e, v, code);
             }

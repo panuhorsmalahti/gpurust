@@ -2469,6 +2469,34 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             self.keep_in_memory(slot);
             self.debug_variable(v, l, Value::Slot(slot, offsets), &mut known);
         }
+        self.debug_unnamed();
+    }
+
+    /// Describes arguments without a name too, except for what a closure captured.
+    fn debug_unnamed(&mut self) {
+        let mir = self.mir;
+        for a in mir.args_iter() {
+            let whole = |v: &mir::VarDebugInfo<'tcx>| match &v.value {
+                mir::VarDebugInfoContents::Place(p) if p.local == a => Some(p.projection.is_empty()),
+                _ => None,
+            };
+            let uses: Vec<_> = mir.var_debug_info.iter().filter_map(whole).collect();
+            if uses.contains(&true) || a.index() == 1 && !uses.is_empty() {
+                continue;
+            }
+            let place = self.locals[a.index()];
+            let (slot, offsets) = match place.base {
+                Base::Slot(s) => (s, vec![place.off]),
+                Base::Ptr(s) => (s.0, vec![s.1 as i64, place.off]),
+            };
+            self.keep_in_memory(slot);
+            let span = rustc_span::hygiene::walk_chain_collapsed(mir.local_decls[a].source_info.span, mir.span);
+            let (ty, func) = (self.r.cx.type_id(place.layout.ty), self.r.fidx as u32);
+            let d = self.r.cx.m.debug.as_mut().unwrap();
+            let (file, line, _) = d.locate(self.tcx, span).unwrap_or((0, 0, 0));
+            let pieces = vec![Piece { at: 0, size: None, value: Value::Slot(slot, offsets) }];
+            d.variables.push(Variable { func, site: 0, name: String::new(), ty, argument: Some(a.index() as u32), file, line, pieces });
+        }
     }
 
     /// Notes one variable, or a part of it, of which `l` describes the value.
@@ -2506,7 +2534,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         let d = self.r.cx.m.debug.as_mut().unwrap();
         let (file, line, _) = d.locate(self.tcx, span).unwrap_or((0, 0, 0));
         known.insert(key, d.variables.len());
-        let argument = v.argument_index.is_some() && v.composite.is_none() && whole_local;
+        let argument = v.argument_index.filter(|_| v.composite.is_none() && whole_local).map(|i| i as u32);
         d.variables.push(Variable { func, site, name: v.name.to_string(), ty, argument, file, line, pieces: vec![piece] });
     }
 

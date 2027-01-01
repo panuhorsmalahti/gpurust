@@ -107,6 +107,7 @@ def one(job):
         return name, "skipped", s, ""
     env = {k: v for k, v in os.environ.items() if not k.startswith("RUST_")}
     env.update(RUSTUP_TOOLCHAIN=ui.CHANNEL)
+    print(name, flush=True)
     work = ui.OUT / "debuginfo" / re.sub(r"[^A-Za-z0-9]+", "-", name)
     bad, err = attempt(src, rev, d, work / "gpu", True, env)
     if "should-fail" in d:

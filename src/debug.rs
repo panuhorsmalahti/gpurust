@@ -62,7 +62,8 @@ pub struct Variable {
     pub site: u32,
     pub name: String,
     pub ty: u32,
-    pub argument: bool,
+    /// Its position among the arguments, if it is one.
+    pub argument: Option<u32>,
     pub file: u32,
     pub line: u32,
     pub pieces: Vec<Piece>,
