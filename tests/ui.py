@@ -74,9 +74,9 @@ def common_flags(d):
     return flags
 
 
-def run(cmd, env, cwd, timeout):
+def run(cmd, env, cwd, timeout, **options):
     try:
-        p = subprocess.run([str(c) for c in cmd], env=env, cwd=cwd, timeout=timeout, stdin=subprocess.DEVNULL, capture_output=True)
+        p = subprocess.run([str(c) for c in cmd], env=env, cwd=cwd, timeout=timeout, stdin=subprocess.DEVNULL, capture_output=True, **options)
         return p.returncode & 0xFFFFFFFF, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
     except subprocess.TimeoutExpired:
         return "timeout", "", ""

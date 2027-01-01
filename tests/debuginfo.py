@@ -91,7 +91,7 @@ def attempt(src, rev, d, work, gpu, env):
     env = dict(env, PYTHONPATH=str(ETC), DEBUGGER_TESTER_DEBUGGER="gdb", DEBUGGER_TESTER_BLESS_TEST_DATA="0",
                DEBUGGER_TESTER_TARGET_TRIPLE="x86_64-unknown-linux-gnu",
                DEBUGGER_TESTER_INPUT_DATA_PATH=str(src.parent / "gdb_input/x86_64-unknown-linux-gnu.json"))
-    code, out, err = ui.run([GDB, "-quiet", "-batch", "-nx", f"-command={work / 'script'}"], env, work, 120)
+    code, out, err = ui.run([GDB, "-quiet", "-batch", "-nx", f"-command={work / 'script'}"], env, work, 120, start_new_session=True)  # it signals its process group
     (work / "log").write_text(out + "\n--- stderr\n" + err)
     if code != 0:
         return f"GDB exit {code}", out[-1500:] + err[-1500:]
