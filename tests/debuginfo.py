@@ -76,6 +76,13 @@ def missing(checks, out):
     return bad
 
 
+def limit():
+    """Wrong debug info can make GDB read a list of any length."""
+    import resource
+    os.setsid()
+    resource.setrlimit(resource.RLIMIT_AS, (3 << 30, 3 << 30))
+
+
 def attempt(src, rev, d, work, gpu, env):
     shutil.rmtree(work, ignore_errors=True)
     code, err = ui.build(src, rev, d, work, gpu, env, src.parent)
@@ -91,7 +98,7 @@ def attempt(src, rev, d, work, gpu, env):
     env = dict(env, PYTHONPATH=str(ETC), DEBUGGER_TESTER_DEBUGGER="gdb", DEBUGGER_TESTER_BLESS_TEST_DATA="0",
                DEBUGGER_TESTER_TARGET_TRIPLE="x86_64-unknown-linux-gnu",
                DEBUGGER_TESTER_INPUT_DATA_PATH=str(src.parent / "gdb_input/x86_64-unknown-linux-gnu.json"))
-    code, out, err = ui.run([GDB, "-quiet", "-batch", "-nx", f"-command={work / 'script'}"], env, work, 120, start_new_session=True)  # it signals its process group
+    code, out, err = ui.run([GDB, "-quiet", "-batch", "-nx", f"-command={work / 'script'}"], env, work, 60, preexec_fn=limit)
     (work / "log").write_text(out + "\n--- stderr\n" + err)
     if code != 0:
         return f"GDB exit {code}", out[-1500:] + err[-1500:]
@@ -107,7 +114,6 @@ def one(job):
         return name, "skipped", s, ""
     env = {k: v for k, v in os.environ.items() if not k.startswith("RUST_")}
     env.update(RUSTUP_TOOLCHAIN=ui.CHANNEL)
-    print(name, flush=True)
     work = ui.OUT / "debuginfo" / re.sub(r"[^A-Za-z0-9]+", "-", name)
     bad, err = attempt(src, rev, d, work / "gpu", True, env)
     if "should-fail" in d:
@@ -137,10 +143,12 @@ def main():
             continue
         jobs += [(p, rev) for rev in " ".join(ui.directives(p)["revisions"]).split() or [None]]
     with cf.ThreadPoolExecutor(a.jobs) as pool:
-        results = list(pool.map(one, jobs))
-    for name, status, why, err in results:
-        if status in ("fail", "no baseline"):
-            print(f"{status}: {name}: {why}\n" + "\n".join("    " + l[:300] for l in err.splitlines()[:a.lines if status == "fail" else 4]))
+        results = []
+        for r in pool.map(one, jobs):
+            results.append(r)
+            name, status, why, err = r
+            if status in ("fail", "no baseline"):
+                print(f"{status}: {name}: {why}\n" + "\n".join("    " + l[:300] for l in err.splitlines()[:a.lines if status == "fail" else 4]), flush=True)
     count = collections.Counter(r[1] for r in results)
     for why, n in collections.Counter(r[2] for r in results if r[1] == "skipped").most_common():
         print(f"skipped {n}: {why}")
