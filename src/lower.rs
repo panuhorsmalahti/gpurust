@@ -505,6 +505,8 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
         });
         cx.m.func_syms.push(sym);
         cx.m.func_align.push(1);
+        cx.m.no_inline.push(false);
+        cx.m.statements.push((cx.m.ops.len() as u32, 0));
         cx.m.funclets.push(u32::MAX);
         let first_call = cx.m.calls.len();
         let conv = if cx.m.linux { Conv::SysV } else { Conv::Win64 };
@@ -609,6 +611,7 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
         {
             for l in &mut self.cx.m.locals[self.statement.1..] {
                 l.width *= (l.scope == 0) as u8;
+                l.unused = (l.scope != 0) as u8;
             }
         }
         debug_assert!(![o.dst, o.a, o.b].iter().any(|s| *s != 0 && self.retired.contains(s)) || matches!(o.op, op::STORE | op::THUNK), "use of a retired slot: {o:?}");
@@ -618,6 +621,7 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
     fn next_statement(&mut self) {
         self.scope = self.cx.m.locals.len() as u32 + 1;
         self.statement = (self.cx.m.ops.len(), self.cx.m.locals.len());
+        self.cx.m.statements.push((self.statement.0 as u32, self.scope));
         self.consts.clear();
     }
     /// Makes the last record write its result to `d` instead of the temporary `s`, which must not be
@@ -2859,6 +2863,15 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         self.call_abi(Callee::Sym(c), abi, args, None, d);
     }
 
+    /// Tells the optimizer to keep the memory accesses from record `at` on.
+    fn volatile(&mut self, at: usize) {
+        for o in &mut self.r.cx.m.ops[at..] {
+            if matches!(o.op, op::LOAD | op::STORE) {
+                o.cc = 1;
+            }
+        }
+    }
+
     /// Converts to another numeric type through a temporary.
     fn converted(&mut self, v: V<'tcx>, ty: Ty<'tcx>) -> V<'tcx> {
         let t = self.stack(self.layout(ty));
@@ -3243,11 +3256,15 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 let p = self.scalar(v[0]);
                 let src = Place { base: Base::Ptr(p), off: 0, meta: None, layout: d.layout };
                 let x = self.read(src);
+                let at = self.r.cx.m.ops.len();
                 self.write(d, x);
+                self.volatile(at);
             }
             "volatile_store" | "unaligned_volatile_store" | "nontemporal_store" => {
                 let p = self.scalar(v[0]);
+                let at = self.r.cx.m.ops.len();
                 self.write(Place { base: Base::Ptr(p), off: 0, meta: None, layout: v[1].layout }, v[1]);
+                self.volatile(at);
             }
             "ptr_offset_from" | "ptr_offset_from_unsigned" => {
                 let el = self.layout(ga.type_at(0)).size.bytes();
@@ -3260,7 +3277,11 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 let l = self.caller_location(si);
                 self.write(d, l);
             }
-            "black_box" => self.write(d, v[0]),
+            "black_box" => {
+                let f = self.r.fidx;
+                self.r.cx.m.no_inline[f] = true;
+                self.write(d, v[0])
+            }
             "catch_unwind" => {
                 let (f, data) = (self.scalar(v[0]), self.scalar(v[1]));
                 let (caught, done) = (self.label(), self.label());

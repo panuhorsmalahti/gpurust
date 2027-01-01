@@ -60,7 +60,7 @@ pub mod vec {
 consts!(u32; REL_PC REL_CALL REL_GOT REL_TPOFF REL_SECREL);
 
 #[repr(C)]
-#[derive(Copy, Clone, Default, Debug)]
+#[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
 pub struct Op {
     pub op: u8,
     pub w: u8,

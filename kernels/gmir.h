@@ -25,7 +25,7 @@ enum OpCode : u8 {
     OP_RET,       // epilogue + ret
     OP_CONST,     // dst:w = imm
     OP_COPY,      // dst = a, c bytes
-    OP_LOAD,      // dst = *(ptr in a + imm), c bytes
+    OP_LOAD,      // dst = *(ptr in a + imm), c bytes ; cc = 1: volatile, like for OP_STORE
     OP_STORE,     // *(ptr in a + imm) = b, c bytes ; F_BIMM: the number b, sign-extended
     OP_LEA,       // dst = &a ; F_STACK: dst = rbp + c, or rsp + c if cc == 1
     OP_SYMADDR,   // dst = &symbol c + imm ; cc = SymAccess ; S_SECREL: a = _tls_index

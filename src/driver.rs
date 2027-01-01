@@ -9,6 +9,7 @@ use rustc_ast::expand::allocator::{
 };
 use rustc_attr_ir::Linkage as RLinkage;
 use rustc_attr_ir::lang_items::LangItem;
+use rustc_attr_ir::InlineAttr;
 use rustc_codegen_ssa::base::codegen_global_asm;
 use rustc_codegen_ssa::mir::naked_asm::codegen_naked_asm;
 use rustc_codegen_ssa::back::lto::ThinModule;
@@ -24,7 +25,7 @@ use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::mono::{MonoItem, MonoItemData, Visibility};
 use rustc_middle::ty::{self, Instance, TyCtxt, Unnormalized};
 use rustc_session::Session;
-use rustc_session::config::EntryFnType;
+use rustc_session::config::{EntryFnType, OptLevel};
 use rustc_session::output::OutputType;
 use rustc_span::{DUMMY_SP, Symbol};
 use rustc_symbol_mangling::mangle_internal_symbol;
@@ -33,7 +34,7 @@ use crate::gmir::Input;
 use crate::timer::Timer;
 use crate::module::{Linkage, Module};
 use crate::lower::{ModCx, lower_fn};
-use crate::{asm, coff, elf, gpu};
+use crate::{asm, coff, elf, gpu, opt};
 
 #[derive(Copy, Clone)]
 pub struct GpuDriver;
@@ -72,6 +73,7 @@ fn lower_cgu(tcx: TyCtxt<'_>, name: Symbol) -> Module {
                 lower_fn(&mut cx, i, link(data.linkage));
                 if let Some(a) = cx.m.func_align.get_mut(at) {
                     *a = align;
+                    cx.m.no_inline[at] |= matches!(tcx.codegen_instance_attrs(i.def).inline, InlineAttr::Never);
                 }
                 cx.foreign_alias(i.def_id(), link);
             }
@@ -95,7 +97,12 @@ fn lower_cgu(tcx: TyCtxt<'_>, name: Symbol) -> Module {
             cx.entry(&tcx.sess.target.options.entry_name, start, inst, sigpipe);
         }
     }
-    cx.finish()
+    let mut m = cx.finish();
+    if tcx.sess.opts.optimize != OptLevel::No {
+        let _t = Timer::new("optimizing");
+        opt::run(&mut m);
+    }
+    m
 }
 
 impl ExtraBackendMethods for GpuDriver {

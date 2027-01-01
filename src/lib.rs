@@ -33,6 +33,7 @@ mod gmir;
 mod gpu;
 mod lower;
 mod module;
+mod opt;
 mod server;
 mod timer;
 mod x86;

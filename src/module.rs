@@ -64,6 +64,10 @@ pub struct Module {
     pub func_syms: Vec<u32>,
     /// Requested alignment of each function, parallel to `funcs`.
     pub func_align: Vec<u32>,
+    /// Functions that must not be merged into their callers, parallel to `funcs`.
+    pub no_inline: Vec<bool>,
+    /// Where each statement starts: first record, and the scope of its slots.
+    pub statements: Vec<(u32, u32)>,
     /// Windows: the `FUNCLET` record of each function with cleanup code, or `u32::MAX`; parallel to
     /// `funcs`. Everything from there to the end of the function is cleanup code.
     pub funclets: Vec<u32>,

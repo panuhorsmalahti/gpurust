@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs the executable tests of rust-lang/rust's tests/ui with the GPU backend.
 
-Usage: python tests/ui.py [--jobs N] [--shard I/N] [filter...]
+Usage: python tests/ui.py [--jobs N] [--shard I/N] [--optimize] [filter...]
        python tests/ui.py --report results.json...
 Fetch the tests first with scripts/fetch-rust-tests.sh.
 
@@ -24,6 +24,7 @@ else:
     DLL = ROOT / "target/debug/librustc_codegen_gpu.so"
     DYLIB = ("lib", ".so")
     PLATFORM |= {"linux", "unix", "gnu", "elf", "x86_64-unknown-linux-gnu"}
+EXTRA = []
 # Tests of behaviour that Rust does not promise and that depends on LLVM. Keep the reasons specific.
 EXCLUDED = {
     "statics/const_generics.rs#opt": "expects LLVM's -O to lose track of an address; the test says this is not guaranteed",
@@ -60,7 +61,8 @@ def skip_reason(name, d):
 
 
 def common_flags(d):
-    flags = []
+    # What a test itself asks for comes later and wins.
+    flags = list(EXTRA)
     for e in d["edition"]:
         flags += ["--edition", re.match(r"\d+", e)[0]]
     for f in d["compile-flags"]:
@@ -201,15 +203,19 @@ def report(results):
 
 
 def main():
-    global CHANNEL, LIBC
+    global CHANNEL, LIBC, OUT, EXTRA
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--jobs", type=int, default=6)
     ap.add_argument("--shard", default="1/1", help="I/N: run every Nth test, starting at the Ith")
     ap.add_argument("--report", action="store_true", help="summarize result files instead of running tests")
+    ap.add_argument("--optimize", action="store_true", help="build with -Copt-level=2, still with debug assertions")
     ap.add_argument("filter", nargs="*")
     a = ap.parse_args()
     if a.report:
         return report([r for f in a.filter for r in json.loads(Path(f).read_text())])
+    if a.optimize:
+        OUT = ROOT / "target/ui-opt"
+        EXTRA = ["-Copt-level=2", "-Cdebug-assertions=on"]
     CHANNEL = re.search(r'channel = "([^"]+)"', (ROOT / "rust-toolchain.toml").read_text())[1]
     sysroot = subprocess.run(["rustc", "--print", "sysroot"], capture_output=True, text=True, check=True, cwd=ROOT).stdout.strip()
     if os.name == "nt":
