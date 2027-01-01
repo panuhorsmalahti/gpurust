@@ -29,7 +29,9 @@ use rustc_session::output::OutputType;
 use rustc_span::{DUMMY_SP, Symbol};
 use rustc_symbol_mangling::mangle_internal_symbol;
 
-use crate::gmir::{Linkage, Module};
+use crate::gmir::Input;
+use crate::timer::Timer;
+use crate::module::{Linkage, Module};
 use crate::lower::{ModCx, lower_fn};
 use crate::{asm, coff, elf, gpu};
 
@@ -118,6 +120,7 @@ impl ExtraBackendMethods for GpuDriver {
 
     fn compile_codegen_unit(&self, tcx: TyCtxt<'_>, name: Symbol, _bitcode: bool) -> (ModuleCodegen<Module>, u64) {
         let start = Instant::now();
+        let _t = Timer::new("lowering");
         let node = tcx.codegen_unit(name).codegen_dep_node(tcx);
         let (module, _) = tcx.dep_graph.with_task(
             node,
@@ -162,8 +165,11 @@ impl WriteBackendMethods for GpuDriver {
         let dcx = DiagCtxt::new(Box::new(emitter.clone()));
         let m = &module.module_llvm;
         let path = cgcx.output_filenames.temp_path_for_cgu(OutputType::Object, &module.name);
-        let res = gpu::compile(m)
-            .map(|code| if m.linux { elf::write(m, &code) } else { coff::write(m, &code) })
+        let res = gpu::compile(Input { ops: &m.ops, locals: &m.locals, funcs: &m.funcs })
+            .map(|code| {
+                let _t = Timer::new("object file");
+                if m.linux { elf::write(m, &code) } else { coff::write(m, &code) }
+            })
             .and_then(|obj| std::fs::write(&path, obj).map_err(|e| format!("{}: {e}", path.display())));
         if let Err(e) = res {
             dcx.handle().fatal(format!("GPU code generation failed: {e}"));

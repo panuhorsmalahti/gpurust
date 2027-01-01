@@ -5,7 +5,7 @@ use rustc_data_structures::fx::FxHashMap;
 use rustc_middle::ty::{Instance, TyCtxt};
 use rustc_span::{FileName, Pos, RemapPathScopeComponents, SourceFileAndLine, SourceFileHashAlgorithm, Span, StableSourceFileId};
 
-use crate::gmir::*;
+use crate::{gmir::*, module::*};
 
 pub struct File {
     /// Absolute, unless the compiler was told to shorten paths.

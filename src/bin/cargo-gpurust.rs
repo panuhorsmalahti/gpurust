@@ -1,6 +1,16 @@
 //! `cargo gpurust <cargo arguments>`: cargo with GPU code generation.
+#[path = "../batch.rs"]
+mod batch;
 #[path = "../cli.rs"]
 mod cli;
+#[path = "../cuda.rs"]
+mod cuda;
+#[path = "../gmir.rs"]
+mod gmir;
+#[path = "../server.rs"]
+mod server;
+#[path = "../timer.rs"]
+mod timer;
 
 use std::process::Command;
 use std::time::UNIX_EPOCH;
@@ -31,5 +41,9 @@ fn main() {
     if std::env::var_os("CARGO_BUILD_TARGET").is_none() {
         cmd.env("CARGO_BUILD_TARGET", if cfg!(windows) { "x86_64-pc-windows-msvc" } else { "x86_64-unknown-linux-gnu" });
     }
-    cli::run(cmd)
+    // Without a server, every compiler process starts the GPU itself.
+    let _ = server::start(&mut cmd);
+    let code = cli::status(cmd);
+    batch::finish();
+    std::process::exit(code)
 }

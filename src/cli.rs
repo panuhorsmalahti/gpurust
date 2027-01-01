@@ -25,12 +25,13 @@ pub fn flags() -> Vec<String> {
     vec![format!("-Zcodegen-backend={}", backend().display())]
 }
 
-pub fn run(mut cmd: Command) -> ! {
+/// Runs the command and returns its exit code.
+pub fn status(mut cmd: Command) -> i32 {
     match cmd.env("RUSTUP_TOOLCHAIN", toolchain()).status() {
-        Ok(s) => exit(s.code().unwrap_or(1)),
+        Ok(s) => s.code().unwrap_or(1),
         Err(e) => {
             eprintln!("gpurust: cannot run {:?}: {e}", cmd.get_program());
-            exit(1)
+            1
         }
     }
 }

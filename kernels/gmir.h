@@ -103,17 +103,17 @@ struct Op {
 };
 
 // A stack slot. Slots with scope 0 last for the whole function. Others belong to one statement, and
-// share memory with those of other scopes. Scopes of a function are numbered in increasing order.
+// share memory with those of other statements: scope is 1 + the first slot of the statement.
 // Slots for pairs of scalars come in two parts, where the second one is `glued`: in memory, it directly
 // follows the first. `width` is the size of the scalar in a slot, which is all that a register keeps.
-struct Local { u32 size, align, scope; u16 width, glued; };
+struct Local { u32 size, scope, func; u8 log_align, width, glued, unused; };
 
 struct Func {
     u32 op_start, op_count;
     u32 local_start, local_count;
     u32 out_area;   // bytes for outgoing arguments, including shadow space
-    u32 frame_size; // filled by the frame pass
-    u32 max_align;  // filled by the frame pass
+    u32 frame_size; // filled by the frame pass, like max_align. Both start as zero
+    u32 max_align;
     u32 reserved;   // bytes right below rbp that no slot uses
     u32 regs;       // how many registers may hold variables; the frame pass sets how many do
     u32 win;        // follows the Windows rules on which registers to preserve
@@ -123,3 +123,6 @@ struct Func {
 HD u32 funclet_area(const Func& f) { return ((f.out_area + 15) & ~15u) + 8; }
 
 struct Reloc { u32 off, sym, kind; }; // rel32 against sym (addend already applied for end-of-field)
+
+// Where a unit starts when several are compiled at once.
+struct Base { u32 op, slot, func; };

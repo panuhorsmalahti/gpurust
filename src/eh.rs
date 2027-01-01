@@ -1,6 +1,6 @@
 //! Builds the tables that let the unwinder walk through generated code on Linux: `.eh_frame`,
 //! which says how to undo each frame, and the exception tables listing landing pads.
-use crate::gmir::*;
+use crate::{gmir::*, module::*};
 
 #[derive(Copy, Clone)]
 pub enum Target {
@@ -60,7 +60,7 @@ pub fn tables(m: &Module, code: &Code) -> Tables {
     let mut calls = m.calls.iter().peekable();
     let offset = |op: u32| code.op_offsets.get(op as usize).copied().unwrap_or(code.bytes.len() as u32);
     for (i, func) in m.funcs.iter().enumerate() {
-        let start = code.func_offsets[i];
+        let start = offset(func.op_start);
         let end = offset(func.op_start + func.op_count);
         let mut sites = vec![];
         while let Some(c) = calls.next_if(|c| c.op < func.op_start + func.op_count) {

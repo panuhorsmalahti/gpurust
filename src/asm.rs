@@ -17,7 +17,7 @@ use rustc_middle::ty::{self, Instance, TyCtxt};
 use rustc_span::{DUMMY_SP, Span};
 use rustc_target::asm::{InlineAsmArch, InlineAsmReg, InlineAsmRegOrRegClass, X86InlineAsmReg, allocatable_registers};
 
-use crate::gmir::{Linkage, Module};
+use crate::module::{Linkage, Module};
 use crate::lower::ModCx;
 
 /// One register operand of an `asm!` block.

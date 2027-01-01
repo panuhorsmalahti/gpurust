@@ -1,7 +1,7 @@
 //! Minimal x86-64 ELF object writer.
 use std::collections::BTreeMap;
 
-use crate::gmir::*;
+use crate::{gmir::*, module::*};
 use crate::{debug, eh};
 
 const PROGBITS: u32 = 1;
@@ -59,9 +59,10 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
     // numbers are 16 bits, so very large units share a single section instead.
     let split = m.funcs.len() + m.data.len() < 20_000;
     let mut text = vec![];
-    let ends = code.func_offsets.iter().skip(1).copied().chain([code.bytes.len() as u32]);
+    let starts = code.func_offsets();
+    let ends = starts.iter().skip(1).copied().chain([code.bytes.len() as u32]);
     let mut relocs = code.relocs.iter().peekable();
-    for (i, (&start, end)) in code.func_offsets.iter().zip(ends).enumerate() {
+    for (i, (&start, end)) in starts.iter().zip(ends).enumerate() {
         let (sym, align) = (m.func_syms[i], m.func_align[i].max(16) as u64);
         if split || i == 0 {
             let name = if split { format!(".text.{}", m.syms[sym as usize].name) } else { ".text".into() };

@@ -1,7 +1,7 @@
 //! Minimal x86-64 COFF object writer.
 use std::collections::BTreeMap;
 
-use crate::{debug, gmir::*};
+use crate::{debug, gmir::*, module::*};
 
 const TEXT: u32 = 0x6050_0020; // code, execute, read, align 16
 const RDATA: u32 = 0x4000_0040;
@@ -42,10 +42,11 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
     // too many for the format share sections instead.
     let split = m.funcs.len() + m.data.len() < 20_000;
     let comdat = if split { COMDAT } else { 0 };
-    let ends = code.func_offsets.iter().skip(1).copied().chain([code.bytes.len() as u32]);
+    let starts = code.func_offsets();
+    let ends = starts.iter().skip(1).copied().chain([code.bytes.len() as u32]);
     let mut relocs = code.relocs.iter().peekable();
     let mut text = vec![];
-    for (i, (&start, end)) in code.func_offsets.iter().zip(ends).enumerate() {
+    for (i, (&start, end)) in starts.iter().zip(ends).enumerate() {
         if split || i == 0 {
             secs.push(Section { name: ".text".into(), flags: TEXT | comdat, align: 16, ..Default::default() });
         }
@@ -120,7 +121,7 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
     };
 
     // A weak symbol takes three entries: its default, the symbol itself, and a record linking the two.
-    let weak = |s: &crate::gmir::Symbol| matches!(s.linkage, Linkage::Weak | Linkage::WeakImport);
+    let weak = |s: &crate::module::Symbol| matches!(s.linkage, Linkage::Weak | Linkage::WeakImport);
     let mut index = vec![];
     // Each section has a symbol with a record that describes it. They come first.
     let mut count = 2 * secs.len() as u32;

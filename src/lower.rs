@@ -25,7 +25,7 @@ use rustc_target::spec::{HasTargetSpec, Os, PanicStrategy, Target};
 
 use crate::abi::{Assign, Conv, Loc, SYSV, WIN64};
 use crate::asm::{AsmOperand, RegOperand, symbol_ref};
-use crate::gmir::{self, *};
+use crate::{gmir::{self, *}, module::*};
 
 /// A stack slot plus byte offset.
 pub type S = (u32, u32);
@@ -529,7 +529,7 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
                 assert!(o.a != u32::MAX && o.c != u32::MAX, "unplaced label");
             }
         }
-        if m.locals[m.funcs[self.fidx].local_start as usize..].iter().any(|l| l.align > 16) {
+        if m.locals[m.funcs[self.fidx].local_start as usize..].iter().any(|l| l.log_align > 4) {
             let funclet = m.funclets[self.fidx] as usize;
             for (i, o) in m.ops.iter_mut().enumerate().skip(start) {
                 o.f |= if i < funclet { F_RSP } else { F_RBX };
@@ -540,7 +540,7 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
                 o.f |= F_TARGET;
             }
         }
-        let (f, aligned) = (self.fidx as u32, m.locals[m.funcs[self.fidx].local_start as usize..].iter().any(|l| l.align > 16));
+        let (f, aligned) = (self.fidx as u32, m.locals[m.funcs[self.fidx].local_start as usize..].iter().any(|l| l.log_align > 4));
         let mut foreign = false;
         for (i, o) in m.ops.iter_mut().enumerate().skip(start) {
             match o.op {
@@ -571,7 +571,7 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
         // The prologue only references the stack probe when the frame is large; interning the
         // symbol unconditionally would leave an unused undefined symbol for no_std programs.
         let bytes: u64 = m.locals[m.funcs[self.fidx].local_start as usize..]
-            .iter().map(|l| l.size as u64 + l.align as u64).sum::<u64>() + m.funcs[self.fidx].out_area as u64;
+            .iter().map(|l| l.size as u64 + (1u64 << l.log_align)).sum::<u64>() + m.funcs[self.fidx].out_area as u64;
         if bytes > i32::MAX as u64 {
             self.cx.tcx.dcx().fatal("rustc_codegen_gpu does not support stack frames larger than 2 GiB yet");
         }
@@ -586,10 +586,10 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
     /// A slot for two scalars of `a` and `b` bytes, the second of which is at offset `at`.
     fn pair_slot(&mut self, size: u64, align: u64, a: u64, b: u64, at: u64) -> u32 {
         let s = self.slot(at, align);
-        self.cx.m.locals[s as usize].width = a as u16;
+        self.cx.m.locals[s as usize].width = a as u8;
         let t = self.slot(size - at, b);
         let l = &mut self.cx.m.locals[t as usize];
-        (l.width, l.glued) = (b as u16, 1);
+        (l.width, l.glued) = (b as u8, 1);
         s
     }
     /// Where the second part of a slot starts, if it has one.
@@ -608,7 +608,7 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
             && let at = self.labels[o.c as usize] && at != u32::MAX && at as usize >= self.statement.0
         {
             for l in &mut self.cx.m.locals[self.statement.1..] {
-                l.width *= (l.scope == 0) as u16;
+                l.width *= (l.scope == 0) as u8;
             }
         }
         debug_assert!(![o.dst, o.a, o.b].iter().any(|s| *s != 0 && self.retired.contains(s)) || matches!(o.op, op::STORE | op::THUNK), "use of a retired slot: {o:?}");
@@ -616,7 +616,7 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
     }
     /// Starts a statement: slots from here on only live until the next one.
     fn next_statement(&mut self) {
-        self.scope += 1;
+        self.scope = self.cx.m.locals.len() as u32 + 1;
         self.statement = (self.cx.m.ops.len(), self.cx.m.locals.len());
         self.consts.clear();
     }
@@ -653,10 +653,11 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
         };
         self.cx.m.locals.push(gmir::Local {
             size,
-            align: align as u32,
             scope: self.scope,
-            width: if matches!(size, 1 | 2 | 4 | 8) { size as u16 } else { 0 },
-            glued: 0,
+            func: self.fidx as u32,
+            log_align: align.max(1).trailing_zeros() as u8,
+            width: if matches!(size, 1 | 2 | 4 | 8) { size as u8 } else { 0 },
+            ..Default::default()
         });
         self.cx.m.locals.len() as u32 - 1
     }

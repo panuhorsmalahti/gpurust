@@ -1,0 +1,88 @@
+//! Everything about a codegen unit: the records for the GPU, and what goes around the machine code.
+use crate::gmir::*;
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum Linkage {
+    Import,
+    Export,
+    Local,
+    /// Defined here, but a definition elsewhere takes precedence.
+    Weak,
+    /// Null if no other object defines it.
+    WeakImport,
+}
+
+pub struct Symbol {
+    pub name: String,
+    pub linkage: Linkage,
+    pub tls: bool,
+}
+
+/// A call record, and where its caller continues if the callee unwinds.
+#[derive(Copy, Clone)]
+pub struct CallSite {
+    pub op: u32,
+    /// First record of the landing pad, or `u32::MAX` to keep unwinding. On Windows, cleanups start
+    /// at a `THUNK` record.
+    pub pad: u32,
+    pub action: PadAction,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum PadAction {
+    /// Runs destructors, then resumes unwinding.
+    Cleanup,
+    /// Stops the unwinding.
+    Catch,
+    /// Unwinding is not allowed here: the landing pad aborts.
+    Terminate,
+}
+
+pub struct Data {
+    pub sym: u32,
+    /// Other symbols with the same contents.
+    pub aliases: Vec<u32>,
+    pub bytes: Vec<u8>,
+    pub align: u32,
+    pub writable: bool,
+    pub section: Option<String>,
+    /// (offset, target symbol); the addend is already stored in `bytes`.
+    pub relocs: Vec<(u32, u32)>,
+}
+
+/// One codegen unit, ready to be sent to the GPU.
+#[derive(Default)]
+pub struct Module {
+    /// Name of the unit, usable in symbols.
+    pub unit: String,
+    /// Linux (ELF, System V) rather than Windows (COFF, Win64).
+    pub linux: bool,
+    pub ops: Vec<Op>,
+    pub locals: Vec<Local>,
+    pub funcs: Vec<Func>,
+    /// Symbol of each function, parallel to `funcs`.
+    pub func_syms: Vec<u32>,
+    /// Requested alignment of each function, parallel to `funcs`.
+    pub func_align: Vec<u32>,
+    /// Windows: the `FUNCLET` record of each function with cleanup code, or `u32::MAX`; parallel to
+    /// `funcs`. Everything from there to the end of the function is cleanup code.
+    pub funclets: Vec<u32>,
+    /// Windows: the functions that decide whether to stop at a `Catch` and at a `Terminate` pad.
+    pub filters: Option<(u32, u32)>,
+    /// Every call that may unwind, in record order. Empty with panic=abort.
+    pub calls: Vec<CallSite>,
+    /// Symbol of the function that interprets the exception tables, if any landing pad exists.
+    pub personality: Option<u32>,
+    pub syms: Vec<Symbol>,
+    /// (new symbol, symbol it is another name of)
+    pub aliases: Vec<(u32, u32)>,
+    pub data: Vec<Data>,
+    /// Where the code comes from, if debug info was requested.
+    pub debug: Option<crate::debug::Debug>,
+    /// Assembly that goes into an object file of its own.
+    pub asm: String,
+    /// Rust source that goes into the same object file: calls to rare LLVM intrinsics.
+    pub shims: String,
+    /// The rustc that assembles it, and the target to pass.
+    pub assembler: Option<(std::path::PathBuf, String)>,
+}

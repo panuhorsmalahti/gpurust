@@ -5,11 +5,11 @@
 
 enum Reg { RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15 };
 
-// With p == nullptr this only measures. Both passes therefore run identical logic.
+// Writes the first `cap` bytes to p, and counts all of them.
 struct Enc {
-    u8* p; u32 n;
+    u8* p; u32 cap, n;
     u32 rel_off, rel_sym, rel_cnt, rel_kind;
-    HD void b(u32 v) { if (p) p[n] = (u8)v; n++; }
+    HD void b(u32 v) { if (n < cap) p[n] = (u8)v; n++; }
     HD void d(u32 v) { b(v); b(v >> 8); b(v >> 16); b(v >> 24); }
     HD void q(u64 v) { d((u32)v); d((u32)(v >> 32)); }
     HD void rel(u32 kind, u32 sym, i32 addend) { rel_off = n; rel_sym = sym; rel_kind = kind; rel_cnt++; d((u32)addend); }
@@ -973,6 +973,22 @@ HD void encode(Enc& e, const Op* ops, u32 n, u32 idx, const Frame& fr) {
 #undef SLOT
 }
 
+// Makes the numbers in a record relative to the start of the batch instead of the unit's.
+HD void rebase(Op& o, const Base& at) {
+    switch (o.op) {
+    case OP_FUNC: case OP_RET: case OP_FUNCLET: case OP_FUNCRET: o.c += at.func; return;
+    case OP_THUNK: o.a += at.op; o.c += at.op; return;
+    case OP_JMP: o.c += at.op; return;
+    case OP_BRZ: case OP_BRNZ: case OP_BREQ: o.c += at.op; o.a += at.slot; return;
+    case OP_TAIL: o.a += at.slot; o.b += at.func; return;
+    case OP_OVF: case OP_SELECT: case OP_CAS: o.c += at.slot; break;
+    case OP_VEC: if (((u64)o.imm >> V_HASC | (u64)o.imm >> V_LENS) & 1) o.c += at.slot; break;
+    }
+    o.dst += at.slot;
+    o.a += at.slot;
+    if (o.op != OP_STORE || !(o.f & F_BIMM)) o.b += at.slot;
+}
+
 // Whether a reference allows its slot to live in a register: the register then always holds the
 // whole value, so writes must set all of it.
 HD bool fits(const Op& o, const Ref& r, const Local& l) {
@@ -1019,65 +1035,83 @@ void note_use(const Op& o, u32 i, const Ref& r, const Local* locals, u32 nl, u32
 #undef OR
 #undef MAX
 
-// Assigns registers and stack offsets to one function's slots.
-// Layout: [outgoing args][lasting slots][slots of one statement][reserved or saved registers], then
-// rbp. Offsets count from rbp, or from rsp if that is aligned in a way that hides the distance.
-HD void layout_frame(Func& f, const Local* locals, const Use* uses, u32* off) {
-    // The most used slots go to registers, where those that hold values at different times can share one.
+// --- frame layout ---
+// [outgoing args][lasting slots][slots of one statement][reserved or saved registers], then rbp.
+// Offsets count from rbp, or from rsp if that is aligned in a way that hides the distance.
+
+// Whether a slot would gain from a register.
+HD bool wants_register(const Func* funcs, const Local* locals, const Use* uses, u32 s) {
+    const Use& u = uses[s];
+    if (!funcs[locals[s].func].regs || !locals[s].width || (u.count & NOT_PLAIN) || u.count < 2) return false;
+    return !(u.count == 2 && u.last - ~u.not_first == 1); // one record passes it to the next
+}
+
+// Chooses among the n slots in `list`, all from one function. The most used ones win, and those that
+// hold values at different times can share a register.
+HD void pick_registers(Func& f, const u32* list, u32 n, const Use* uses, u32* reg) {
     enum { CANDIDATES = 64 };
-    u32 best[CANDIDATES], reg[CANDIDATES], count = 0;
+    struct { u32 slot, weight, first, last, reg; } best[CANDIDATES];
+    u32 count = 0, used = 0;
     const u32 limit = f.regs < MAX_REGS ? f.regs : (u32)MAX_REGS;
-    for (u32 s = f.local_start; limit && s < f.local_start + f.local_count; s++) {
-        const Use& u = uses[s];
-        if ((u.count & NOT_PLAIN) || u.count < 2 || !locals[s].width) continue;
-        if (u.count == 2 && u.last - ~u.not_first == 1) continue; // one record passes it to the next
-        u32 at = count;
-        while (at > 0 && uses[best[at - 1]].weight < u.weight) at--;
-        if (at == CANDIDATES) continue;
+    for (u32 i = 0; i < n; i++) {
+        const u32 weight = uses[list[i]].weight;
+        if (count == CANDIDATES && best[count - 1].weight >= weight) continue;
         if (count < CANDIDATES) count++;
-        for (u32 i = count - 1; i > at; i--) best[i] = best[i - 1];
-        best[at] = s;
+        u32 at = count - 1;
+        for (; at > 0 && best[at - 1].weight < weight; at--) { best[at].slot = best[at - 1].slot; best[at].weight = best[at - 1].weight; }
+        best[at].slot = list[i];
+        best[at].weight = weight;
     }
-    u32 used = 0;
     for (u32 i = 0; i < count; i++) {
-        const Use& u = uses[best[i]];
+        auto& b = best[i];
+        b.first = ~uses[b.slot].not_first;
+        b.last = uses[b.slot].last;
         u32 busy = 0;
-        for (u32 k = 0; k < i; k++) {
-            const Use& v = uses[best[k]];
-            if (reg[k] < limit && ~u.not_first <= v.last && ~v.not_first <= u.last) busy |= 1u << reg[k];
-        }
+        for (u32 k = 0; k < i; k++)
+            if (b.first <= best[k].last && best[k].first <= b.last) busy |= 1u << best[k].reg;
         u32 g = 0;
         while (g < limit && (busy >> g & 1)) g++;
         // Another register must pay for saving and restoring it.
-        reg[i] = g < used || (g < limit && u.weight >= 4) ? g : (u32)MAX_REGS;
-        if (reg[i] < limit && g >= used) used = g + 1;
+        if (g >= used && b.weight < 4) g = limit;
+        b.reg = g < limit ? g : 31;
+        if (g == limit) continue;
+        if (g >= used) used = g + 1;
+        reg[b.slot] = saved_reg(f.win, g);
     }
     f.regs = used;
+}
 
-    u32 ma = 16, base = f.out_area, top = base;
-    for (u32 lasting = 1; lasting != 2; lasting = lasting ? 0 : 2) {
-        u32 o = base, scope = 0;
-        for (u32 s = f.local_start; s < f.local_start + f.local_count; s++) {
-            const Local& l = locals[s];
-            if (!l.scope != lasting) continue;
-            if (l.scope != scope) { scope = l.scope; o = base; }
-            bool in_reg = false;
-            for (u32 i = 0; i < count; i++) in_reg = in_reg || (best[i] == s && reg[i] < limit);
-            if (in_reg) continue;
-            const u32 al = l.align ? l.align : 1;
-            if (al > ma) ma = al;
-            o = (o + al - 1) & ~(al - 1);
-            off[s] = o;
-            o += l.size;
-            if (o > top) top = o;
-        }
-        if (lasting) base = top;
-    }
-    const u32 reserved = used ? (u32)SAVE_AREA : f.reserved;
-    f.max_align = ma;
-    f.frame_size = (top + reserved + ma - 1) & ~(ma - 1);
-    if (ma <= 16)
-        for (u32 s = f.local_start; s < f.local_start + f.local_count; s++) off[s] -= f.frame_size;
-    for (u32 i = 0; i < count; i++)
-        if (reg[i] < limit) off[best[i]] = saved_reg(f.win, reg[i]);
+// Whether a slot is the second part of a pair in memory.
+HD bool is_rest(const Local* locals, const u32* reg, u32 s) { return locals[s].glued && !reg[s - 1]; }
+
+// Bytes to set aside for a slot, always a multiple of 8. Enough to align it from there.
+HD u32 slot_space(const Local* locals, const Use* uses, const u32* reg, u32 nl, u32 s) {
+    if (reg[s] || is_rest(locals, reg, s)) return 0;
+    u32 size = locals[s].size;
+    bool used = uses[s].count;
+    if (s + 1 < nl && locals[s + 1].glued && !reg[s + 1]) { size += locals[s + 1].size; used = used || uses[s + 1].count; }
+    const u32 al = 1u << locals[s].log_align;
+    return used ? ((size + 7) & ~7u) + (al > 8 ? al - 8 : 0) : 0;
+}
+
+// The arrays `lasting` and `temps` hold the space of all slots of either kind before each slot.
+HD u32 lasting_size(const Func& f, const u32* lasting) { return lasting[f.local_start + f.local_count] - lasting[f.local_start]; }
+HD u32 slots_start(const Func& f) { return (f.out_area + 15) & ~15u; }
+
+// On entry, frame_size is the space for the slots of the largest statement.
+HD void finish_frame(Func& f, const u32* lasting) {
+    if (f.max_align < 16) f.max_align = 16;
+    f.frame_size += slots_start(f) + lasting_size(f, lasting) + (f.regs ? (u32)SAVE_AREA : f.reserved);
+    f.frame_size = (f.frame_size + f.max_align - 1) & ~(f.max_align - 1);
+}
+
+HD u32 slot_offset(const Func* funcs, const Local* locals, const u32* reg, const u32* lasting, const u32* temps, u32 s) {
+    if (reg[s]) return reg[s];
+    const u32 first = is_rest(locals, reg, s) ? s - 1 : s;
+    const Local& l = locals[first];
+    const Func& f = funcs[l.func];
+    const u32 al = 1u << l.log_align;
+    u32 o = slots_start(f) + (l.scope ? lasting_size(f, lasting) + temps[first] - temps[l.scope - 1] : lasting[first] - lasting[f.local_start]);
+    o = (o + al - 1) & ~(al - 1);
+    return o + (first == s ? 0 : l.size) - (f.max_align <= 16 ? f.frame_size : 0);
 }

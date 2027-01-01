@@ -22,7 +22,9 @@ extern crate rustc_driver;
 
 mod abi;
 mod asm;
+mod batch;
 mod coff;
+mod cuda;
 mod debug;
 mod driver;
 mod eh;
@@ -30,6 +32,9 @@ mod elf;
 mod gmir;
 mod gpu;
 mod lower;
+mod module;
+mod server;
+mod timer;
 mod x86;
 
 use std::any::Any;
@@ -70,6 +75,9 @@ impl CodegenBackend for GpuBackend {
                 (&raw const sess.opts.unstable_opts.virtual_function_elimination).cast_mut().write(false);
             }
         }
+        if sess.opts.output_types.should_codegen() {
+            server::prepare();
+        }
         let init = CodegenBackendInit {
             backend_target_features: vec![],
             replaced_rustc_intrinsics: vec![],
@@ -92,6 +100,7 @@ impl CodegenBackend for GpuBackend {
     }
 
     fn codegen_crate(&self, tcx: TyCtxt<'_>) -> Box<dyn Any> {
+        gpu::prepare();
         Box::new(rustc_codegen_ssa::base::codegen_crate(GpuDriver, tcx))
     }
 
