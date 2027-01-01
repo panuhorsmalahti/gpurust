@@ -306,6 +306,28 @@ First collect all item signatures, then check bodies in parallel, one per warp:
 - Solved goals **without inference variables** go into a shared cache.
 - A body exceeding any limit is sent to rustc.
 
+**Tasks.** Done means that it runs on the GPU and gives the same results as rustc for the 96 crates of section 6.3:
+
+- [x] Names, paths, variables, labels and lifetimes that types and bodies use ([6.3](#63-macro-expansion-and-name-resolution))
+- [x] Types in signatures: fields, constants, functions, aliases and impls
+- [x] `T::Name` through bounds and the traits that they need
+- [x] Conditions of `where` and other bounds
+- [x] Defaults, aliases and needed traits of other crates, from rustc's metadata
+- [ ] Tables of all impls, with those of other crates and `#[derive]` (works in the CPU build)
+- [ ] Trait solving: which types have which traits, and what associated types are (works in the CPU build)
+- [ ] The type behind `impl Trait`, and its auto traits
+- [ ] Evaluating constants in types, such as array lengths
+- [ ] Bodies: inference variables, literals, operators and patterns
+- [ ] Bodies: fields, method calls and automatic dereferencing
+- [ ] Bodies: coercions and casts
+- [ ] Bodies: closures, `async` and `?`
+- [ ] Impls and bodies that derive macros and proc macros make
+- [ ] Checks that reject invalid code: missing trait items, overlapping impls, visibility, `unsafe`, exhaustive `match`
+- [ ] Comparing the types of all expressions with rustc's
+- [ ] Using the results in builds, with rustc for what exceeds a limit
+
+Borrow checking is separate ([6.5](#65-borrow-checking-and-const-evaluation)).
+
 **Implemented so far:** the signatures, in `kernels/types.h`: the types of fields, constants, functions, aliases and impls, and the conditions of `where` and other bounds, all without lifetimes. Builds do not use them yet. A usual compiler converts a type when something asks for it, and then everything that this one needs. Here, that takes two steps in which no thread waits for another:
 
 1. Every node of the syntax tree with a type makes its own *terms*. A term can name those of other nodes by their number before they exist. An alias like `io::Result<T>` is the term of its definition and a list of what its parameters are, and nothing is replaced yet. The same goes for defaults of parameters and for `Self`.
@@ -323,7 +345,7 @@ What other crates have, such as defaults, aliases and the traits that a trait ne
 | `rayon` | **22 ms** | **22 ms** |
 | `zerocopy` | **58 ms** | 74 ms |
 
-Next are the impls of every trait, and then bodies.
+Next are the impls of every trait on the GPU, and then bodies.
 
 Known dependencies between bodies: `impl Trait` return types, auto-trait leakage through them, and constants used in types. These need ordering or deferral.
 
