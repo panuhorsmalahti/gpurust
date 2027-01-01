@@ -475,7 +475,8 @@ struct Rounds : Outline {
         while (i > 2 && at(i - 1) == ']' && w[i - 1].partner != NONE) {
             const u32 open = w[i - 1].partner;
             if (open < 1 || at(open - 1) != '#') return false;
-            if (text(open + 1, t)) return true;
+            // cfg_attr can leave several in the same brackets.
+            for (u32 k = open; k < i - 1; k = after(k + (k == open))) if ((k == open || at(k) == ',') && text(k + 1, t)) return true;
             i = open - 1;
         }
         return false;
@@ -546,8 +547,9 @@ struct Conditions : Rounds {
         }
         return false;
     }
-    // The condition at k, which is all there is up to word `end`, except for a comma
-    LX bool holds(u32 k, u32 end) {
+    // The condition at k, which is all there is up to word `end`, except for a comma. Or only as far as one goes, if `rest`
+    // is not null: then that is where it ends.
+    LX bool holds(u32 k, u32 end, u32* rest = nullptr) {
         struct { u32 kind, last; bool result; } open[MAX_CONDITIONS];
         u32 depth = 0;
         for (;;) {
@@ -565,15 +567,17 @@ struct Conditions : Rounds {
             } else if (at(k) == K_TRUE || at(k) == K_FALSE) value = at(k++) == K_TRUE;
             else if (!name(at(k))) { left = true; return true; }
             else if (at(k + 1) == '=') {
-                if (at(k + 2) != T_STR) { left = true; return true; }
-                for (u32 c = w[k + 2].start; c < w[k + 2].end; c++) if (s[c] == '\\') { left = true; return true; }
-                value = is_set(k, k + 2);
-                k += 3;
+                u32 v = k + 2;
+                while (invisible(at(v))) v++;
+                if (at(v) != T_STR) { left = true; return true; }
+                for (u32 c = w[v].start; c < w[v].end; c++) if (s[c] == '\\') { left = true; return true; }
+                value = is_set(k, v);
+                k = v + 1;
             } else { value = is_set(k, NONE); k++; }
             // value is that of the condition before k.
             for (;;) {
                 while (at(k) == ',' || (invisible(at(k)) && closes(at(k)))) k++;
-                if (!depth) { if (k != end) left = true; return value; }
+                if (!depth) { if (rest) *rest = k; else if (k != end) left = true; return value; }
                 auto& o = open[depth - 1];
                 if (o.kind == 0) o.result = o.result && value;
                 else if (o.kind == 1) o.result = o.result || value;
@@ -611,23 +615,37 @@ struct Conditions : Rounds {
             p.i = named ? colon + 1 : k;
             p.type(true);
             if (!p.bad && (at(p.i) == ',' || at(p.i) == '>' || closes(at(p.i)))) return p.i + (at(p.i) == ',');
-            p.begin(named ? colon + 1 : k);
+            k = named ? colon + 1 : k;
+            p.begin(k);
         }
+        // The type of a field without a name can look like a comparison: A<B, C>
+        if (p.path_start(k)) { p.type(true); if (!p.bad && (at(p.i) == ',' || closes(at(p.i)))) return p.i + (at(p.i) == ','); p.begin(k); }
         p.expr(ANY, STATEMENT);
         return p.bad ? NONE : p.i + (at(p.i) == ',' || at(p.i) == ';');
     }
-    // If word i starts a cfg that is false: what it removes
-    LX bool removes(u32 i, u32& from, u32& to) {
+    // If word i starts a cfg that is false: what it removes. Tests are removed in the same way. Of a cfg_attr, either the
+    // attribute is removed, or only what is around its contents: then last is the bracket at the end, which also goes.
+    LX bool removes(u32 i, u32& from, u32& to, u32& last) {
         left = false;
+        last = NONE;
         if (at(i) != '#') return false;
         const bool inner = at(i + 1) == '!';
         u32 k = i + 1 + inner;
         if (at(k) != '[') return false;
         k++;
         if (at(k) == G_META) k++;
-        if (!text(k, "cfg") || at(k + 1) != '(' || w[k + 1].partner == NONE) return false;
-        if (holds(k + 2, w[k + 1].partner) || left) return false;
         from = i;
+        if (text(k, "cfg_attr") && at(k + 1) == '(' && w[k + 1].partner != NONE) {
+            const u32 end = w[k + 1].partner;
+            const bool value = holds(k + 2, end, &to);
+            if (left) return false;
+            if (!value || to >= end) to = w[i + 1 + inner].partner + 1;
+            else { from = k; last = end; }
+            return true;
+        }
+        const bool test = !inner && at(k + 1) == ']' && text(k, "test");
+        if (test ? is_set(k, NONE) : !text(k, "cfg") || at(k + 1) != '(' || w[k + 1].partner == NONE) return false;
+        if ((!test && holds(k + 2, w[k + 1].partner)) || left) return false;
         if (inner) { to = scope(i); return true; }
         // The attributes before it belong to the same.
         while (from && at(from - 1) == ']' && w[from - 1].partner != NONE && w[from - 1].partner && at(w[from - 1].partner - 1) == '#') from = w[from - 1].partner - 1;

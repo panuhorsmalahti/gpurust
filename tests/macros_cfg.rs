@@ -5,6 +5,7 @@ macro_rules! when { ($e:expr, $m:meta) => { #[cfg($e)] fn when() { m!(right 30);
 when!(all(not(foo), target_pointer_width = "64"), cfg(any(foo, bar)));
 #[cfg(windows)] macro_rules! os { () => { 10 }; }
 #[cfg(not(windows))] macro_rules! os { () => { 20 }; }
+#[macro_use] mod unused { #[cfg(foo)] mod missing; }
 #[cfg(any())] macro_rules! os { () => { 30 }; }
 /// doc
 #[allow(dead_code)] #[cfg(all(not(windows), not(unix)))] #[inline] fn a() -> u8 { m!(wrong 1) }
@@ -18,7 +19,17 @@ macro_rules! made_by_cfg { () => { #[cfg(foo)] fn made() { m!(wrong 9); } #[cfg(
 made_by_cfg!();
 #[doc = m!(wrong 32)] #[cfg(foo)] fn documented() {}
 fn f(#[cfg(foo)] x: [u8; m!(wrong 10)], y: u8) {}
+struct Fields(#[cfg(foo)] std::collections::HashMap<u8, Vec<[u8; m!(wrong 40)]>>, #[cfg(not(foo))] Vec<[u8; m!(right 40)]>);
+macro_rules! function { ($v:vis $n:ident $b:block $w:literal) => { #[cfg(foo)] $v fn $n() -> u8 $b #[cfg(not(foo))] fn $n() -> u8 { m!(right 41) } #[cfg(target_endian = $w)] fn big() {} }; }
+function!(pub function { m!(wrong 41) } "big");
+#[test] fn test() { m!(wrong 42); }
+#[cfg_attr(foo, doc = m!(wrong 43))] fn attribute() { m!(right 43); }
+#[cfg_attr(not(foo), cfg(foo), doc = "")] fn attributes() { m!(wrong 44); }
+#[cfg_attr(not(foo), cfg_attr(not(foo), allow(dead_code), macro_use))] mod attributed { macro_rules! from_attributed { () => { 1 }; } }
+#[cfg_attr(not(foo), path = "modules/other.rs")] mod module;
+mod modules { pub mod inner; }
 fn main() {
+    from_attributed!(); from_module!(1);
     #[cfg(foo)] let x = m!(wrong 11);
     #[cfg(foo)] { m!(wrong 12); }
     #[cfg(foo)] if true { m!(wrong 13); } else { m!(wrong 13); }

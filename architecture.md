@@ -218,9 +218,11 @@ Imports can expose macros, and macros can create imports, so these run as rounds
 
 What a variable stands for gets invisible brackets, like in rustc. So `$a * 2` stays right if `$a` is `1 + 1`, and the parser and later macros see which kind of fragment it is.
 
-Also implemented: **the rounds**, for programs of one file. A round finds the macros and the calls, looks up the macro of each call, expands all of them, and puts the results in their places. Calls in the arguments of other calls wait for a later round, which a prefix sum over their brackets tells. All words stay in the order of the source, so the scope of a macro is a range of words, also if another macro defined it. The last one before a call that is in scope counts.
+Also implemented: **the rounds**. A round finds the macros and the calls, looks up the macro of each call, expands all of them, and puts the results in their places. Calls in the arguments of other calls wait for a later round, which a prefix sum over their brackets tells. All words stay in the order of the source, so the scope of a macro is a range of words, also if another macro defined it. The last one before a call that is in scope counts.
 
-**Conditional compilation** runs before each round. Every `#[cfg(..)]` is evaluated by its own thread, which also finds where the thing that it belongs to ends: an item, statement, field, match arm, argument and so on. Everything that is removed disappears in one step, like calls in a round. `cfg_attr` is not done yet.
+**Conditional compilation** runs before each round. Every `#[cfg(..)]` and `#[cfg_attr(..)]` is evaluated by its own thread, which also finds where the thing that it belongs to ends: an item, statement, field, match arm, argument and so on. Everything that is removed disappears in one step, like calls in a round. `#[test]` functions go in the same way.
+
+**Modules in other files** are loaded after that, because conditions decide which ones exist. The CPU reads them and puts their words in the place of `mod name;`. Macros can make such modules, so this is also done again after each round.
 
 `tests/macros.sh` compares the results with those that `rustc -Ztrace-macros` prints, in two ways. The first takes every call on its own. Checked by hand with more code:
 
@@ -233,11 +235,18 @@ Also implemented: **the rounds**, for programs of one file. A round finds the ma
 - The 2 differences are calls of macros that were written by other macros, whose real definition is not in the files.
 - It compares the text of the tokens. Whether symbols are joined, which tokens form an invisible group, and hygiene are not checked.
 
-The second way expands whole programs in rounds. Everything that rustc expanded has to be there, equally often, and nothing else. This holds for the programs in `tests/run`, `tests/macros.rs` and `tests/macros_cfg.rs`, and for 155 of 181 programs in those 4 folders of Rust's tests (1,144 calls). The others need what is missing: experimental syntax, attributes and derives made with `macro_rules!`, macros from `use`, hygiene (which once gives a wrong result instead of none), and calls in the arguments of macros that are built into rustc, like `println!("{}", a!())`. Calls of macros of the standard library that are missed for such reasons are only counted.
+The second way expands whole programs in rounds. Everything that rustc expanded has to be there, equally often, and nothing else. This holds for the programs in `tests/run`, `tests/macros.rs` and `tests/macros_cfg.rs`, and with more code, checked by hand:
+
+| Programs | Same as rustc | Calls | Only expanded here | Only by rustc | Not compared |
+|---|---|---|---|---|---|
+| The crates of `tests/crates`, and what they need | 95 of 98 | 20,112 | 0 | 178 | 42,888 |
+| 4 folders of Rust's UI tests | 161 of 181 | | | | |
+
+Not compared are calls of macros that the program does not define itself and that are missing here: macros of other crates, except for those of the standard library, and calls of any macros in the arguments of macros that are built into rustc, like `println!("{}", vec![1])`. The same kind of calls is missing in the 3 crates, but for their own macros. The 20 tests need what is not there yet: mostly experimental syntax, attributes and derives made with `macro_rules!`, and macros from `use`. One expands to something wrong, because it needs hygiene.
 
 Speed: the GPU is slower so far, with about 390 ms to match and count the 25,736 expansions of the first row, where one core of the CPU needs 200 ms for everything.
 
-Not done yet: paths and imports of macros (step 1, only `$crate::name!` works), proc macros (step 3), parsing the results (step 4), programs of several files, `cfg_attr`, macros that are built into rustc, and hygiene.
+Not done yet: paths and imports of macros (step 1, only `$crate::name!` works), macros of other crates, those that are built into rustc, proc macros (step 3), parsing the results (step 4), and hygiene.
 
 Hygiene information is a small integer per token. Crates that rely heavily on proc macros pay one CPU-GPU round trip per round, so batching matters.
 

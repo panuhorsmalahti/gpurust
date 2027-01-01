@@ -170,9 +170,9 @@ extern "C" u32 cpu_cfg(const u8* s, const Word* words, u32 n, u32 from, const u8
     u32 depth = 0;
     *left = 0;
     for (u32 i = 0; i < n; i++) {
-        u32 a, b;
+        u32 a, b, e;
         if (!depth && i >= from) {
-            if (c.removes(i, a, b)) { covered[a]++; covered[b]--; }
+            if (c.removes(i, a, b, e)) { covered[a]++; covered[b]--; if (e != NONE) { covered[e]++; covered[e + 1]--; } }
             *left += c.left;
         }
         depth += c.step(i);

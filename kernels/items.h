@@ -73,7 +73,7 @@ struct Outline {
     LX u32 until(u32 i, bool brace) const {
         for (u32 angles = 0; ; i = after(i)) {
             const u32 c = at(i);
-            if (c == ';' || (brace && c == '{' && !angles)) return i;
+            if (c == ';' || (brace && (c == '{' || c == G_BLOCK) && !angles)) return i;
             if (c == T_END || closes(c)) return NONE;
             if (c == '<') angles++;
             else if (c == '>' && angles && !(at(i - 1) == '-' && w[i - 1].end == w[i].start)) angles--;
@@ -173,7 +173,7 @@ struct Outline {
         const u32 end = until(from, brace);
         if (end == NONE) return start + 1;
         out.last = end;
-        if (at(end) == '{') {
+        if (at(end) == '{' || at(end) == G_BLOCK) {
             if (w[end].partner == NONE) return start + 1;
             out.last = w[end].partner;
             if (container || kind == I_FN) out.body = end;

@@ -1,7 +1,8 @@
 //! Expands macro_rules macros, on the GPU or with the CPU build of the same code (`kernels/macros.h`). Nothing uses the
 //! results yet. `gpurust-expand` checks that they are the same as rustc's.
 use crate::cuda::{Gpu, Program, R, SCAN};
-use crate::lexer::{Text, Word};
+use crate::lexer::{END_BYTE, Text, Word};
+use std::{collections::HashMap, path::{Path, PathBuf}};
 
 static MACROS: Program = Program {
     name: "macros",
@@ -219,5 +220,103 @@ impl GpuMacros {
         let (list, outcome, sizes) = (g.download::<Call>(calls, count)?, g.download::<u32>(outcome, count)?, g.download::<u32>(size_at, count + 1)?);
         let list = list.iter().enumerate().map(|(k, x)| Expansion { start: x.start, args: x.args, rules: x.rules, outcome: outcome[k], size: sizes[k + 1] - sizes[k] });
         Ok((g.download(out, size)?, list.collect()))
+    }
+}
+
+/// The files of a program: `mod name;` becomes the contents of its file, in brackets.
+pub struct Modules {
+    /// For brackets around files, which have the start of their text: where their modules are, and the file itself
+    files: HashMap<u32, (PathBuf, PathBuf)>,
+    /// Those that were not found
+    pub missing: Vec<PathBuf>,
+}
+
+impl Modules {
+    pub fn new(root: &Path) -> Modules {
+        let dir = root.parent().unwrap_or(Path::new("")).to_path_buf();
+        Modules { files: HashMap::from([(u32::MAX, (dir.clone(), dir))]), missing: vec![] }
+    }
+
+    /// Loads all files that are missing in the program, which starts at word `from`, and then those that are missing in them only
+    /// in the next call, after conditions were evaluated. `read` returns the words of some text, as macros see them. Returns how
+    /// many files were loaded.
+    pub fn load(&mut self, text: &mut Text, words: &mut Vec<Word>, from: usize, read: impl Fn(&str) -> Vec<Word>) -> usize {
+        let code = |i: usize| words.get(i).map_or(0, |w| w.code);
+        let source = |text: &Text, i: usize| String::from_utf8_lossy(&text.bytes[words[i].start as usize..words[i].end as usize]).into_owned();
+        let opens = |c: u32| [b'(', b'[', b'{'].contains(&(c as u8)) && c < 128;
+        let mut around = vec![(words.len(), self.files[&u32::MAX].clone())]; // where it ends, and as in `files`
+        let mut new: Vec<(usize, Vec<Word>)> = vec![];
+        let mut i = from;
+        while i < words.len() {
+            while around.len() > 1 && around.last().unwrap().0 <= i { around.pop(); }
+            let w = words[i];
+            // The arguments of calls and the rules of macros are not part of the program yet.
+            if opens(w.code) && w.partner != u32::MAX && i >= 2 && (code(i - 1) == '!' as u32 && code(i - 2) != '#' as u32 || i >= 3 && code(i - 2) == '!' as u32 && source(text, i - 3) == "macro_rules") {
+                i = w.partner as usize + 1;
+                continue;
+            }
+            if w.code == '{' as u32 && w.partner != u32::MAX {
+                if let Some(f) = self.files.get(&w.start).filter(|_| w.start == w.end) { around.push((w.partner as usize, f.clone())) }
+                else if i >= 2 && source(text, i - 2) == "mod" {
+                    let (dir, file) = around.last().unwrap().1.clone();
+                    around.push((w.partner as usize, (dir.join(source(text, i - 1).trim_start_matches("r#")), file)));
+                }
+            }
+            if w.code == ';' as u32 && i >= 2 && source(text, i - 2) == "mod" {
+                let name = source(text, i - 1).trim_start_matches("r#").to_string();
+                let (dir, file) = &around.last().unwrap().1;
+                // #[path = ".."], before pub or pub(..)
+                let (mut k, mut path) = (i - 2, None);
+                if k > 0 && code(k - 1) == ')' as u32 { k = words[k - 1].partner as usize }
+                if k > 0 && source(text, k - 1) == "pub" { k -= 1 }
+                while k > 0 && code(k - 1) == ']' as u32 {
+                    let open = words[k - 1].partner as usize;
+                    if source(text, open + 1) == "path" && code(open + 2) == '=' as u32 { path = Some(source(text, open + 3).trim_matches('"').to_string()) }
+                    k = open - 1;
+                }
+                let tries = match &path {
+                    // In a module that is not a file, it is relative to the directory of that one.
+                    Some(p) => vec![if around.len() > 1 && !self.files.values().any(|f| f.0 == *dir) { dir.join(p) } else { file.join(p) }],
+                    None => vec![dir.join(format!("{name}.rs")), dir.join(&name).join("mod.rs")],
+                };
+                let Some((found, t)) = tries.iter().find_map(|p| Some((p.clone(), std::fs::read_to_string(p).ok()?))) else {
+                    if !self.missing.contains(&tries[0]) { self.missing.push(tries[0].clone()) }
+                    i += 1;
+                    continue;
+                };
+                let t = t.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+                let (base, parent) = (text.bytes.len() as u32, found.parent().unwrap().to_path_buf());
+                let inside = if path.is_some() || found.ends_with("mod.rs") { parent.clone() } else { dir.join(&name) };
+                self.files.insert(base, (inside, parent));
+                text.starts.push(base);
+                text.bytes.extend(t.as_bytes());
+                text.bytes.push(END_BYTE);
+                let mut list = read(&t);
+                list.pop(); // the end of the file
+                let n = list.len() as u32;
+                let mut all = vec![Word { start: base, end: base, code: '{' as u32, partner: n + 1 }];
+                let inner = |p: u32| if p == u32::MAX { p } else { p + 1 };
+                all.extend(list.iter().map(|w| Word { start: w.start + base, end: w.end + base, code: w.code, partner: inner(w.partner) }));
+                let end = text.bytes.len() as u32 - 1;
+                all.push(Word { start: end, end, code: '}' as u32, partner: 0 });
+                new.push((i, all));
+            }
+            i += 1;
+        }
+        if new.is_empty() { return 0 }
+        let mut at = Vec::with_capacity(words.len());
+        let (mut shift, mut next) = (0, new.iter().peekable());
+        for i in 0..words.len() {
+            at.push(i as u32 + shift);
+            if let Some((_, a)) = next.next_if(|n| n.0 == i) { shift += a.len() as u32 - 1 }
+        }
+        let (mut out, mut next) = (Vec::with_capacity(words.len() + shift as usize), new.iter().peekable());
+        let moved = |w: &Word, by: &dyn Fn(u32) -> u32| Word { partner: if w.partner == u32::MAX { w.partner } else { by(w.partner) }, ..*w };
+        for (i, w) in words.iter().enumerate() {
+            if let Some((_, a)) = next.next_if(|n| n.0 == i) { out.extend(a.iter().map(|w| moved(w, &|p| p + at[i]))) }
+            else { out.push(moved(w, &|p| at[p as usize])) }
+        }
+        *words = out;
+        new.len()
     }
 }

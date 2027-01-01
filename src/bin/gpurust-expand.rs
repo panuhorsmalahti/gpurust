@@ -53,8 +53,6 @@ fn token_text<'a>(text: &'a Text, w: &Word) -> std::borrow::Cow<'a, str> {
 
 fn read(p: &Path) -> Option<String> { Some(std::fs::read_to_string(p).ok()?.trim_start_matches('\u{feff}').replace("\r\n", "\n")) }
 
-fn text_of<'a>(t: &'a str, w: &Word) -> &'a str { t.get(w.start as usize..w.end as usize).unwrap_or("") }
-
 fn words(text: &Text) -> Vec<Word> {
     let tokens = lex_cpu(text, &Tables::new());
     desugar_cpu(&items_cpu(text, &tokens, &brackets_cpu(&tokens, text.starts.len())).0)
@@ -64,12 +62,13 @@ fn words(text: &Text) -> Vec<Word> {
 fn rounds(trace: &str, mut files: Vec<PathBuf>, cpu: bool, edition: u32) -> ! {
     // The program goes last, so that it can use the macros of the others.
     files.rotate_left(1);
+    let mut modules = Modules::new(files.last().unwrap());
     let texts: Vec<String> = files.iter().filter_map(|p| read(p)).collect();
-    let text = Text::new(&texts.iter().map(|t| &t[..]).collect::<Vec<_>>());
+    let mut text = Text::new(&texts.iter().map(|t| &t[..]).collect::<Vec<_>>());
     let mut now = words(&text);
     let begin = *text.starts.last().unwrap();
     let gpu = (!cpu).then(|| GpuMacros::new().unwrap_or_else(|e| { eprintln!("gpurust-expand: {e}"); std::process::exit(1) }));
-    let concat = |w: &[Word]| w.iter().filter(|w| w.code < 400).map(|w| token_text(&text, w)).collect::<String>();
+    let concat = |text: &Text, w: &[Word]| w.iter().filter(|w| w.code < 400).map(|w| token_text(text, w)).collect::<String>();
 
     // Every call with its result, and how often it is there: rustc's minus ours
     let mut all: std::collections::BTreeMap<(String, String), i32> = Default::default();
@@ -88,14 +87,16 @@ fn rounds(trace: &str, mut files: Vec<PathBuf>, cpu: bool, edition: u32) -> ! {
     let join = |w: &[&Word]| w.iter().map(|w| token_text(&theirs, w)).collect::<String>();
     while k + 1 < flat.len() {
         // Only the last part of the path: name!{ .. }
-        let bang = parts[k].iter().position(|w| w.code == '!' as u32).unwrap();
+        let Some(bang) = parts[k].iter().position(|w| w.code == '!' as u32) else { k += 2; continue }; // an attribute
         *all.entry((join(&parts[k][bang - 1..]), join(&parts[k + 1]))).or_default() += 1;
         k += 2;
     }
+    let show = std::env::var_os("SHOW_LEFT").is_some();
     let set = cfg_set(std::env::var("CFG").unwrap_or_default().lines());
-    let (mut count, mut failed, mut round, mut conditions) = (0, 0, 0, 0);
+    let (mut count, mut failed, mut round, mut conditions, mut files_read) = (0, 0, 0, 0, 1);
     let from = now.partition_point(|w| w.start < begin); // the files before stay as they are
     while round < 128 {
+        // Calls wait until all files are there.
         let (kept, unclear) = cfg_cpu(&text, &now, from as u32, &set);
         if let Some(g) = &gpu {
             let same = g.cfg(&text, &now, from as u32, &set).unwrap_or_else(|e| { eprintln!("gpurust-expand: {e}"); std::process::exit(1) });
@@ -103,6 +104,9 @@ fn rounds(trace: &str, mut files: Vec<PathBuf>, cpu: bool, edition: u32) -> ! {
         }
         now = kept;
         conditions = conditions.max(unclear);
+        let loaded = modules.load(&mut text, &mut now, from, |t| words(&Text::new(&[t])));
+        files_read += loaded;
+        if loaded > 0 { continue }
         let (next, calls) = round_cpu(&text, &now, from as u32, edition);
         if let Some(g) = &gpu {
             let same = g.round(&text, &now, from as u32, edition).unwrap_or_else(|e| { eprintln!("gpurust-expand: {e}"); std::process::exit(1) });
@@ -115,20 +119,27 @@ fn rounds(trace: &str, mut files: Vec<PathBuf>, cpu: bool, edition: u32) -> ! {
             if c.outcome == 0 {
                 moved.push((c, (c.start as i64 + shift) as usize + 1));
                 shift += c.size as i64 + 2 - (last - c.start + 1) as i64;
-            } else { failed += 1 }
+            } else {
+                failed += 1;
+                let a = &now[c.start as usize..=last as usize];
+                if show { println!("left, {}: {}", c.outcome, concat(&text, a).chars().take(200).collect::<String>()) }
+            }
         }
         for (c, at) in moved {
             let a = &now[c.args as usize..=now[c.args as usize].partner as usize];
-            let key = format!("{}!{{{}}}", token_text(&text, &now[c.args as usize - 2]), concat(&a[1..a.len() - 1]));
-            *all.entry((key, concat(&next[at..at + c.size as usize]))).or_default() -= 1;
+            let key = format!("{}!{{{}}}", token_text(&text, &now[c.args as usize - 2]), concat(&text, &a[1..a.len() - 1]));
+            *all.entry((key, concat(&text, &next[at..at + c.size as usize]))).or_default() -= 1;
             count += 1;
         }
         now = next;
         round += 1;
     }
     // Those of the standard library need name resolution and the macros that are built into rustc.
-    let own: std::collections::HashSet<_> = words(&Text::new(&[texts.last().unwrap()])).windows(3).filter(|w| w[1].code == '!' as u32)
-        .filter(|w| text_of(texts.last().unwrap(), &w[0]) == "macro_rules").map(|w| text_of(texts.last().unwrap(), &w[2]).to_string()).collect();
+    let own: std::collections::HashSet<_> = text.starts.iter().filter(|s| **s >= begin).flat_map(|s| {
+        let file = text.bytes[*s as usize..].split(|b| *b == 255).next().unwrap();
+        let file = Text::new(&[std::str::from_utf8(file).unwrap()]);
+        words(&file).windows(3).filter(|w| w[1].code == '!' as u32 && token_text(&file, &w[0]) == "macro_rules").map(|w| token_text(&file, &w[2]).to_string()).collect::<Vec<_>>()
+    }).collect();
     let (mut missing, mut extra, mut others) = (0, 0, 0);
     for ((from, to), n) in &all {
         if *n == 0 { continue }
@@ -137,8 +148,9 @@ fn rounds(trace: &str, mut files: Vec<PathBuf>, cpu: bool, edition: u32) -> ! {
         let cut = |t: &str| t.chars().take(150).collect::<String>().replace('\n', " ");
         println!("{} {}: {}\n    to {}", n.abs(), if *n > 0 { "only by rustc" } else { "only here" }, cut(from), cut(to));
     }
-    println!("{count} calls expanded in {round} rounds: {extra} only here, {missing} only by rustc, and {others} of other crates; {} are left to rustc", failed + conditions);
-    std::process::exit((extra + missing + (failed + conditions) as i32 > 0 || count == 0) as i32);
+    modules.missing.iter().for_each(|m| println!("not found: {}", m.display()));
+    println!("{files_read} files, {count} calls expanded in {round} rounds: {extra} only here, {missing} only by rustc, and {others} of other crates; {} are left to rustc", failed + conditions);
+    std::process::exit((extra + missing + (failed + conditions) as i32 > 0 || count + others == 0 && !pairs.is_empty()) as i32);
 }
 
 trait Encode { fn encode(self) -> Vec<u16>; }

@@ -114,7 +114,10 @@ extern "C" __global__ void c_cover(const u8* s, const Word* w, u32 n, const u32*
     Conditions c;
     c.w = w; c.n = n; c.s = s; c.set = set; c.set_size = set_size;
     c.p.w = w; c.p.n = n; c.p.s = s; c.p.nodes = nullptr; c.p.groups = nullptr;
-    u32 a, b;
-    if (c.removes(i, a, b)) { atomicAdd(&covered[a], 1u); atomicAdd(&covered[b], ~0u); }
+    u32 a, b, e;
+    if (c.removes(i, a, b, e)) {
+        atomicAdd(&covered[a], 1u); atomicAdd(&covered[b], ~0u);
+        if (e != NONE) { atomicAdd(&covered[e], 1u); atomicAdd(&covered[e + 1], ~0u); }
+    }
     else if (c.left) atomicAdd(left, 1u);
 }

@@ -48,7 +48,7 @@ pub struct Syntax { pub nodes: Vec<Node>, pub groups: Vec<u32>, pub bad: Vec<u32
 #[derive(Debug, PartialEq, Eq)]
 pub struct Parsed { pub tokens: Vec<Token>, pub brackets: Brackets, pub words: Vec<Word>, pub items: Vec<Item>, pub syntax: Syntax }
 
-const END_BYTE: u8 = 0xFF;
+pub const END_BYTE: u8 = 0xFF;
 pub const END: u32 = 255;
 
 /// Unicode properties of characters, as pages of 256. Equal pages are stored once.
