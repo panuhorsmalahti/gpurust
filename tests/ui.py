@@ -14,6 +14,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 UI = ROOT / ".toolchain/rust/tests/ui"
+SRC_BASE = UI
 OUT = ROOT / "target/ui"
 PLATFORM = {"x86_64", "64bit", "nightly", "endian-little"}
 if os.name == "nt":
@@ -25,6 +26,7 @@ else:
     DYLIB = ("lib", ".so")
     PLATFORM |= {"linux", "unix", "gnu", "elf", "x86_64-unknown-linux-gnu"}
 EXTRA = []
+UNSTABLE = ["-Zunstable-options"]
 # Tests of behaviour that Rust does not promise and that depends on LLVM, or that LLVM fails at random.
 # Keep the reasons specific.
 EXCLUDED = {
@@ -68,7 +70,7 @@ def common_flags(d):
     for e in d["edition"]:
         flags += ["--edition", re.match(r"\d+", e)[0]]
     for f in d["compile-flags"]:
-        flags += f.split()
+        flags += f.replace("{{src-base}}", str(SRC_BASE)).split()
     return flags
 
 
@@ -101,7 +103,7 @@ def build(src, rev, d, dest, gpu, env, test_dir, aux_name=None):
         if name is not None:
             m = re.search(r'#!\[crate_name\s*=\s*"([^"]+)"', text)
             externs += ["--extern", f"{name or crate}={dest / ((DYLIB[0] if pm else 'lib') + (m[1] if m else crate) + (DYLIB[1] if pm else '.rlib'))}"]
-    cmd = ["rustc", src, "-L", dest, "-L", OUT / "native", "-L", f"dependency={LIBC.parent}", "-Cdebuginfo=0", "-Zunstable-options", "-Ainternal_features", "-Aunused", "-Aincomplete_features"]
+    cmd = ["rustc", src, "-L", dest, "-L", OUT / "native", "-L", f"dependency={LIBC.parent}", "-Cdebuginfo=0", *UNSTABLE, "-Ainternal_features", "-Aunused", "-Aincomplete_features"]
     if rev:
         cfg = rev.replace("-", "_")
         cmd += ["--cfg", cfg, f"--check-cfg=cfg(test,FALSE,{cfg})"]
@@ -204,8 +206,28 @@ def report(results):
     return 1 if count["fail"] else 0
 
 
+def prepare():
+    """Settings and libraries that all tests need."""
+    global CHANNEL, LIBC
+    CHANNEL = re.search(r'channel = "([^"]+)"', (ROOT / "rust-toolchain.toml").read_text())[1]
+    sysroot = subprocess.run(["rustc", "--print", "sysroot"], capture_output=True, text=True, check=True, cwd=ROOT).stdout.strip()
+    if os.name == "nt":
+        ctypes.windll.kernel32.SetErrorMode(0x8003)  # crashing tests must not open dialogs
+    (OUT / "native").mkdir(parents=True, exist_ok=True)
+    # A package that builds the C library that the tests call, and the libc crate that many of them
+    # use, of which rustup's toolchains contain only a stub.
+    proj = OUT / "libc"
+    (proj / "src").mkdir(parents=True, exist_ok=True)
+    (proj / "Cargo.toml").write_text('[package]\nname = "uses-libc"\nedition = "2021"\n[dependencies]\nlibc = "0.2"\n[build-dependencies]\ncc = "1"\n[workspace]\n')
+    (proj / "src/lib.rs").write_text("pub use libc;\n")
+    helpers = (ROOT / ".toolchain/rust/tests/auxiliary/rust_test_helpers.c").as_posix()
+    (proj / "build.rs").write_text('fn main() { cc::Build::new().file("%s").opt_level(1).warnings(false).out_dir("%s").compile("rust_test_helpers"); }' % (helpers, (OUT / "native").as_posix()))
+    subprocess.run(["cargo", "build", "-q", "--manifest-path", proj / "Cargo.toml", "--target-dir", proj / "target"], check=True)
+    LIBC = max((proj / "target").rglob("liblibc-*.rlib"), key=lambda p: p.stat().st_mtime)
+
+
 def main():
-    global CHANNEL, LIBC, OUT, EXTRA
+    global OUT, EXTRA
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--jobs", type=int, default=6)
     ap.add_argument("--shard", default="1/1", help="I/N: run every Nth test, starting at the Ith")
@@ -218,10 +240,7 @@ def main():
     if a.optimize:
         OUT = ROOT / "target/ui-opt"
         EXTRA = ["-Copt-level=2", "-Cdebug-assertions=on"]
-    CHANNEL = re.search(r'channel = "([^"]+)"', (ROOT / "rust-toolchain.toml").read_text())[1]
-    sysroot = subprocess.run(["rustc", "--print", "sysroot"], capture_output=True, text=True, check=True, cwd=ROOT).stdout.strip()
-    if os.name == "nt":
-        ctypes.windll.kernel32.SetErrorMode(0x8003)  # crashing tests must not open dialogs
+    prepare()
     jobs = []
     for p in sorted(UI.rglob("*.rs")):
         if "auxiliary" in p.parts or a.filter and not any(f in p.as_posix() for f in a.filter):
@@ -233,17 +252,6 @@ def main():
                 jobs.append((p, rev))
     i, n = map(int, a.shard.split("/"))
     jobs = jobs[i - 1 :: n]
-    (OUT / "native").mkdir(parents=True, exist_ok=True)
-    # A package that builds the C library that the tests call, and the libc crate that many of them
-    # use, of which rustup's toolchains contain only a stub.
-    proj = OUT / "libc"
-    (proj / "src").mkdir(parents=True, exist_ok=True)
-    (proj / "Cargo.toml").write_text('[package]\nname = "uses-libc"\nedition = "2021"\n[dependencies]\nlibc = "0.2"\n[build-dependencies]\ncc = "1"\n[workspace]\n')
-    (proj / "src/lib.rs").write_text("pub use libc;\n")
-    helpers = (ROOT / ".toolchain/rust/tests/auxiliary/rust_test_helpers.c").as_posix()
-    (proj / "build.rs").write_text('fn main() { cc::Build::new().file("%s").opt_level(1).warnings(false).out_dir("%s").compile("rust_test_helpers"); }' % (helpers, (OUT / "native").as_posix()))
-    subprocess.run(["cargo", "build", "-q", "--manifest-path", proj / "Cargo.toml", "--target-dir", proj / "target"], check=True)
-    LIBC = max((proj / "target").rglob("liblibc-*.rlib"), key=lambda p: p.stat().st_mtime)
     results = []
     with cf.ThreadPoolExecutor(a.jobs) as pool:
         for k, r in enumerate(pool.map(one, jobs), 1):

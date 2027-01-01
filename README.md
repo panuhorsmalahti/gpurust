@@ -145,14 +145,15 @@ flowchart LR
 - [x] `gpurust` and `cargo gpurust` commands
 - [x] Linux code generation, tested in CI
 - [ ] Linux on a real NVIDIA GPU ([plan](architecture.md#16-platforms)), the current top priority
-- [ ] Rust's own `tests/ui` suite: 99.9% of the tests that run a program pass, on Linux and on Windows ([details](architecture.md#11-testing))
+- [x] Rust's own `tests/ui` suite: all tests that run a program pass on Windows, and all but one on Linux ([details](architecture.md#11-testing))
+- [ ] The other suites of `rust-lang/rust/tests` that reach code generation
 - [x] Unwinding, thread-locals, SIMD and inline assembly
 - [x] Popular crates such as `serde`, `tokio`, `regex` and `rayon`
 - [x] Line numbers in backtraces and debuggers
 - [x] Register allocation
 - [x] First benchmarks against LLVM and Cranelift (`scripts/bench.sh`)
 - [x] Basic optimizations for release builds, on the CPU
-- [ ] The same optimizations on the GPU
+- [ ] The same optimizations on the GPU ([a prototype](architecture.md#52-simplification) was slower than the CPU)
 - [ ] Monomorphization on the GPU
 - [ ] Lexing, parsing, macro expansion and name resolution on the GPU
 - [ ] Type checking and borrow checking on the GPU

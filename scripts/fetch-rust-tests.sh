@@ -9,7 +9,7 @@ mkdir -p .toolchain/rust && cd .toolchain/rust
 if [ "$(git rev-parse -q --verify HEAD || true)" = "$commit" ]; then echo "Tests for $commit are already here"; exit 0; fi
 git config core.longpaths true
 git config core.autocrlf false
-git sparse-checkout set tests/ui tests/auxiliary
+git sparse-checkout set tests/ui tests/auxiliary tests/incremental
 retry git fetch -q --depth 1 --filter=blob:none https://github.com/rust-lang/rust "$commit"
 git remote get-url origin >/dev/null 2>&1 || git remote add origin https://github.com/rust-lang/rust
 git config remote.origin.promisor true

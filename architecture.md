@@ -125,10 +125,20 @@ Each pass is local to a function, except inlining, which only reads already fini
 - split structs that no record needs as a whole
 - read the source of a copy instead of the copy, and fold added constants into addresses
 - compute when each variable is needed; remove unread results, give unrelated values separate variables, and merge both sides of a copy
-
 - replace a branch that only chooses a value by a conditional move
 
-Last, blocks are ordered so that loops test their condition at the end and code that panics is out of the way, and variables get registers. Unlike the allocator for debug builds (section 15), this one knows exactly when each variable is needed. It also uses registers that calls change, for variables that no call interrupts, and vector registers for floating point.
+Last, blocks are ordered so that loops test their condition at the end and code that panics is out of the way, and variables get registers. Unlike the allocator for debug builds (section 15), this one knows exactly when each variable is needed. It also uses registers that calls change, for variables that no call interrupts, and vector registers for floating point. Variables that stay in memory share it with others that are never needed at the same time.
+
+**On the GPU, these passes need another design.** They walk through a function from start to end, so the simple port is one GPU thread per function. A prototype of one pass, on the 34,301 functions (1.7 million records) of a release build of `tests/crates`, took on a GTX 1060:
+
+| Functions given to the GPU at once | Time |
+|---|---:|
+| All of them | 11 ms |
+| 8 codegen units | 112 ms |
+| One codegen unit, as builds do it | 201 ms |
+| For comparison: all of them on one CPU core | about 53 ms |
+
+A unit has about 170 functions, and its largest one alone determines the time. So the port would make builds slower. Passes that work on all records of a unit at once, like the kernels of section 5.3, could avoid that, but have to be invented for data flow. Until then the passes stay on the CPU, where they take 5 of about 55 CPU-seconds of such a build.
 
 ### 5.3 Code generation
 
@@ -315,21 +325,18 @@ Each milestone ends in a gate. If a gate fails, stop and reconsider rather than 
 
 | | Debug | With `--optimize` (`-Copt-level=2`) |
 |---|---:|---:|
-| Linux, CPU mode | 4,164 of 4,170 | 4,161 of 4,169 |
-| Windows, GPU | 4,126 of 4,130 | 4,124 of 4,130 |
+| Linux, CPU mode | 4,169 of 4,170 | 4,168 of 4,169 |
+| Windows, GPU | 4,130 of 4,130 | 4,130 of 4,130 |
 
-About 200 more on each are skipped with a reason. Some cannot be judged because they also fail with LLVM under `tests/ui.py`: 11 on Windows and 13 on Linux. Tests that only check compiler errors are not counted: they never reach code generation.
+About 200 more on each are skipped with a reason. Some cannot be judged because they also fail with LLVM under `tests/ui.py`: 10 on Windows, and 12 or 13 on Linux. Tests that only check compiler errors are not counted: they never reach code generation.
 
-| Blocked by | Tests affected |
-|---|---:|
-| Stack frames that are too large, causing overflow | 2 |
-| Stack frames larger than 2 GiB | 2 |
-| Backtraces without inlined functions (only with `--optimize`) | 1 |
-| More stack used than a test allows (only with `--optimize`) | 1 |
-| Stack protectors (`-Zstack-protector`) | 1 |
-| Tail calls that need more argument space than the caller has | 1 |
+The one that fails, `codegen/issue-28950.rs`, creates an array in a `vec!` that is larger than the stack. LLVM builds it directly on the heap.
 
 `tests/ui.py` prints the current list, and `.github/workflows/ui.yml` runs it on eight machines in about two minutes.
+
+`tests/incremental` rebuilds changed programs with a shared cache, and checks which codegen units were reused. `tests/incremental.py` runs it: on Windows, 171 of 171 pass. Four more expect LLVM's separate step for link-time optimization, three are for other platforms, and two cannot be judged because they also fail with LLVM under this runner.
+
+Not run yet: `codegen-units`, `run-make`, `debuginfo` and `ui-fulldeps`.
 
 - **Differential, per stage:** compare every GPU stage with `cpu-ref` or rustc.
 - **End to end:** run rustc's run-pass UI tests, then the test suites of popular crates.
@@ -358,11 +365,11 @@ About 200 more on each are skipped with a reason. Some cannot be judged because 
 
 ## 14. Next steps
 
-The measurements in section 8 fail a gate for debug builds, but show that release builds gain the most. The order of what follows:
+The measurements in section 8 fail the gate for debug builds: the stages planned next (M2, M4) cover 5% and 0.2% of the time. Release builds gain the most. The order of what follows:
 
-1. **Better release builds** (section 5.2): loads of values that do not change, and then moving the passes to the GPU.
-2. **Monomorphization on the GPU** (M2).
-3. **Parsing and name resolution** (M4), and **type checking** (M5), which is where most of the time goes. High risk.
+1. **The other suites of `rust-lang/rust/tests`** that reach code generation, such as `codegen-units`, `run-make` and `debuginfo`. The latter needs debug info for variables and types.
+2. **Better release builds** (section 5.2): loads of values that do not change, and a data-parallel design for the passes.
+3. **Type checking** (M5), which is where most of the time goes. High risk.
 4. **Linux support** (section 16): test on a Linux machine with an NVIDIA GPU. This needs hardware.
 
 ## 15. Current implementation
