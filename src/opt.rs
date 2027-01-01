@@ -146,7 +146,7 @@ pub fn run(m: &mut Module) {
     let by_sym: FxHashMap<u32, usize> = m.func_syms.iter().enumerate()
         .filter(|&(_, s)| matches!(m.syms[*s as usize].linkage, Linkage::Local | Linkage::Export)).map(|(i, s)| (*s, i)).collect();
     let named = |names: &[&str]| m.syms.iter().enumerate().filter(|(_, s)| names.contains(&&*s.name)).map(|(i, _)| i as u32).collect();
-    let mut names = Names { copies: named(&["memcpy"]), moves: named(&["memmove"]), fills: named(&["memset"]), resumes: named(&["_Unwind_Resume"]), linux: m.linux, constants: Default::default(), data: vec![], linkage: vec![] };
+    let mut names = Names { copies: named(&["memcpy"]), moves: named(&["memmove"]), fills: named(&["memset"]), resumes: named(&["_Unwind_Resume"]), linux: m.linux, idle: Default::default(), constants: Default::default(), data: vec![], linkage: vec![] };
     names.moves.insert(MOVE);
     names.linkage = m.syms.iter().map(|s| (s.linkage, s.tls)).collect();
     for (i, d) in m.data.iter().enumerate().filter(|(_, d)| !d.writable) {
@@ -198,6 +198,7 @@ pub fn run(m: &mut Module) {
                     inline(&mut bodies[f], &mut debug, |sym| (by_sym.get(&sym) == Some(&f)).then_some((f as u32, &level)));
                     optimize(&mut bodies[f], &names);
                 }
+                if by_sym.contains_key(&m.func_syms[f]) && idle(&bodies[f], &names, 0) { names.idle.insert(m.func_syms[f]); }
                 let fits = may && inlinable(&bodies[f], limit(m.inline[f]));
                 state[f] = if fits { 2 } else { 3 };
             }
@@ -589,6 +590,7 @@ fn optimize(b: &mut Body, names: &Names) {
         changed |= remove_dead(b);
         changed |= drop_pads(b, names);
         changed |= values::simplify_tests(b);
+        changed |= thread_jumps(b);
         shorten_jumps(b);
         // Once the code is simpler
         if round > 0 {
@@ -639,33 +641,36 @@ fn drop_slots(b: &mut Body) {
     }
 }
 
+/// Whether code only computes things for variables of the function, which are gone when it ends.
+fn idle(b: &Body, names: &Names, from: usize) -> bool {
+    // Loops, which may run forever, take too many steps.
+    let (mut todo, mut steps) = (vec![from], 0);
+    while let Some(mut i) = todo.pop() {
+        loop {
+            steps += 1;
+            let Some(r) = b.recs.get(i).filter(|_| steps < 200) else { return false };
+            match r.o.op {
+                op::FUNCRET | op::RET => break,
+                op::CALL if names.resumes.contains(&r.o.c) => break,
+                op::CALL if names.idle.contains(&r.o.c) => {}
+                op::THUNK => { i = r.o.a as usize; continue }
+                op::JMP => { i = r.o.c as usize; continue }
+                op::BRZ | op::BRNZ | op::BREQ => todo.push(r.o.c as usize),
+                op::NOP | op::RETGET | op::ARG | op::DEAD | op::FUNC | op::PARAM | op::RETSET => {}
+                op::LOAD if r.o.cc == 0 => {}
+                _ if pure(&r.o) => {}
+                _ => return false,
+            }
+            i += 1;
+        }
+    }
+    true
+}
+
 /// Calls need no landing pad if the cleanup there has nothing left to do.
 fn drop_pads(b: &mut Body, names: &Names) -> bool {
     if b.funclet == u32::MAX && !b.recs.iter().any(|r| matches!(r.call, Some((pad, PadAction::Cleanup)) if pad != u32::MAX)) { return false }
-    let nothing = |pad: u32| {
-        // Loops, which may run forever, take too many steps.
-        let (mut todo, mut steps) = (vec![pad as usize], 0);
-        while let Some(mut i) = todo.pop() {
-            loop {
-                steps += 1;
-                let Some(r) = b.recs.get(i).filter(|_| steps < 200) else { return false };
-                match r.o.op {
-                    op::FUNCRET => break,
-                    op::CALL if names.resumes.contains(&r.o.c) => break,
-                    op::THUNK => { i = r.o.a as usize; continue }
-                    op::JMP => { i = r.o.c as usize; continue }
-                    op::BRZ | op::BRNZ | op::BREQ => todo.push(r.o.c as usize),
-                    op::NOP | op::RETGET | op::ARG | op::DEAD => {}
-                    op::LOAD if r.o.cc == 0 => {}
-                    // All variables are gone afterwards.
-                    _ if pure(&r.o) => {}
-                    _ => return false,
-                }
-                i += 1;
-            }
-        }
-        true
-    };
+    let nothing = |pad: u32| idle(b, names, pad as usize);
     let mut known: FxHashMap<u32, bool> = Default::default();
     let mut gone = vec![];
     for (i, r) in b.recs.iter().enumerate() {
@@ -961,6 +966,8 @@ struct Names {
     data: Vec<Data>,
     /// Linkage of every symbol, and whether it is thread-local.
     linkage: Vec<(Linkage, bool)>,
+    /// Functions that have no effect.
+    idle: FxHashSet<u32>,
     /// Continues unwinding after the cleanup.
     resumes: FxHashSet<u32>,
     linux: bool,
@@ -1195,6 +1202,13 @@ fn remove_dead(b: &mut Body) -> bool {
     // Backwards, as that removes whole chains at once.
     for i in (0..b.recs.len()).rev() {
         let o = b.recs[i].o;
+        if o.op == op::OVF && c[o.c as usize].reads == 0 && c[o.c as usize].opaque == 0 {
+            // Only the result matters, not whether it overflowed.
+            c[o.c as usize].writes -= 1;
+            b.recs[i].o = Op { op: op::BIN, c: 0, ..o };
+            changed = true;
+            continue;
+        }
         if !pure(&o) { continue }
         let (fields, n) = refs(&o);
         let dead = fields[..n].iter().all(|&(f, w, how)| how != How::Write || {
@@ -2276,6 +2290,117 @@ fn shorten_jumps(b: &mut Body) {
         }
     }
     compact(b);
+}
+
+/// Where the values that a block leaves decide the tests that follow it, goes to the outcome directly.
+/// Like from the end of a function that returned `Some`, to the code for that.
+fn thread_jumps(b: &mut Body) -> bool {
+    /// Numbers that slots hold: slot, offset, width, value.
+    #[derive(Clone, Default)]
+    struct Env(Vec<(u32, u32, u32, i64)>);
+    impl Env {
+        fn get(&self, s: S, w: u32) -> Option<i64> {
+            self.0.iter().find(|x| (x.0, x.1) == s && x.2 >= w).map(|x| extend(x.3, w, false))
+        }
+        /// Takes note of what a record writes. Returns whether that is a number.
+        fn step(&mut self, o: &Op, c: &[Count], slots: &[Local]) -> bool {
+            let w = o.w as u32;
+            let sg = o.f & F_SIGNED != 0;
+            let value = if o.f & F_MEM != 0 { None } else { match o.op {
+                op::CONST if scalar(w) => Some((w, o.imm)),
+                op::COPY if scalar(o.c) => self.get((o.a, o.aoff), o.c).map(|v| (o.c, v)),
+                op::EXT if scalar(w) && scalar(o.cc as u32) => self.get((o.a, o.aoff), w).map(|v| (o.cc as u32, extend(v, w, sg))),
+                op::BIN | op::CMP if scalar(w) => {
+                    let y = if o.f & F_BIMM != 0 { Some(o.imm) } else { self.get((o.b, o.boff), w) };
+                    self.get((o.a, o.aoff), w).zip(y).and_then(|(x, y)| fold(o, extend(x, w, sg), extend(y, w, sg)))
+                        .map(|v| (if o.op == op::CMP { 1 } else { w }, v))
+                }
+                _ => None,
+            } };
+            let (fields, n) = refs(o);
+            for &(f, w, how) in &fields[..n] {
+                if how == How::Read { continue }
+                let s = get(o, f);
+                let last = s.0 + reaches_rest(slots, s, w) as u32;
+                self.0.retain(|x| x.0 < s.0 || x.0 > last || (last == s.0 && (x.1 + x.2 <= s.1 || s.1 + w <= x.1)));
+            }
+            let Some((w, v)) = value else { return false };
+            if c[o.dst as usize].opaque == 0 && !reaches_rest(slots, (o.dst, o.doff), w) { self.0.push((o.dst, o.doff, w, extend(v, w, false))) }
+            true
+        }
+        /// Whether a branch is taken.
+        fn decides(&self, o: &Op) -> Option<bool> {
+            if o.f & F_MEM != 0 || !scalar(o.w as u32) { return None }
+            let v = self.get((o.a, o.aoff), o.w as u32)?;
+            Some(match o.op { op::BRZ => v == 0, op::BRNZ => v != 0, _ => v == extend(o.imm, o.w as u32, false) })
+        }
+    }
+    if b.recs.len() > LARGE { return false }
+    let c = count(b);
+    let end = b.funclet.min(b.recs.len() as u32);
+    let from = blocks(b, false);
+    // Follows control from record t: what to do on the way, and where it gets to.
+    let follow = |b: &Body, mut env: Env, t: u32| {
+        let (mut t, mut way, mut decided) = (t, vec![], None);
+        for _ in 0..16 {
+            if t >= end { break }
+            let r = &b.recs[t as usize];
+            match r.o.op {
+                op::NOP => t += 1,
+                op::JMP if r.o.f & F_MEM == 0 => t = r.o.c,
+                op::BRZ | op::BRNZ | op::BREQ => {
+                    let Some(taken) = env.decides(&r.o) else { break };
+                    t = if taken { r.o.c } else { t + 1 };
+                    decided = Some((t, way.len()));
+                }
+                _ => {
+                    if way.len() == 4 || !env.step(&r.o, &c, &b.slots) { break }
+                    way.push(*r);
+                    t += 1;
+                }
+            }
+        }
+        decided.filter(|d| d.0 < end).map(|(t, n)| { way.truncate(n); (t, way) })
+    };
+    let mut with = vec![];
+    let mut changed = false;
+    for k in 0..from.len() - 1 {
+        if from[k + 1] > end { break }
+        let mut env = Env::default();
+        let i = from[k + 1] as usize - 1;
+        for r in &b.recs[from[k] as usize..=i] { if !is_branch(&r.o) { env.step(&r.o, &c, &b.slots); } }
+        let r = b.recs[i];
+        if r.o.f & F_MEM != 0 || ends_block(&r.o) && r.o.op != op::JMP { continue }
+        let jump = |t: u32| Rec { o: Op { op: op::JMP, f: r.o.f & F_RSP, c: t, ..Default::default() }, call: None, ..r };
+        if r.o.op == op::JMP {
+            if let Some((t, mut way)) = follow(b, env, r.o.c) { way.push(jump(t)); with.push((i, way)) }
+            continue;
+        }
+        let mut first = r;
+        let mut after = env.clone();
+        if is_branch(&r.o) && scalar(r.o.w as u32) && c[r.o.a as usize].opaque == 0 {
+            // The test itself tells something, too.
+            let zero = |v: i64| (r.o.a, r.o.aoff, r.o.w as u32, v);
+            match r.o.op {
+                op::BRZ => env.0.insert(0, zero(0)),
+                op::BREQ => env.0.insert(0, zero(extend(r.o.imm, r.o.w as u32, false))),
+                _ => after.0.insert(0, zero(0)),
+            }
+        }
+        if is_branch(&r.o) && let Some((t, way)) = follow(b, env, r.o.c) && way.is_empty() && t != r.o.c {
+            first.o.c = t;
+            b.recs[i].o.c = t;
+            changed = true;
+        }
+        if let Some((t, mut way)) = follow(b, after, i as u32 + 1) {
+            way.insert(0, first);
+            way.push(jump(t));
+            with.push((i, way));
+        }
+    }
+    changed |= !with.is_empty();
+    if !with.is_empty() { replace(b, with) }
+    changed
 }
 
 /// Puts blocks where control gets to them without jumps, and code that ends in a panic last.

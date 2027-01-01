@@ -440,9 +440,15 @@ pub(super) fn reuse(b: &mut Body) -> bool {
     let mut constant: FxHashMap<(S, i64, u32), bool> = Default::default();
     let once = |s: u32| c[s as usize].writes == 1 && c[s as usize].opaque == 0;
     let mut changed = false;
+    // What counts at the end of each block. Blocks start with what all blocks before them agree on.
+    let mut ends: Vec<Option<Vec<(Key, u32)>>> = vec![None; g.before.len()];
     for k in 0..g.before.len() {
-        if g.order[k] == u32::MAX { recent.clear(); continue }
-        if k == 0 || g.before[k][..] != [k as u32 - 1] { recent.clear() }
+        recent.clear();
+        if g.order[k] == u32::MAX { continue }
+        if k > 0 && let Some((first, others)) = g.before[k].split_first() && g.before[k].iter().all(|p| ends[*p as usize].is_some()) {
+            let has = |p: u32, x: &(Key, u32)| ends[p as usize].as_ref().unwrap().contains(x);
+            recent.extend(ends[*first as usize].as_ref().unwrap().iter().filter(|x| others.iter().all(|p| has(*p, x))));
+        }
         for i in g.from[k]..g.from[k + 1] {
             let o = b.recs[i as usize].o;
             let (fields, n) = refs(&o);
@@ -505,6 +511,7 @@ pub(super) fn reuse(b: &mut Body) -> bool {
                 recent.push(((op::LOAD, 0, 0, 0, (o.a, o.aoff), (0, 0), o.c, o.imm), o.b));
             }
         }
+        ends[k] = Some(recent.clone());
     }
     changed
 }

@@ -128,7 +128,8 @@ Each pass is local to a function, except inlining, which only reads already fini
 - compute when each variable is needed; remove unread results, give unrelated values separate variables, and merge both sides of a copy
 - replace a branch that only chooses a value by a conditional move, and test the original value instead of a bool or number made from it
 - load a value before a loop instead of in every round, and reuse values that were already computed or loaded, as far as the promises of Rust's references show that nothing changes them
-- remove cleanup code that does nothing
+- remove cleanup code that does nothing, also if it calls functions without any effect
+- where a path already decides the next test, like after returning `Some`, go to the outcome directly
 - fill and copy large values where they end up, instead of in temporary variables
 
 Small recursive functions are inlined into themselves twice, so that one call does several levels. Private functions and constants that nothing uses any more are dropped.
@@ -282,18 +283,18 @@ What the generated code then achieves, in milliseconds (`-O`):
 | Hash map | **1.6** | 2.6 | 35.2 |
 | Recursive calls | 10.5 | **9.9** | 29.1 |
 
-The optimizations were developed with these six programs, so they look better here than elsewhere. `scripts/programs.sh` measures nine others that had no part in that:
+The optimizations were developed with these six programs, so they look better here than elsewhere. `scripts/programs.sh` measures nine others. They were written afterwards, but two optimizations have come from studying the `VecDeque` and the moving bodies since:
 
 | Program | LLVM | gpurust | Ratio |
 |---|---:|---:|---:|
 | CRC of bytes | **3.4** | **3.4** | 1.0 |
-| Parsing and evaluating expressions | **5.7** | 6.2 | 1.1 |
-| Formatting numbers | **6.9** | 8.3 | 1.2 |
-| Counting words in a `BTreeMap` | **5.6** | 6.8 | 1.2 |
-| Sorting strings | **7.2** | 8.8 | 1.2 |
+| Parsing and evaluating expressions | **5.8** | 6.2 | 1.1 |
+| Counting words in a `BTreeMap` | **5.5** | 6.2 | 1.1 |
+| Formatting numbers | **6.8** | 8.3 | 1.2 |
+| Sorting strings | **7.0** | 8.8 | 1.3 |
 | Shortest paths with a `BinaryHeap` | **2.5** | 4.9 | 2.0 |
-| Iterator chain over bytes | **0.7** | 2.6 | 3.8 |
-| Movement of bodies, in floating point | **1.4** | 5.6 | 4.1 |
+| Movement of bodies, in floating point | **1.4** | 3.5 | 2.5 |
+| Iterator chain over bytes | **0.7** | 2.5 | 3.7 |
 | `VecDeque` as a queue | **0.7** | 2.8 | 4.3 |
 
 **Fair baselines:** `rustc` debug with LLVM, `rustc` with Cranelift, and both with the parallel frontend. Report cold and warm times, and end-to-end `cargo build` time. Beating Cranelift is the real test.

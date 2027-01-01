@@ -1,4 +1,5 @@
-// Programs to compare the speed of generated code with LLVM's. No optimization was tuned on them.
+// Programs to compare the speed of generated code with LLVM's. Most optimizations were
+// written before these programs.
 // Run them with scripts/programs.sh.
 use std::{collections::{BTreeMap, VecDeque, BinaryHeap}, fmt::Write, hint::black_box as bb, time::Instant};
 fn t(n: &str, f: impl Fn() -> u64) { let mut best = f64::MAX; let mut r = 0; for _ in 0..7 { let s = Instant::now(); r = f(); best = best.min(s.elapsed().as_secs_f64() * 1e3); } println!("{n} {best:.2} {r}"); }
