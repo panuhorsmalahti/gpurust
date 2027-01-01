@@ -11,6 +11,8 @@ pub mod op {
         FENCE PAUSE SETAL VEC SAVE TAIL FUNCLET FUNCRET THUNK COUNT);
     /// The variable `dst` of size `c` ends. Only for the optimizer.
     pub const DEAD: u8 = 255;
+    /// Sets each of the `c` bytes at `dst` to `imm`. Only for the optimizer.
+    pub const FILL: u8 = 254;
 }
 pub mod bin {
     consts!(u8; ADD SUB MUL DIV REM AND OR XOR SHL SHR ROL ROR NAND MIN MAX);

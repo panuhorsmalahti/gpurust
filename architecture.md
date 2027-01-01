@@ -126,6 +126,7 @@ Each pass is local to a function, except inlining, which only reads already fini
 - read the source of a copy instead of the copy, and fold added constants into addresses
 - compute when each variable is needed; remove unread results, give unrelated values separate variables, and merge both sides of a copy
 - replace a branch that only chooses a value by a conditional move
+- fill and copy large values where they end up, instead of in temporary variables
 
 Last, blocks are ordered so that loops test their condition at the end and code that panics is out of the way, and variables get registers. Unlike the allocator for debug builds (section 15), this one knows exactly when each variable is needed. It also uses registers that calls change, for variables that no call interrupts, and vector registers for floating point. Variables that stay in memory share it with others that are never needed at the same time.
 
@@ -326,11 +327,9 @@ Each milestone ends in a gate. If a gate fails, stop and reconsider rather than 
 | | Debug | With `--optimize` (`-Copt-level=2`) |
 |---|---:|---:|
 | Linux, CPU mode | 4,169 of 4,170 | 4,168 of 4,169 |
-| Windows, GPU | 4,130 of 4,130 | 4,130 of 4,130 |
+| Windows | 4,131 of 4,131 | 4,130 of 4,130 |
 
 About 200 more on each are skipped with a reason. Some cannot be judged because they also fail with LLVM under `tests/ui.py`: 10 on Windows, and 12 or 13 on Linux. Tests that only check compiler errors are not counted: they never reach code generation.
-
-The one that fails, `codegen/issue-28950.rs`, creates an array in a `vec!` that is larger than the stack. LLVM builds it directly on the heap.
 
 `tests/ui.py` prints the current list, and `.github/workflows/ui.yml` runs it on eight machines in about two minutes.
 
@@ -338,13 +337,25 @@ The one that fails, `codegen/issue-28950.rs`, creates an array in a `vec!` that 
 
 `tests/run-make` uses the compiler like a build system does, and checks the files it makes. `tests/run_make.py` runs it: on Windows, 331 of 331 pass. Another 49 do not apply: 31 ask for LLVM IR or bitcode, 13 for code for another target, and 5 for LLVM's profiling or its list of passes. For 73 there is no baseline, mostly because rustc's distribution lacks what they need, such as Enzyme, clang and FileCheck. The rest are for other platforms.
 
+`tests/run-make-cargo` and `tests/build-std` run Cargo, mostly to build the standard library from source. `tests/run_make.py --cargo` runs them: on Windows, 6 of 6 pass, among them building `std` with each panic strategy. The test that builds `core` for all tier 1 targets is limited to the two that gpurust generates code for. Of the others, 7 need another target or LLVM, and 2 cannot be judged because they need more of the Rust repository.
+
 `tests/ui-fulldeps` has programs that use the compiler as a library. `tests/ui.py --suite ui-fulldeps` runs it: on Windows, 49 of 49 pass, also with `--optimize`.
 
 `tests/debuginfo` drives a debugger and checks what it prints. `tests/debuginfo.py` runs it with GDB on Linux, where 132 of 132 pass, and with CDB on Windows, where 39 of 39 pass. Without CDB, it builds a small replacement from `tests/cdb.cpp`, which runs the commands in the debugger engine that comes with Windows. Three tests are excluded: `opt/dead_refs.rs` needs variables in optimized builds, and both variants of `macro-stepping.rs` expect `next` to stop twice in one `println!`, which comes from how LLVM orders blocks. `pretty-std/main.rs` on Linux and `type-names.rs` on Windows also fail with LLVM under this runner. Others need another platform, or a newer or older debugger.
 
-On Linux, `tests/incremental` passes 174 of 174, `tests/ui-fulldeps` 50 of 50, and `tests/run-make` 373 of 375. There, `complex-abi` passes 256-bit vectors by value, and `embed-source-dwarf` wants the source code in the debug info.
+On Linux, `tests/incremental` passes 174 of 174, `tests/ui-fulldeps` 50 of 50, and `tests/run-make` 375 of 375.
 
-`tests/codegen-units` checks which functions the compiler generates code for, and how it divides them. `tests/codegen_units.py` runs it: on Windows, 46 of 46 pass, and one is for Linux.
+`tests/codegen-units` checks which functions the compiler generates code for, and how it divides them. `tests/codegen_units.py` runs it: 47 of 47 pass on Linux and 46 of 46 on Windows, as one is only for Linux.
+
+The other suites do not apply:
+
+| Suite | Reason |
+|---|---|
+| `codegen-llvm`, `assembly-llvm`, `assembly-gcc` | Compare the output of another backend |
+| `mir-opt`, `pretty` | Check rustc before code generation |
+| `rustdoc-*` | Check rustdoc, which generates no code |
+| `crashes` | Known compiler bugs that should still crash |
+| `coverage`, `coverage-run-rustdoc` | Use LLVM's coverage format, which gpurust does not write yet |
 
 - **Differential, per stage:** compare every GPU stage with `cpu-ref` or rustc.
 - **End to end:** run rustc's run-pass UI tests, then the test suites of popular crates.

@@ -61,7 +61,7 @@ fn refs(o: &Op) -> ([(Field, u32, How); 4], usize) {
         | op::FUNCRET | op::THUNK => {}
         op::CONST => add(Dst, w, Write),
         // Undefined from now on
-        op::DEAD => add(Dst, o.c, Write),
+        op::DEAD | op::FILL => add(Dst, o.c, Write),
         op::COPY => { add(A, o.c, Read); add(Dst, o.c, Write) }
         op::LOAD => { add(A, 8, Read); add(Dst, o.c, Write) }
         op::STORE => { add(A, 8, Read); if !imm { add(B, o.c, Read) } }
@@ -125,7 +125,7 @@ fn pure(o: &Op) -> bool {
     match o.op {
         op::BIN => !matches!(o.cc, bin::DIV | bin::REM),
         op::CONST | op::COPY | op::LEA | op::SYMADDR | op::CMP | op::OVF | op::UN | op::EXT | op::SELECT | op::FBIN | op::FCMP
-        | op::FSQRT | op::I2F | op::F2I | op::F2F => true,
+        | op::FSQRT | op::I2F | op::F2I | op::F2F | op::FILL => true,
         op::LOAD => o.cc == 0,
         _ => false,
     }
@@ -140,7 +140,9 @@ pub fn run(m: &mut Module) {
     let mut debug = m.debug.take();
     let by_sym: FxHashMap<u32, usize> = m.func_syms.iter().enumerate()
         .filter(|&(_, s)| matches!(m.syms[*s as usize].linkage, Linkage::Local | Linkage::Export)).map(|(i, s)| (*s, i)).collect();
-    let copies = m.syms.iter().enumerate().filter(|(_, s)| matches!(&*s.name, "memcpy" | "memmove")).map(|(i, _)| i as u32).collect();
+    let named = |names: &[&str]| m.syms.iter().enumerate().filter(|(_, s)| names.contains(&&*s.name)).map(|(i, _)| i as u32).collect();
+    let mut names = Names { copies: named(&["memcpy"]), moves: named(&["memmove"]), fills: named(&["memset"]), linux: m.linux };
+    names.moves.insert(MOVE);
     // Callees come before their callers, except in cycles.
     let n = bodies.len();
     let mut state = vec![0u8; n];
@@ -161,7 +163,7 @@ pub fn run(m: &mut Module) {
                     let g = *by_sym.get(&sym)?;
                     (state[g] == 2).then(|| (g as u32, &bodies[g]))
                 });
-                optimize(&mut b, &copies);
+                optimize(&mut b, &names);
                 bodies[f] = b;
                 let fits = m.funcs[f].regs > 0 && m.inline[f] != Inline::Never && inlinable(&bodies[f], limit(m.inline[f]));
                 state[f] = if fits { 2 } else { 3 };
@@ -246,7 +248,9 @@ fn put_together(m: &mut Module, bodies: Vec<Body>) {
             if f_regs == 0 { l.reg = 0 }
             m.locals.push(l);
         }
-        for r in &mut b.recs { r.o.f &= !F_TARGET }
+        // Without variables that need a large alignment, all are relative to rbp.
+        let aligned = m.locals[first as usize..].iter().any(|l| l.log_align > 4);
+        for r in &mut b.recs { r.o.f &= if aligned { !F_TARGET } else { !(F_TARGET | F_RSP | F_RBX) } }
         for k in 0..b.recs.len() {
             let r = b.recs[k];
             let targets = match r.o.op {
@@ -268,6 +272,7 @@ fn put_together(m: &mut Module, bodies: Vec<Body>) {
                 set(&mut o, f, (map[s as usize], off));
             }
             if is_branch(&o) { o.c += at }
+            if o.op == op::CALL && o.c == MOVE { o.c = m.symbol("memmove") }
             if o.op == op::THUNK { o.a += at; o.c += at }
             if let Some((pad, action)) = r.call {
                 m.calls.push(CallSite { op: k, pad: if pad == u32::MAX { pad } else { pad + at }, action });
@@ -442,7 +447,7 @@ fn expand(b: &mut Body, old: &[Rec], k: usize, c: &Body, out: &mut Vec<Rec>) -> 
 
 // --- within a function ---
 
-fn optimize(b: &mut Body, copies: &FxHashSet<u32>) {
+fn optimize(b: &mut Body, names: &Names) {
     join_pairs(b);
     // Whether lifetimes can be tracked
     let mut small = false;
@@ -450,8 +455,9 @@ fn optimize(b: &mut Body, copies: &FxHashSet<u32>) {
         drop_markers(b, false);
         drop_slots(b);
         let mut changed = known_values(b);
-        changed |= name_copies(b, copies);
-        changed |= open_copies(b, copies);
+        changed |= name_copies(b, names);
+        changed |= open_copies(b, names);
+        changed |= follow_fills(b, names);
         changed |= remove_dead(b);
         changed |= split_slots(b);
         changed |= forward_copies(b);
@@ -761,12 +767,23 @@ fn compact(b: &mut Body) {
     if b.funclet != u32::MAX { b.funclet = at[b.funclet as usize] }
 }
 
+/// Functions of the C library that the passes know.
+struct Names {
+    copies: FxHashSet<u32>,
+    moves: FxHashSet<u32>,
+    fills: FxHashSet<u32>,
+    linux: bool,
+}
+
+/// Stands for the symbol of memmove until the end, as few modules need it.
+const MOVE: u32 = u32::MAX;
+
 /// The argument registers of memcpy.
 const COPY_ARGS: [(u8, u8, u8); 2] = [(1, 2, 8), (7, 6, 2)];
 
-/// Calls of memcpy and memmove between variables become copies, which `call_memcpy` turns into calls
-/// again if they are large.
-fn name_copies(b: &mut Body, copies: &FxHashSet<u32>) -> bool {
+/// Calls of memcpy and memmove from or to variables become copies, loads and stores, which
+/// `call_memcpy` turns into calls again if they are large. The same for memset.
+fn name_copies(b: &mut Body, names: &Names) -> bool {
     let c = count(b);
     let mut address: FxHashMap<u32, S> = Default::default();
     for r in &b.recs {
@@ -776,14 +793,40 @@ fn name_copies(b: &mut Body, copies: &FxHashSet<u32>) -> bool {
     }
     let mut changed = false;
     for k in 3..b.recs.len() {
-        let Some((to, from, n)) = memcpy_args(b, k, copies) else { continue };
-        let (Some(&x), Some(&y)) = (address.get(&to.a), address.get(&from.a)) else { continue };
-        let fits = |s: S| b.slots[s.0 as usize].glued == 0 && s.1 as u64 + n as u64 <= b.slots[s.0 as usize].size as u64;
-        if (to.aoff, from.aoff) != (0, 0) || x.0 == y.0 || n == 0 || !fits(x) || !fits(y) { continue }
+        let Some((to, from, n)) = memcpy_args(b, k, names) else { continue };
+        let fits = |s: &&S| b.slots[s.0 as usize].glued == 0 && s.1 as u64 + n as u64 <= b.slots[s.0 as usize].size as u64;
+        let (x, y) = (address.get(&to.a).filter(|_| to.aoff == 0), address.get(&from.a).filter(|_| from.aoff == 0));
+        // Loads, stores and copies work in steps, so that both sides must not overlap. Those of memmove may.
+        if (x.is_none() || y.is_none()) && names.moves.contains(&b.recs[k].o.c) { continue }
+        if let (Some(x), Some(y)) = (x, y) && x.0 == y.0 { continue }
+        if n == 0 || x.or(y).is_none() || ![x, y].iter().flatten().all(|s| fits(s)) { continue }
         let nop = Op { f: b.recs[k].o.f & (F_RSP | F_RBX | F_MEM), ..Default::default() };
         for i in k - 2..k { b.recs[i].o = nop }
         b.recs[k - 3].o = Op { f: nop.f | to.f & F_TARGET, ..nop };
-        b.recs[k].o = Op { op: op::COPY, dst: x.0, doff: x.1, a: y.0, aoff: y.1, c: n, ..nop };
+        b.recs[k].o = match (x, y) {
+            (Some(x), Some(y)) => Op { op: op::COPY, dst: x.0, doff: x.1, a: y.0, aoff: y.1, c: n, ..nop },
+            (Some(x), None) => Op { op: op::LOAD, dst: x.0, doff: x.1, a: from.a, aoff: from.aoff, c: n, ..nop },
+            (None, Some(y)) => Op { op: op::STORE, b: y.0, boff: y.1, a: to.a, aoff: to.aoff, c: n, ..nop },
+            _ => unreachable!(),
+        };
+        b.recs[k].call = None;
+        changed = true;
+    }
+    for k in 3..b.recs.len() {
+        // The second argument is the value here.
+        let o = b.recs[k].o;
+        if o.op != op::CALL || !names.fills.contains(&o.c) || o.f & F_TARGET != 0 { continue }
+        if b.recs.get(k + 1).is_some_and(|n| n.o.op == op::RETGET) { continue }
+        let [to, value, len] = [b.recs[k - 3].o, b.recs[k - 2].o, b.recs[k - 1].o];
+        if [to, value, len].iter().any(|a| a.op != op::ARG || a.f & (F_STACK | F_FLOAT) != 0) || (value.f | len.f) & F_TARGET != 0
+            || !COPY_ARGS.contains(&(to.cc, value.cc, len.cc)) || to.f & F_BIMM != 0 || value.f & len.f & F_BIMM == 0 { continue }
+        let Some(&x) = address.get(&to.a).filter(|_| to.aoff == 0) else { continue };
+        let l = b.slots[x.0 as usize];
+        if l.glued != 0 || len.imm <= 0 || len.imm as u64 + x.1 as u64 > l.size as u64 { continue }
+        let nop = Op { f: o.f & (F_RSP | F_RBX | F_MEM), ..Default::default() };
+        for i in k - 2..k { b.recs[i].o = nop }
+        b.recs[k - 3].o = Op { f: nop.f | to.f & F_TARGET, ..nop };
+        b.recs[k].o = Op { op: op::FILL, dst: x.0, doff: x.1, c: len.imm as u32, imm: value.imm & 0xFF, ..nop };
         b.recs[k].call = None;
         changed = true;
     }
@@ -791,9 +834,9 @@ fn name_copies(b: &mut Body, copies: &FxHashSet<u32>) -> bool {
 }
 
 /// Destination, source and size of the call at `k` if it is a copy of a fixed size.
-fn memcpy_args(b: &Body, k: usize, copies: &FxHashSet<u32>) -> Option<(Op, Op, u32)> {
+fn memcpy_args(b: &Body, k: usize, names: &Names) -> Option<(Op, Op, u32)> {
     let o = b.recs[k].o;
-    if o.op != op::CALL || !copies.contains(&o.c) || o.f & F_TARGET != 0 { return None }
+    if o.op != op::CALL || !names.copies.contains(&o.c) && !names.moves.contains(&o.c) || o.f & F_TARGET != 0 { return None }
     if b.recs.get(k + 1).is_some_and(|n| n.o.op == op::RETGET) { return None }
     let [to, from, len] = [b.recs[k - 3].o, b.recs[k - 2].o, b.recs[k - 1].o];
     if [to, from, len].iter().any(|a| a.op != op::ARG || a.w != 8 || a.f & (F_STACK | F_FLOAT) != 0) { return None }
@@ -803,26 +846,96 @@ fn memcpy_args(b: &Body, k: usize, copies: &FxHashSet<u32>) -> Option<(Op, Op, u
     Some((to, from, u32::try_from(len.imm).ok()?))
 }
 
-/// Large copies between variables become calls.
+/// The records of a call with three arguments, which cannot unwind: memcpy, memmove or memset.
+fn call_records(r: &Rec, linux: bool, callee: u32, args: [Op; 3]) -> [Rec; 4] {
+    let (x, y, z) = COPY_ARGS[linux as usize];
+    let base = Op { f: r.o.f & (F_RSP | F_RBX | F_MEM), ..Default::default() };
+    let arg = |cc, a: Op| Rec { o: Op { op: op::ARG, w: 8, cc, f: base.f | a.f & F_BIMM, a: a.a, aoff: a.aoff, imm: a.imm, ..base }, call: None, ..*r };
+    [arg(x, args[0]), arg(y, args[1]), arg(z, args[2]), Rec { o: Op { op: op::CALL, c: callee, ..base }, call: None, ..*r }]
+}
+
+/// Copies of variables that are filled with one value become fills too, and a large value that is
+/// loaded just to be stored is copied directly. Variables that this leaves without a use go away.
+fn follow_fills(b: &mut Body, names: &Names) -> bool {
+    if !b.recs.iter().any(|r| r.o.op == op::FILL || r.o.op == op::STORE && r.o.c > 64) { return false }
+    let c = count(b);
+    let target = targets(b);
+    let number = |imm: i64| Op { f: F_BIMM, imm, ..Default::default() };
+    let mut with = vec![];
+    let mut changed = false;
+    for i in 0..b.recs.len() {
+        let r = b.recs[i];
+        let o = r.o;
+        if o.op == op::FILL && o.c <= 64 {
+            // In parts, which other passes know more about.
+            let (mut at, mut recs) = (0, vec![]);
+            while at < o.c {
+                let w = [8, 4, 2, 1].into_iter().find(|w| at + w <= o.c).unwrap();
+                let imm = extend(0x0101_0101_0101_0101u64.wrapping_mul(o.imm as u64) as i64, w, true);
+                recs.push(Rec { o: Op { op: op::CONST, w: w as u8, dst: o.dst, doff: o.doff + at, imm, f: if at == 0 { o.f } else { o.f & !F_TARGET }, ..Default::default() }, ..r });
+                at += w;
+            }
+            with.push((i, recs));
+            continue;
+        }
+        let s = match o.op { op::COPY => (o.a, o.aoff), op::STORE if o.f & F_BIMM == 0 && o.cc == 0 && o.c > 64 => (o.b, o.boff), _ => continue };
+        let used = c[s.0 as usize];
+        if used.opaque > 0 || used.writes != 1 { continue }
+        let w = used.writer as usize;
+        let p = b.recs[w].o;
+        if p.op == op::FILL && p.doff <= s.1 && s.1 + o.c <= p.doff + p.c {
+            if o.op == op::COPY {
+                b.recs[i].o = Op { op: op::FILL, dst: o.dst, doff: o.doff, c: o.c, imm: p.imm, f: o.f, ..Default::default() };
+                changed = true;
+            } else if let Some(&fill) = names.fills.iter().next() && o.imm == 0 {
+                with.push((i, call_records(&r, names.linux, fill, [o, number(p.imm), number(o.c as i64)]).to_vec()));
+            }
+        } else if p.op == op::LOAD && p.cc == 0 && o.op == op::STORE && used.reads == 1 && (p.dst, p.doff, p.c) == (s.0, s.1, o.c)
+            && (o.imm, p.imm) == (0, 0) && w < i && i - w < 16 && !target[w + 1..=i].iter().any(|t| *t)
+            // Nothing in between may write memory, or the pointer.
+            && b.recs[w + 1..i].iter().all(|r| matches!(r.o.op, op::NOP | op::DEAD) || pure(&r.o) && {
+                let (fields, n) = refs(&r.o);
+                fields[..n].iter().all(|f| f.2 == How::Read || f.2 == How::Write && get(&r.o, f.0).0 != p.a && c[get(&r.o, f.0).0 as usize].opaque == 0)
+            })
+        {
+            b.recs[w].o = Op { f: p.f & F_TARGET, ..Default::default() };
+            with.push((i, call_records(&r, names.linux, MOVE, [o, p, number(o.c as i64)]).to_vec()));
+        }
+    }
+    if with.is_empty() { return changed }
+    for (i, recs) in &mut with { recs[0].o.f |= b.recs[*i].o.f & F_TARGET }
+    if !names.linux { b.out_area = b.out_area.max(32) }
+    replace(b, with);
+    true
+}
+
+/// Large copies become calls.
 fn call_memcpy(b: &mut Body, m: &mut Module) {
     let mut with = vec![];
     for (i, r) in b.recs.iter().enumerate() {
-        if r.o.op != op::COPY || r.o.c <= 64 { continue }
         let o = r.o;
-        if (o.a, o.aoff) == (o.dst, o.doff) { with.push((i, vec![Rec { o: Op { f: o.f, ..Default::default() }, ..*r }])); continue }
-        let (to, from, len) = COPY_ARGS[m.linux as usize];
-        let memcpy = m.symbol("memcpy");
+        if !matches!(o.op, op::COPY | op::LOAD | op::STORE | op::FILL) || o.op != op::FILL && (o.c <= 64 || o.f & F_BIMM != 0 || o.op != op::COPY && o.cc != 0) { continue }
+        if o.op == op::COPY && (o.a, o.aoff) == (o.dst, o.doff) { with.push((i, vec![Rec { o: Op { f: o.f, ..Default::default() }, ..*r }])); continue }
         let base = Op { f: o.f & !F_TARGET, ..Default::default() };
         let mut recs = vec![];
-        let mut add = |o: Op| recs.push(Rec { o, ..*r });
-        let first = b.slots.len() as u32;
-        add(Op { op: op::LEA, f: o.f, dst: first, a: o.dst, aoff: o.doff, ..base });
-        add(Op { op: op::LEA, dst: first + 1, a: o.a, aoff: o.aoff, ..base });
-        add(Op { op: op::ARG, w: 8, cc: to, a: first, ..base });
-        add(Op { op: op::ARG, w: 8, cc: from, a: first + 1, ..base });
-        add(Op { op: op::ARG, w: 8, cc: len, f: base.f | F_BIMM, imm: o.c as i64, ..base });
-        add(Op { op: op::CALL, c: memcpy, ..base });
-        for _ in 0..2 { b.slots.push(Local { size: 8, log_align: 3, width: 8, scope: r.scope, ..Default::default() }) }
+        let mut pointer = |o: Op| {
+            b.slots.push(Local { size: 8, log_align: 3, width: 8, scope: r.scope, ..Default::default() });
+            let dst = b.slots.len() as u32 - 1;
+            recs.push(Rec { o: Op { dst, ..o }, ..*r });
+            Op { a: dst, ..Default::default() }
+        };
+        let lea = |s: S| Op { op: op::LEA, a: s.0, aoff: s.1, ..base };
+        // What loads and stores use as an address
+        let plus = Op { op: op::BIN, cc: bin::ADD, w: 8, f: base.f | F_BIMM, a: o.a, aoff: o.aoff, imm: o.imm, ..base };
+        let number = |imm: i64| Op { f: F_BIMM, imm, ..Default::default() };
+        let (name, x, y) = match o.op {
+            op::COPY => ("memcpy", pointer(lea((o.dst, o.doff))), pointer(lea((o.a, o.aoff)))),
+            op::LOAD => ("memcpy", pointer(lea((o.dst, o.doff))), pointer(plus)),
+            op::STORE => ("memcpy", pointer(plus), pointer(lea((o.b, o.boff)))),
+            _ => ("memset", pointer(lea((o.dst, o.doff))), number(o.imm)),
+        };
+        recs.extend(call_records(r, m.linux, m.symbol(name), [x, y, number(o.c as i64)]));
+        recs[0].o.f |= o.f & F_TARGET;
         b.out_area = b.out_area.max(if m.linux { 0 } else { 32 });
         with.push((i, recs));
     }
@@ -830,11 +943,11 @@ fn call_memcpy(b: &mut Body, m: &mut Module) {
 }
 
 /// Calls of memcpy and memmove for a few bytes: loads all of them, then stores them.
-fn open_copies(b: &mut Body, copies: &FxHashSet<u32>) -> bool {
+fn open_copies(b: &mut Body, names: &Names) -> bool {
     let mut changed = false;
     for k in 3..b.recs.len() {
         let r = b.recs[k];
-        let Some((to, from, n)) = memcpy_args(b, k, copies) else { continue };
+        let Some((to, from, n)) = memcpy_args(b, k, names) else { continue };
         if n > 64 { continue }
         let base = r.o.f & (F_RSP | F_RBX | F_MEM);
         let nop = Op { f: base, ..Default::default() };

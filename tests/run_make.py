@@ -1,6 +1,6 @@
-"""Runs rust-lang/rust's tests/run-make with the GPU backend.
+"""Runs rust-lang/rust's tests/run-make, or run-make-cargo and build-std, with the GPU backend.
 
-Usage: python tests/run_make.py [--jobs N] [filter...]
+Usage: python tests/run_make.py [--cargo] [--jobs N] [filter...]
 Fetch the tests first with scripts/fetch-rust-tests.sh.
 
 Each test is a program, rmake.rs, that calls rustc, linkers and so on, and checks what they do. A test
@@ -10,7 +10,7 @@ import argparse, collections, concurrent.futures as cf, os, re, shutil, subproce
 import ui
 
 RUST = ui.ROOT / ".toolchain/rust"
-TESTS = RUST / "tests/run-make"
+SUITES = ["run-make"]
 WORK = ui.ROOT / "target/run-make"
 EXE = ".exe" if os.name == "nt" else ""
 PATH = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
@@ -28,6 +28,18 @@ NOT_APPLICABLE = {
     "does not use LLVM, so `--emit=": "asks for LLVM IR or bitcode",
     "only generates code for x86_64": "generates code for another target",
 }
+
+# Cargo does not know which backend a test wants, so it calls rustc through this program.
+WRAPPER = """fn main() {
+    let mut args = std::env::args_os().skip(1);
+    let backend = std::env::var("RUSTC_CODEGEN_BACKEND").unwrap();
+    std::fs::write(std::env::var_os("WRAPPER_USED").unwrap(), "").unwrap();
+    let status = std::process::Command::new(args.next().unwrap()).arg(format!("-Zcodegen-backend={backend}")).args(args).status();
+    std::process::exit(status.unwrap().code().unwrap_or(101))
+}
+"""
+# Targets that the backend generates code for. Tests that go through all targets get these.
+ONLY_OURS = ("if tier == 1 {", 'if tier == 1 && matches!(&*target, "x86_64-pc-windows-msvc" | "x86_64-unknown-linux-gnu") {')
 
 
 def command(*args):
@@ -84,6 +96,7 @@ def prepare():
         PYTHON=sys.executable,
         SOURCE_ROOT=str(RUST),
         BUILD_ROOT=str(WORK),
+        CARGO=f"{sysroot}/bin/cargo{EXE}",
         RUSTC=RUSTC,
         RUSTDOC=f"{sysroot}/bin/rustdoc{EXE}",
         LLVM_COMPONENTS="x86",
@@ -93,25 +106,39 @@ def prepare():
         __BOOTSTRAP_JOBS="2",
     )
     ENV[PATH] = os.pathsep.join(filter(None, [libs, ENV.get(PATH)]))
+    if SUITES != ["run-make"]:
+        (WORK / "wrapper.rs").write_text(WRAPPER)
+        command(RUSTC, WORK / "wrapper.rs", "-o", WORK / f"wrapper{EXE}")
 
 
 def attempt(src, work, backend):
     shutil.rmtree(work / "out", ignore_errors=True)
     shutil.copytree(src, work / "out", ignore=shutil.ignore_patterns("rmake.rs"))
     env = dict(ENV, RUSTC_CODEGEN_BACKEND=str(ui.DLL)) if backend else ENV
-    code, out, err = ui.run([work / f"rmake{EXE}"], env, work / "out", 300)
+    used = work / "wrapper-used"
+    if backend and SUITES != ["run-make"]:
+        used.unlink(missing_ok=True)
+        env.update(RUSTC_WRAPPER=str(WORK / f"wrapper{EXE}"), WRAPPER_USED=str(used))
+    code, out, err = ui.run([work / f"rmake{EXE}"], env, work / "out", 300 if SUITES == ["run-make"] else 1500)
+    if code == 0 and "RUSTC_WRAPPER" in env and not used.exists():
+        return 1, "error: Cargo did not use the backend"
     return code, out + err
 
 
 def one(src):
-    name = src.relative_to(TESTS).as_posix()
+    name = src.relative_to(RUST / "tests").as_posix().removeprefix("run-make/")
     d = ui.directives(src / "rmake.rs")
     if s := EXCLUDED.get(name) or ui.skip_reason(name, d):
         return name, "skipped", s, ""
     work = WORK / "t" / name
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
-    cmd = [RUSTC, src / "rmake.rs", "-o", work / f"rmake{EXE}", "--edition=2024", "-Cprefer-dynamic", f"@{ARGS}"]
+    program = src / "rmake.rs"
+    text = program.read_text(encoding="utf-8")
+    if ONLY_OURS[0] in text:
+        program = work / "rmake.rs"
+        program.write_text(text.replace(*ONLY_OURS), encoding="utf-8")
+    cmd = [RUSTC, program, "-o", work / f"rmake{EXE}", "--edition=2024", "-Cprefer-dynamic", f"@{ARGS}"]
     code, _, err = ui.run(cmd, ENV, work, 300)
     if code != 0:
         return name, "no baseline", "rmake.rs does not build", err
@@ -144,11 +171,14 @@ def summary(log):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--jobs", type=int, default=6)
+    ap.add_argument("--cargo", action="store_true", help="the tests that run Cargo, often to build the standard library")
     ap.add_argument("filter", nargs="*")
     a = ap.parse_args()
+    if a.cargo:
+        SUITES[:] = ["run-make-cargo", "build-std"]
     WORK.mkdir(parents=True, exist_ok=True)
     prepare()
-    tests = sorted(p.parent for p in TESTS.rglob("rmake.rs"))
+    tests = sorted(p.parent for s in SUITES for p in (RUST / "tests" / s).rglob("rmake.rs"))
     tests = [t for t in tests if not a.filter or any(f in t.as_posix() for f in a.filter)]
     with cf.ThreadPoolExecutor(a.jobs) as pool:
         results = list(pool.map(one, tests))

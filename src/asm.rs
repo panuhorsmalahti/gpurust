@@ -43,7 +43,7 @@ pub enum AsmOperand {
 /// Symbols are written as `\x01name\x02` until the whole unit is known: only then is it clear
 /// whether they are private to the main object file.
 pub fn symbol_ref(name: &str) -> String {
-    format!("\u{1}{name}\u{2}")
+    format!("\u{1}{}\u{2}", name.strip_prefix('\x01').unwrap_or(name))
 }
 
 /// Picks a register for every register operand.

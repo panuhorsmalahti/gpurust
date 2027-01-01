@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
   push:
     branches: [master]
-    paths: [tests/ui.py, tests/incremental.py, tests/run_make.py, tests/debuginfo.py, tests/codegen_units.py, src/debug.rs, src/dwarf.rs, src/codeview.rs, src/types.rs, tests/cdb.cpp, .github/workflows/ui.yml, scripts/fetch-rust-tests.sh]
+    paths: [tests/ui.py, tests/incremental.py, tests/run_make.py, tests/debuginfo.py, tests/codegen_units.py, src/opt.rs, src/debug.rs, src/dwarf.rs, src/codeview.rs, src/types.rs, tests/cdb.cpp, .github/workflows/ui.yml, scripts/fetch-rust-tests.sh]
 permissions:
   contents: read
 concurrency:
@@ -39,7 +39,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [incremental.py, run_make.py, debuginfo.py, codegen_units.py, ui.py --suite ui-fulldeps]
+        suite: [incremental.py, run_make.py, run_make.py --cargo, debuginfo.py, codegen_units.py, ui.py --suite ui-fulldeps]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:

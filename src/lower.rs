@@ -17,6 +17,7 @@ use rustc_middle::ty::layout::{
 use rustc_middle::ty::{
     self, ExistentialTraitRef, FloatTy, Instance, InstanceKind, ShimKind, Ty, TyCtxt, TypeFoldable,
 };
+use rustc_codegen_ssa::base::is_call_from_compiler_builtins_to_upstream_monomorphization as unlinkable;
 use rustc_codegen_ssa::common::windows_calling_convention_name;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
@@ -175,6 +176,8 @@ impl<'tcx> ModCx<'tcx> {
     }
 
     pub fn sym(&mut self, name: &str) -> u32 {
+        // Tells LLVM not to change the name.
+        let name = name.strip_prefix('\x01').unwrap_or(name);
         if let Some(&s) = self.names.get(name) {
             return s;
         }
@@ -2206,6 +2209,10 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 _ => {}
             }
         }
+        // `compiler_builtins` must not refer to `core`.
+        if target.is_none() && instance.is_some_and(|i| unlinkable(self.tcx, i)) {
+            return self.trap();
+        }
         let extra = &args[sig.inputs().skip_binder().len()..];
         let extra = self.tcx.mk_type_list_from_iter(
             extra.iter().map(|a| self.mono(a.node.ty(self.mir, self.tcx))));
@@ -2290,8 +2297,11 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
 
     /// Calls a panic lang item whose arguments are all scalars.
     fn panic(&mut self, item: LangItem, args: &[S], loc: Option<SourceInfo>) {
-        let def = self.tcx.require_lang_item(item, self.span);
-        let sym = self.r.cx.instance_sym(Instance::mono(self.tcx, def));
+        let inst = Instance::mono(self.tcx, self.tcx.require_lang_item(item, self.span));
+        if unlinkable(self.tcx, inst) {
+            return self.trap();
+        }
+        let sym = self.r.cx.instance_sym(inst);
         let mut a = args.to_vec();
         if let Some(si) = loc {
             let l = self.caller_location(si);
