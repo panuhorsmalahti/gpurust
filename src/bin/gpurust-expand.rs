@@ -88,7 +88,7 @@ fn main() {
     if all_rounds {
         let root = list.remove(0);
         let set = cfg_set(std::env::var("CFG").unwrap_or_default().lines());
-        rounds(&String::from_utf8_lossy(&trace), World::new(&list, cpu, &set), &Source { name: root.file_stem().unwrap().to_string_lossy().into(), root, edition, set })
+        rounds(&String::from_utf8_lossy(&trace), World::new(&list, cpu, &set), &Source { file: String::new(), name: root.file_stem().unwrap().to_string_lossy().into(), root, edition, set })
     }
     let mut texts: Vec<String> = list.iter().filter_map(|p| read(p)).collect();
     let first = texts.len();

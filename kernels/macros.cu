@@ -43,12 +43,12 @@ extern "C" __global__ void r_macros(const u8* s, const Word* w, u32 n, const u32
     out[at[i]] = r.macro(i);
 }
 extern "C" __global__ void r_find(const u8* s, const Word* w, u32 n, const u32* depth, u32 from, const Crate* crates, u32 crate_count, const Macro* macros, u32 count,
-                                  u32* rules, u32* is) {
+                                  const u32* known, u32* rules, u32* is) {
     const u32 i = self();
     if (i >= n) return;
     Rounds r; r.w = w; r.n = n; r.s = s; r.crates = crates; r.crate_count = crate_count;
     const u32 k = !depth[i] && i >= from ? r.call(i) : NONE;
-    rules[i] = k != NONE ? r.find(i, k, macros, count) : NONE;
+    rules[i] = k == NONE ? NONE : known ? known[i] : r.find(i, k, macros, count);
     is[i] = rules[i] != NONE;
 }
 extern "C" __global__ void r_calls(const Word* w, const u32* rules, u32 n, const u32* at, const Crate* crates, u32 crate_count, Call* calls) {

@@ -6,11 +6,46 @@
 struct Query { u64 name; u32 module, pad; };
 struct Input { const u8* s; const Word* w; const Crate* crates; const u32* crate_root; const Macro* macros; Names t; u32 n, crate_count, macro_count, pad; };
 
+// Items in bodies, see cpu_all_items. mark: what starts at each word. body: whether the brackets there are those of a module, trait or impl
+enum Mark : u32 { NOTHING, IN_MODULE, IN_BODY, BLOCK };
+extern "C" __global__ void n_steps(const u8* s, const Word* w, u32 n, u32* depth) {
+    const u32 i = self();
+    if (i >= n) return;
+    Rounds r; r.w = w; r.n = n; r.s = s;
+    depth[i] = r.step(i);
+}
+extern "C" __global__ void n_in_modules(const Item* items, u32 n, u32* mark, u32* body) {
+    const u32 i = self();
+    if (i >= n) return;
+    mark[items[i].start] = IN_MODULE;
+    if (holds_items(items[i])) body[items[i].body] = 1;
+}
+static __device__ Finder finder(const u8* s, const Word* w, u32 n) { Finder f; f.w = w; f.n = n; f.s = s; return f; }
+extern "C" __global__ void n_in_bodies(const u8* s, const Word* w, u32 n, u32 from, const u32* depth, u32* mark, u32* body) {
+    const u32 i = self();
+    Item it;
+    if (i >= n || i < from || depth[i] || mark[i] || !finder(s, w, n).starts_item(i, it)) return;
+    mark[i] = IN_BODY;
+    if (holds_items(it)) body[it.body] = 1;
+}
+extern "C" __global__ void n_blocks(const u8* s, const Word* w, u32 n, const u32* body, u32* mark) {
+    const u32 i = self();
+    const u32 b = i < n && mark[i] == IN_BODY ? finder(s, w, n).braces(i) : NONE;
+    if (b != NONE && !body[b] && !mark[b]) mark[b] = BLOCK;
+}
+extern "C" __global__ void n_is_item(const u32* mark, u32 n, u32* is) { const u32 i = self(); if (i < n) is[i] = mark[i] != NOTHING; }
+// at: the prefix sum of `is`
+extern "C" __global__ void n_items(const u8* s, const Word* w, u32 n, const u32* mark, const u32* at, Item* items) {
+    const u32 i = self();
+    if (i >= n || !mark[i]) return;
+    if (mark[i] == BLOCK) items[at[i]] = finder(s, w, n).block(i); else finder(s, w, n).item(i, items[at[i]]);
+}
+
 // Items are in order, and each is completely inside of another one or after it. So the one around an item is the last one
 // before it that ends later. A tree with the largest end of 16, 256 and so on finds it.
 extern "C" __global__ void n_ends(const Item* items, u32 n, u32* end) {
     const u32 i = self();
-    if (i < n) end[i] = items[i].body != NONE && items[i].kind != I_FN ? items[i].last + 1 : 0;
+    if (i < n) end[i] = holds_items(items[i]) ? items[i].last + 1 : 0;
 }
 extern "C" __global__ void n_largest(const u32* below, u32 n, u32* level) {
     const u32 i = self();
@@ -38,21 +73,11 @@ extern "C" __global__ void n_around(const Item* items, u32 n, const u32* level, 
     around[i] = k;
 }
 
-static __device__ bool is_scope(u32 kind) { return kind == I_MOD || kind == I_ENUM || kind == I_TRAIT; }
-// The closest item around i that is a module, enum or trait. NONE if there is none, and then the names are in the root, or inside of an impl
-static __device__ u32 scope_around(const Item* items, const u32* around, u32 i, bool& in_impl) {
-    in_impl = false;
-    for (u32 k = around[i]; k != NONE; k = around[k]) {
-        if (is_scope(items[k].kind)) return k;
-        if (items[k].kind == I_IMPL) { in_impl = true; return NONE; }
-    }
-    return NONE;
-}
 extern "C" __global__ void n_is_scope(const Item* items, u32 n, const u32* around, u32* is) {
     const u32 i = self();
     if (i >= n || !is_scope(items[i].kind)) return;
     bool in_impl;
-    scope_around(items, around, i, in_impl);
+    Around{items, around, n, nullptr, 0}.scope(i, in_impl);
     is[i] = !in_impl;
 }
 // at: the prefix sum of `is`
@@ -60,14 +85,15 @@ extern "C" __global__ void n_scopes(const Item* items, u32 n, const u32* around,
                                     Scope* scopes, u32* module_of, u32* item_scope, u32* own_scope) {
     const u32 i = self();
     if (i >= n) return;
+    const Around a = {items, around, n, at, root};
     bool in_impl;
-    const u32 k = scope_around(items, around, i, in_impl), m = in_impl ? NONE : k == NONE ? root : root + 1 + at[k];
+    const u32 k = a.scope(i, in_impl), m = in_impl ? NONE : a.number(k);
     item_scope[i] = m;
     own_scope[i] = NONE;
     if (at[i] == at[i + 1]) return;
-    const u32 own = own_scope[i] = root + 1 + at[i];
-    scopes[own] = {m, items[i].kind == I_MOD ? own : m, foreign + 2 * items[i].name, PUBLIC};
-    module_of[foreign + items[i].name] = own;
+    const u32 own = own_scope[i] = a.number(i);
+    scopes[own] = a.make(i, m, foreign);
+    if (items[i].name != NONE) module_of[foreign + items[i].name] = own;
 }
 
 static __device__ Collector collector(const u8* s, const Word* w, u32 n, const Crate* crates, u32 crate_count, const Scope* scopes, u32 root, u32 foreign) {
@@ -80,8 +106,7 @@ extern "C" __global__ void n_visible(const u8* s, const Word* w, u32 n, const Cr
                                      const Item* items, u32 count, const u32* item_scope, const u32* own_scope) {
     const u32 i = self();
     if (i >= count || own_scope[i] == NONE) return;
-    u32 k = items[i].start;
-    scopes[own_scope[i]].vis = collector(s, w, n, crates, crate_count, scopes, root, foreign).visibility(k, item_scope[i], item_scope[i]);
+    if (items[i].kind != I_BLOCK) scopes[own_scope[i]].vis = collector(s, w, n, crates, crate_count, scopes, root, foreign).scope_vis(items[i], item_scope[i], own_scope[i]);
 }
 // Runs twice: to count, where entries is null, and to write.
 extern "C" __global__ void n_collect(const u8* s, const Word* w, u32 n, const Crate* crates, u32 crate_count, const Scope* scopes, u32 root, u32 foreign,
@@ -101,11 +126,11 @@ extern "C" __global__ void n_lists(const Input* in, u32* head, u32* next, u32* g
     const Entry& x = t.entries[e];
     next[e] = atomicExch(x.kind == E_GLOB ? &globs[x.module] : &head[bucket(x.module, x.name, t.buckets)], e);
 }
-extern "C" __global__ void n_definitions(const u8* s, const Word* w, u32 n, u32* is) {
+extern "C" __global__ void n_definitions(const u8* s, const Word* w, u32 n, const u32* depth, u32* is) {
     const u32 i = self();
     if (i >= n) return;
     Rounds r; r.w = w; r.n = n; r.s = s;
-    is[i] = r.definition(i);
+    is[i] = !depth[i] && r.definition(i);
 }
 extern "C" __global__ void n_macros(const u8* s, const Word* w, u32 n, const u32* at, Macro* out) {
     const u32 i = self();
@@ -142,5 +167,15 @@ extern "C" __global__ void n_answer(const Input* in, const Meaning* known, const
         all |= two << k;
     }
     several[q] = all;
+    if (r.left) *left = 1;
+}
+// The rules of the macro for every word where a call starts, or NONE
+extern "C" __global__ void n_calls(const Input* in, const Meaning* known, const u32* depth, u32 from, const Item* items, const u32* around, u32 count, const u32* at, u32 root,
+                                   u32* rules, u32* left) {
+    const u32 i = self();
+    if (i >= in->n) return;
+    Resolver r = resolver(*in, known);
+    const u32 k = !depth[i] && i >= from ? r.call(i) : NONE;
+    rules[i] = k != NONE ? r.rules(i, k, Around{items, around, count, at, root}.scope_at(i)) : NONE;
     if (r.left) *left = 1;
 }

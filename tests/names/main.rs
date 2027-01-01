@@ -83,3 +83,42 @@ use foreign as f2;
 const _: () = { mod in_body { pub fn no() {} } };
 use r#spaces as r#fn; use spaces::r#name as raw;
 fn main() { use spaces::*; }
+
+// Macros that are found through paths and imports, also in bodies, where items can be too
+mod macros {
+    macro_rules! local { () => { pub fn from_local() {} }; }
+    pub(crate) use local;
+    pub(crate) use local as renamed;
+    pub mod inner { pub(crate) use super::renamed as twice; pub use names_dep::dep_items as dep; }
+    macro_rules! makes_import { ($n:ident) => { pub(crate) use names_dep::dep_items as $n; }; }
+    pub(crate) use makes_import;
+}
+mod calls { crate::macros::renamed!(); }
+mod calls2 { use super::macros::inner::*; twice!(); dep!(in_calls2); }
+mod calls3 { names_dep::dep_items!(path); ::names_dep::dep_items!(path2); super::macros::inner::dep! { path3 } }
+mod calls4 { late_name!(after); crate::macros::makes_import!(late_name); }
+mod calls5 { use names_dep::other_items as dep_items; dep_items!(not_dep_items); names_dep::inner_macros!(two); }
+mod calls6 { me::with_rules2!(x); use me::with_rules2 as w; w!(y); mod deep { use super::*; w!(z); } }
+pub(crate) macro with_rules2($n:ident) { pub fn $n() {} }
+mod std_names { use std::println as say; use std::vec; pub fn f() { say!("{}", vec![1].len()); std::print!(""); core::assert!(true); } }
+fn bodies(x: u8) {
+    use names_dep::dep_items as things;
+    things!(in_body);
+    in_body();
+    fn first() { enum Inside { A, B } use Inside::*; let _ = (A, B); }
+    if x > 1 {
+        use names_dep::chain as things;
+        things!(hidden);
+        struct Hidden(u8);
+        impl Hidden { const C: u8 = { const D: u8 = 2; D }; fn m(&self) { mod in_method { pub fn x() {} } in_method::x() } }
+        hidden_chained();
+    }
+    let _ = || { #[allow(dead_code)] static S: u8 = 1; trait T { fn t() { struct U; } } S };
+    #[macro_export] macro_rules! from_body { () => {}; }
+}
+
+// Modules do not see the names of those around them, unlike blocks. These do not see those of a trait.
+mod around { pub mod core { pub struct Hidden; } mod inside { use core::mem::swap as from_core; } use self::core::Hidden; }
+trait WithNames { type macros; fn f() { use macros::inner::dep as in_trait; in_trait!(made_in_trait); made_in_trait() } }
+macro_rules! after_block { ($b:block) => { fn with_block() { fn g() $b use names_dep::dep_items as after; after!(made_after); made_after() } }; }
+after_block!({ });

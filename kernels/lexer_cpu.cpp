@@ -110,8 +110,9 @@ extern "C" u32 cpu_expand(const u8* s, const Word* words, u32 n, const Call* cal
     return x.out_count;
 }
 
-// Replaces the calls from word `from` on, once. Returns the number of words after that, and the calls.
-extern "C" u32 cpu_round(const u8* s, const Word* words, u32 n, u32 from, const Crate* crates, u32 crate_count, Word* out, u32 room, Expansion* calls, u32* call_count) {
+// Replaces the calls from word `from` on, once. Returns the number of words after that, and the calls. known: the rules for each
+// word where a call starts, or null to find them by their names
+extern "C" u32 cpu_round(const u8* s, const Word* words, u32 n, u32 from, const Crate* crates, u32 crate_count, const u32* known, Word* out, u32 room, Expansion* calls, u32* call_count) {
     Rounds r;
     r.w = words; r.n = n; r.s = s; r.crates = crates; r.crate_count = crate_count;
     std::vector<Macro> macros;
@@ -124,7 +125,7 @@ extern "C" u32 cpu_round(const u8* s, const Word* words, u32 n, u32 from, const 
     for (u32 i = 0; i < n; i++) {
         const u32 k = !depth && i >= from ? r.call(i) : NONE;
         if (k != NONE) {
-            const u32 rules = r.find(i, k, macros.data(), (u32)macros.size());
+            const u32 rules = known ? known[i] : r.find(i, k, macros.data(), (u32)macros.size());
             if (rules != NONE) list.push_back({i, k + 2, rules, X_GOOD, 0});
         }
         depth += r.step(i);
@@ -187,29 +188,56 @@ extern "C" u32 cpu_cfg(const u8* s, const Word* words, u32 n, u32 from, const u8
 }
 
 // --- names ---
+// Adds the items in bodies to those in modules, and the blocks with such items. Returns how many there are then.
+extern "C" u32 cpu_all_items(const u8* s, const Word* words, u32 n, u32 from, const Item* items, u32 count, Item* out) {
+    Finder f;
+    f.w = words; f.n = n; f.s = s;
+    enum : u8 { NOTHING, IN_MODULE, IN_BODY, BLOCK };
+    std::vector<u8> mark(n + 1), body(n + 1);
+    for (u32 i = 0; i < count; i++) { mark[items[i].start] = IN_MODULE; if (holds_items(items[i])) body[items[i].body] = 1; }
+    u32 depth = 0;
+    for (u32 i = 0; i < n; i++) {
+        Item it;
+        if (!depth && i >= from && !mark[i] && f.starts_item(i, it)) { mark[i] = IN_BODY; if (holds_items(it)) body[it.body] = 1; }
+        depth += f.step(i);
+    }
+    for (u32 i = from; i < n; i++) {
+        const u32 b = mark[i] == IN_BODY ? f.braces(i) : NONE;
+        if (b != NONE && !body[b] && !mark[b]) mark[b] = BLOCK;
+    }
+    count = 0;
+    for (u32 i = from; i < n; i++) if (mark[i]) { if (mark[i] == BLOCK) out[count++] = f.block(i); else f.item(i, out[count++]); }
+    return count;
+}
 // items: of this crate, in order. scopes: those of other crates, the root of this one, and room for each item that is one.
 // module_of: for things of other crates, and then room for each word. Returns how many entries there are.
 extern "C" u32 cpu_scopes(const u8* s, const Word* words, u32 n, const Item* items, u32 count, const Crate* crates, u32 crate_count, u32 foreign, u32 root,
-                          Scope* scopes, u32* module_of, u32* item_scope, u32* own_scope, Entry* entries, u32* before, u32 room) {
+                          Scope* scopes, u32* module_of, u32* around, u32* scope_at, u32* item_scope, u32* own_scope, Entry* entries, u32* before, u32 room) {
     std::vector<u32> open; // items around this one
-    u32 next = root + 1;
+    const Around a = {items, around, count, scope_at, root};
+    scope_at[0] = 0;
     for (u32 i = 0; i < count; i++) {
         while (!open.empty() && items[open.back()].last < items[i].start) open.pop_back();
-        const u32 outer = open.empty() ? NONE : open.back(), kind = items[i].kind;
-        u32 m = outer == NONE ? root : own_scope[outer] != NONE ? own_scope[outer] : items[outer].kind == I_IMPL ? NONE : item_scope[outer];
-        item_scope[i] = m;
+        around[i] = open.empty() ? NONE : open.back();
+        bool in_impl;
+        a.scope(i, in_impl);
+        scope_at[i + 1] = scope_at[i] + (is_scope(items[i].kind) && !in_impl);
+        if (holds_items(items[i])) open.push_back(i);
+    }
+    for (u32 i = 0; i < count; i++) {
+        bool in_impl;
+        const u32 k = a.scope(i, in_impl);
+        item_scope[i] = in_impl ? NONE : a.number(k);
         own_scope[i] = NONE;
-        if (m != NONE && (kind == I_MOD || kind == I_ENUM || kind == I_TRAIT)) {
-            scopes[next] = {m, kind == I_MOD ? next : m, foreign + 2 * items[i].name, PUBLIC};
-            module_of[foreign + items[i].name] = next;
-            own_scope[i] = next++;
-        }
-        if (items[i].body != NONE && kind != I_FN) open.push_back(i);
+        if (scope_at[i] == scope_at[i + 1]) continue;
+        const u32 own = own_scope[i] = a.number(i);
+        scopes[own] = a.make(i, item_scope[i], foreign);
+        if (items[i].name != NONE) module_of[foreign + items[i].name] = own;
     }
     Collector c;
     c.w = words; c.n = n; c.s = s; c.crates = crates; c.crate_count = crate_count;
     c.scopes = scopes; c.root = root; c.foreign = foreign; c.entries = nullptr; c.before = nullptr; c.left = false; c.count = 0;
-    for (u32 i = 0; i < count; i++) if (own_scope[i] != NONE) { u32 k = items[i].start; scopes[own_scope[i]].vis = c.visibility(k, item_scope[i], item_scope[i]); }
+    for (u32 i = 0; i < count; i++) if (own_scope[i] != NONE) scopes[own_scope[i]].vis = c.scope_vis(items[i], item_scope[i], own_scope[i]);
     for (u32 i = 0; i < count; i++) if (item_scope[i] != NONE) c.collect(items[i], item_scope[i], own_scope[i]);
     if (c.left) return NONE;
     if (c.count > room) return c.count;
@@ -227,13 +255,15 @@ extern "C" void cpu_lists(Names* t, u32* head, u32* next, u32* globs) {
     }
 }
 struct Query { u64 name; u32 module, pad; };
-// Returns the number of rounds, or 0 if this is for rustc. meanings: of each entry. Then answers the questions.
+// Returns the number of rounds, or 0 if this is for rustc. meanings: of each entry. Then answers the questions, and finds the rules
+// of the macro for each word from `from` on where a call starts that does not wait for others.
 extern "C" u32 cpu_resolve(const u8* s, const Word* words, u32 n, const Crate* crates, u32 crate_count, const u32* crate_root, const Names* t, const u32* before,
-                           Meaning* meanings, const Query* queries, u32 query_count, Meaning* answers, u32* several) {
+                           Meaning* meanings, const Query* queries, u32 query_count, Meaning* answers, u32* several, const Around* around, u32 from, u32* rules) {
     Resolver r;
     r.w = words; r.n = n; r.s = s; r.crates = crates; r.crate_count = crate_count; r.t = *t; r.crate_root = crate_root; r.left = false;
     std::vector<Macro> macros;
-    for (u32 i = 0; i < n; i++) if (r.definition(i)) macros.push_back(r.macro(i));
+    u32 depth = 0;
+    for (u32 i = 0; i < n; i++) { if (!depth && r.definition(i)) macros.push_back(r.macro(i)); depth += r.step(i); }
     r.macros = macros.data(); r.macro_count = (u32)macros.size();
     std::vector<Meaning> now(t->count, Meaning{{NONE, NONE, NONE}, {NONE, NONE, NONE}}), then = now;
     u32 rounds = 0;
@@ -254,6 +284,11 @@ extern "C" u32 cpu_resolve(const u8* s, const Word* words, u32 n, const Crate* c
             answers[q].res[k] = h.res; answers[q].vis[k] = h.vis;
             several[q] |= two << k;
         }
+    }
+    for (u32 i = 0; i < n; i++) {
+        const u32 k = !depth && i >= from ? r.call(i) : NONE;
+        rules[i] = k != NONE ? r.rules(i, k, around->scope_at(i)) : NONE;
+        depth += r.step(i);
     }
     return r.left ? 0 : rounds;
 }

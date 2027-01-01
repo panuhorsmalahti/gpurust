@@ -30,6 +30,7 @@ struct Names {
     module_of: *const u32,
     foreign: u32,
     places: Places,
+    macro_word: *const u32,
 }
 /// The modules that have a meaning of their own, see `Names` in `kernels/resolve.h`
 #[repr(C)]
@@ -38,12 +39,16 @@ pub struct Places { pub root: u32, pub all_crates: u32, pub extern_prelude: u32,
 
 unsafe extern "C" {
     fn cpu_items(words: *const Word, n: u32, items: *mut Item) -> u32;
+    fn cpu_all_items(s: *const u8, words: *const Word, n: u32, from: u32, items: *const Item, count: u32, out: *mut Item) -> u32;
     fn cpu_scopes(s: *const u8, words: *const Word, n: u32, items: *const Item, count: u32, crates: *const Crate, crate_count: u32, foreign: u32, root: u32,
-        scopes: *mut Scope, module_of: *mut u32, item_scope: *mut u32, own_scope: *mut u32, entries: *mut Entry, before: *mut u32, room: u32) -> u32;
+        scopes: *mut Scope, module_of: *mut u32, around: *mut u32, scope_at: *mut u32, item_scope: *mut u32, own_scope: *mut u32, entries: *mut Entry, before: *mut u32, room: u32) -> u32;
     fn cpu_lists(t: *const Names, head: *mut u32, next: *mut u32, globs: *mut u32);
     fn cpu_resolve(s: *const u8, words: *const Word, n: u32, crates: *const Crate, crate_count: u32, crate_root: *const u32, t: *const Names, before: *const u32,
-        meanings: *mut Meaning, queries: *const Query, query_count: u32, answers: *mut Meaning, several: *mut u32) -> u32;
+        meanings: *mut Meaning, queries: *const Query, query_count: u32, answers: *mut Meaning, several: *mut u32, around: *const Around, from: u32, rules: *mut u32) -> u32;
 }
+
+#[repr(C)]
+struct Around { items: *const Item, around: *const u32, count: u32, at: *const u32, root: u32 }
 
 /// As in `kernels/resolve.h`
 pub fn name_hash(name: &str) -> u64 {
@@ -52,12 +57,15 @@ pub fn name_hash(name: &str) -> u64 {
 }
 
 /// What other crates have: modules, their names, and which module each thing is, or NONE. The last thing is the root of this crate.
-#[derive(Default)]
-pub struct Foreign { pub scopes: Vec<Scope>, pub entries: Vec<Entry>, pub module_of: Vec<u32>, pub crate_root: Vec<u32>, pub places: Places }
+/// macro_word: for things that are macros, the word of their name in front of the rules, or NONE. Module 3 is `MACRO_PRELUDE`.
+#[derive(Clone, Default)]
+pub struct Foreign { pub scopes: Vec<Scope>, pub entries: Vec<Entry>, pub module_of: Vec<u32>, pub crate_root: Vec<u32>, pub places: Places, pub macro_word: Vec<u32> }
 
 #[derive(PartialEq)]
 /// The names of a crate. The entries of other crates come first, like their scopes.
+/// rules: for every word where a macro call starts that can be expanded, the rules of the macro.
 pub struct Resolved {
+    pub rules: Vec<u32>,
     pub items: Vec<Item>, pub item_scope: Vec<u32>, pub own_scope: Vec<u32>,
     pub scopes: Vec<Scope>, modules: std::collections::HashMap<u32, u32>, pub entries: Vec<Entry>, pub meanings: Vec<Meaning>,
     pub answers: Vec<(Meaning, u32)>, pub rounds: u32,
@@ -80,6 +88,11 @@ pub fn resolve_cpu(text: &Text, words: &[Word], from: usize, crates: &[Crate], f
     let count = unsafe { cpu_items(words.as_ptr(), n, items.as_mut_ptr()) } as usize;
     items.truncate(count);
     items.retain(|i| i.start as usize >= from);
+    let mut all = vec![Item::default(); words.len() + 1];
+    let count = unsafe { cpu_all_items(text.bytes.as_ptr(), words.as_ptr(), n, from as u32, items.as_ptr(), items.len() as u32, all.as_mut_ptr()) } as usize;
+    all.truncate(count);
+    let items = all;
+    let (mut around, mut scope_at) = (vec![NONE; items.len()], vec![0; items.len() + 1]);
     let (mut scopes, mut module_of) = (foreign.scopes.clone(), foreign.module_of.clone());
     let (things, root) = (module_of.len() as u32, scopes.len() as u32);
     module_of[things as usize - 1] = root;
@@ -92,7 +105,7 @@ pub fn resolve_cpu(text: &Text, words: &[Word], from: usize, crates: &[Crate], f
         let (c, k) = (crates.as_ptr(), crates.len() as u32);
         let count = unsafe {
             cpu_scopes(text.bytes.as_ptr(), words.as_ptr(), n, items.as_ptr(), items.len() as u32, c, k, things, root, scopes.as_mut_ptr(), module_of.as_mut_ptr(),
-                item_scope.as_mut_ptr(), own_scope.as_mut_ptr(), entries.as_mut_ptr(), before.as_mut_ptr(), entries.len() as u32)
+                around.as_mut_ptr(), scope_at.as_mut_ptr(), item_scope.as_mut_ptr(), own_scope.as_mut_ptr(), entries.as_mut_ptr(), before.as_mut_ptr(), entries.len() as u32)
         };
         if count == NONE { return None }
         if count as usize <= entries.len() { entries.truncate(count as usize); break }
@@ -103,25 +116,29 @@ pub fn resolve_cpu(text: &Text, words: &[Word], from: usize, crates: &[Crate], f
     let buckets = (2 * entries.len()).next_power_of_two() as u32;
     let (mut head, mut next, mut globs) = (vec![NONE; buckets as usize], vec![NONE; entries.len()], vec![NONE; scopes.len()]);
     let names = Names { scopes: scopes.as_ptr(), scope_count: scopes.len() as u32, entries: entries.as_ptr(), count: entries.len() as u32, head: head.as_ptr(), next: next.as_ptr(), buckets,
-        globs: globs.as_ptr(), module_of: module_of.as_ptr(), foreign: things, places: Places { root, ..foreign.places } };
+        globs: globs.as_ptr(), module_of: module_of.as_ptr(), foreign: things, places: Places { root, ..foreign.places }, macro_word: foreign.macro_word.as_ptr() };
     unsafe { cpu_lists(&names, head.as_mut_ptr(), next.as_mut_ptr(), globs.as_mut_ptr()) }
     let none = Meaning { res: [NONE; 3], vis: [NONE; 3] };
-    let modules = scopes.iter().enumerate().skip(root as usize).map(|(i, s)| (s.thing, i as u32)).collect();
-    let mut out = Resolved { modules, items, item_scope, own_scope, scopes, meanings: vec![none; entries.len()], entries, answers: vec![], rounds: 0 };
-    let run = |queries: &[Query], meanings: &mut [Meaning]| {
+    let modules = scopes.iter().enumerate().skip(root as usize).filter(|s| s.1.thing != NONE).map(|(i, s)| (s.thing, i as u32)).collect();
+    let mut out = Resolved { modules, items, item_scope, own_scope, scopes, meanings: vec![none; entries.len()], entries, answers: vec![], rounds: 0, rules: vec![NONE; words.len()] };
+    let inside = Around { items: out.items.as_ptr(), around: around.as_ptr(), count: out.items.len() as u32, at: scope_at.as_ptr(), root };
+    let run = |queries: &[Query], meanings: &mut [Meaning], rules: &mut [u32]| {
         let (mut answers, mut several) = (vec![none; queries.len()], vec![0; queries.len()]);
         let mut roots = foreign.crate_root.clone();
         roots.push(root);
         let rounds = unsafe {
             cpu_resolve(text.bytes.as_ptr(), words.as_ptr(), n, crates.as_ptr(), crates.len() as u32, roots.as_ptr(), &names, before.as_ptr(), meanings.as_mut_ptr(),
-                queries.as_ptr(), queries.len() as u32, answers.as_mut_ptr(), several.as_mut_ptr())
+                queries.as_ptr(), queries.len() as u32, answers.as_mut_ptr(), several.as_mut_ptr(), &inside, from as u32, rules.as_mut_ptr())
         };
         (rounds, answers.into_iter().zip(several).collect())
     };
-    let mut meanings = std::mem::take(&mut out.meanings);
-    run(&[], &mut meanings);
+    let (mut meanings, mut rules) = (std::mem::take(&mut out.meanings), std::mem::take(&mut out.rules));
+    let first = run(&[], &mut meanings, &mut rules);
     out.meanings = meanings.clone();
-    (out.rounds, out.answers) = run(&queries(&out), &mut meanings);
+    out.rounds = first.0;
+    out.rules = rules.clone();
+    let asked = queries(&out);
+    if !asked.is_empty() { (out.rounds, out.answers) = run(&asked, &mut meanings, &mut rules) }
     (out.rounds > 0).then_some(out)
 }
 
@@ -131,7 +148,7 @@ static NAMES: Program = Program {
     headers: &[("lexer.h", include_str!("../kernels/lexer.h")), ("items.h", include_str!("../kernels/items.h")), ("syntax.h", include_str!("../kernels/syntax.h")),
         ("macros.h", include_str!("../kernels/macros.h")), ("resolve.h", include_str!("../kernels/resolve.h")), ("chain.h", include_str!("../kernels/chain.h")), SCAN],
     kernels: &["l_exits", "l_files", "l_roots", "l_places", "l_follow", "l_entries", "l_starts", "l_list", "i_next", "i_real", "i_items",
-        "n_ends", "n_largest", "n_around", "n_is_scope", "n_scopes", "n_visible", "n_collect", "n_lists", "n_definitions", "n_macros", "n_resolve", "n_answer",
+        "n_steps", "n_in_modules", "n_in_bodies", "n_blocks", "n_is_item", "n_items", "n_ends", "n_largest", "n_around", "n_is_scope", "n_scopes", "n_visible", "n_collect", "n_lists", "n_definitions", "n_macros", "n_resolve", "n_answer", "n_calls",
         "k_scan_reduce", "k_scan_totals", "k_scan_apply"],
 };
 
@@ -161,6 +178,16 @@ impl GpuNames {
         let (list, count) = chain(g, next, n, starts, 1, n, |start| g.run("i_real", n, &[w, len, start]))?;
         let (items, k) = (g.alloc(size_of::<Item>() * count.max(1))?, count as u64);
         g.run("i_items", count, &[w, len, list, k, items])?;
+        let (depth, mark, body, is) = (g.zeros(n + 1)?, g.zeros(n + 1)?, g.zeros(n + 1)?, g.zeros(n + 1)?);
+        g.run("n_steps", n, &[s, w, len, depth])?;
+        g.scan(depth, n + 1, sum)?;
+        g.run("n_in_modules", count, &[items, k, mark, body])?;
+        g.run("n_in_bodies", n, &[s, w, len, from as u64, depth, mark, body])?;
+        g.run("n_blocks", n, &[s, w, len, body, mark])?;
+        g.run("n_is_item", n, &[mark, len, is])?;
+        let count = total(is, n)?;
+        let (items, k) = (g.alloc(size_of::<Item>() * count.max(1))?, count as u64);
+        g.run("n_items", n, &[s, w, len, mark, is, items])?;
         let (mut level, mut size) = (vec![0u32, count as u32], count as u32);
         while size > 16 { size = size.div_ceil(16); level.push(level.last().unwrap() + size) }
         let (tree, levels) = (g.alloc(4 * (*level.last().unwrap()).max(1) as usize)?, put(g, &level)?);
@@ -172,6 +199,7 @@ impl GpuNames {
         // Modules
         let is = g.zeros(count + 1)?;
         g.run("n_is_scope", count, &[items, k, around, is])?;
+        let scope_at = is;
         let (things, root) = (foreign.module_of.len(), foreign.scopes.len());
         let scope_count = root + 1 + total(is, count)?;
         let scopes = g.alloc(size_of::<Scope>() * scope_count)?;
@@ -201,9 +229,9 @@ impl GpuNames {
         g.fill(head, NONE, buckets)?;
         g.fill(globs, NONE, scope_count)?;
         let names = Names { scopes: scopes as _, scope_count: scope_count as u32, entries: entries as _, count: all as u32, head: head as _, next: next as _, buckets: buckets as u32,
-            globs: globs as _, module_of: module_of as _, foreign: things as u32, places: Places { root: root as u32, ..foreign.places } };
+            globs: globs as _, module_of: module_of as _, foreign: things as u32, places: Places { root: root as u32, ..foreign.places }, macro_word: put(g, &foreign.macro_word)? as _ };
         let is = g.zeros(n + 1)?;
-        g.run("n_definitions", n, &[s, w, len, is])?;
+        g.run("n_definitions", n, &[s, w, len, depth, is])?;
         let macro_count = total(is, n)?;
         let macros = g.alloc(24 * macro_count.max(1))?;
         g.run("n_macros", n, &[s, w, len, is, macros])?;
@@ -229,10 +257,14 @@ impl GpuNames {
         let (answers, several) = (g.alloc(size_of::<Meaning>() * asked.max(1))?, g.alloc(4 * asked.max(1))?);
         g.run("n_answer", asked, &[input, known, put(g, queries)?, asked as u64, answers, several, left])?;
         if g.download::<u32>(left, 1)?[0] != 0 { return Ok(None) }
+        let rules = g.alloc(4 * n)?;
+        g.run("n_calls", n, &[input, known, depth, from as u64, items, around, k, scope_at, root as u64, rules, left])?;
+        if g.download::<u32>(left, 1)?[0] != 0 { return Ok(None) }
         let scopes: Vec<Scope> = g.download(scopes, scope_count)?;
         Ok(Some(Resolved {
+            rules: g.download(rules, n)?,
             items: g.download(items, count)?, item_scope: g.download(item_scope, count)?, own_scope: g.download(own_scope, count)?,
-            modules: scopes.iter().enumerate().skip(root).map(|(i, s)| (s.thing, i as u32)).collect(), scopes,
+            modules: scopes.iter().enumerate().skip(root).filter(|s| s.1.thing != NONE).map(|(i, s)| (s.thing, i as u32)).collect(), scopes,
             entries: g.download(entries, all)?, meanings: g.download(known, all)?,
             answers: g.download::<Meaning>(answers, asked)?.into_iter().zip(g.download::<u32>(several, asked)?).collect(), rounds,
         }))

@@ -1,5 +1,5 @@
 //! Expands crates with everything that they need, for the tools that compare the results with rustc's.
-use crate::{lexer::*, macros::*};
+use crate::{lexer::*, macros::*, names::*};
 use std::{collections::HashMap, path::{Path, PathBuf}};
 
 pub fn find(p: &Path, list: &mut Vec<PathBuf>) {
@@ -41,13 +41,14 @@ pub fn concat(text: &Text, w: &[Word]) -> String { w.iter().filter(|w| w.code < 
 
 /// A crate to expand
 #[derive(Clone)]
-pub struct Source { pub name: String, pub root: PathBuf, pub edition: u32, pub set: Vec<u8> }
+pub struct Source { pub name: String, pub file: String, pub root: PathBuf, pub edition: u32, pub set: Vec<u8> }
 
 #[derive(Default)]
-pub struct Counts { pub files: usize, pub calls: usize, pub rounds: usize, pub left: usize }
+pub struct Counts { pub files: usize, pub calls: usize, pub rounds: usize, pub left: usize, pub by_name: usize }
 
-/// The macros of other crates, and then the crate that is expanded
-pub struct World { pub text: Text, builtin: [std::ops::Range<u32>; 2], pub words: Vec<Word>, pub crates: Vec<Crate>, gpu: Option<GpuMacros> }
+/// The macros of other crates, and then the crate that is expanded. files: what crates were compiled to, or their names. foreign: what
+/// they export. Without it, macros are only found by their names.
+pub struct World { pub text: Text, builtin: [std::ops::Range<u32>; 2], pub words: Vec<Word>, pub crates: Vec<Crate>, pub files: Vec<String>, gpu: Option<(GpuMacros, GpuNames)>, pub foreign: Option<Foreign> }
 
 impl World {
     /// library: files with macros, and crates (lib.rs) whose macros have to be expanded
@@ -63,10 +64,11 @@ impl World {
         let start = |k: usize| text.starts.get(k).copied().unwrap_or(text.bytes.len() as u32);
         let builtin = [start(first - 1)..start(first), start(texts.len() - 1)..start(texts.len())];
         let crates = [0, start(first)].map(|start| Crate { start, edition: 2024, ..Default::default() }).to_vec();
-        let mut world = World { words: words(&text), text, builtin, crates, gpu: (!cpu).then(|| GpuMacros::new().unwrap_or_else(|e| fail(e))) };
+        let mut world = World { words: words(&text), text, builtin, crates, files: vec!["core".into(), "std".into()], foreign: None,
+            gpu: (!cpu).then(|| (GpuMacros::new().unwrap_or_else(|e| fail(e)), GpuNames::new().unwrap_or_else(|e| fail(e)))) };
         for root in roots {
             let name = root.ancestors().nth(2).and_then(|p| p.file_name()).map_or(String::new(), |n| n.to_string_lossy().into());
-            world.depend(&Source { name, root: root.clone(), edition: 2024, set: set.to_vec() });
+            world.depend(&Source { file: name.clone(), name, root: root.clone(), edition: 2024, set: set.to_vec() });
         }
         world
     }
@@ -80,13 +82,14 @@ impl World {
         let (_, file) = append(&mut self.text, &read(&source.root).unwrap_or_else(|| fail(format!("{} is missing", source.root.display()))), |t| words(&Text::new(&[t])));
         self.words.extend(file.iter().map(|w| Word { partner: if w.partner == u32::MAX { w.partner } else { w.partner + from as u32 }, ..*w }));
         self.crates.push(Crate { start, edition: source.edition, name_size: source.name.len() as u32, no_std: 0 });
+        self.files.push(source.file.clone());
         let mut n = Counts { files: 1, ..Default::default() };
         let mut conditions = 0;
         while n.rounds < 128 {
             // Calls wait until all files are there.
             let (kept, unclear) = cfg_cpu(&self.text, &self.words, from as u32, &source.set);
             if let Some(g) = &self.gpu {
-                if g.cfg(&self.text, &self.words, from as u32, &source.set).unwrap_or_else(|e| fail(e)) != (kept.clone(), unclear) { fail("DIFFERENT conditions on the GPU") }
+                if g.0.cfg(&self.text, &self.words, from as u32, &source.set).unwrap_or_else(|e| fail(e)) != (kept.clone(), unclear) { fail("DIFFERENT conditions on the GPU") }
             }
             self.words = kept;
             conditions = conditions.max(unclear);
@@ -98,11 +101,20 @@ impl World {
             let loaded = modules.load(&mut self.text, &mut self.words, from, |t| words(&Text::new(&[t])));
             n.files += loaded;
             if loaded > 0 { continue }
-            let (next, calls) = round_cpu(&self.text, &self.words, from as u32, &self.crates);
+            // Calls wait as long as there are others whose macro is known, as these can make it known.
+            let known = self.foreign.as_ref().and_then(|foreign| {
+                let r = resolve_cpu(&self.text, &self.words, from, &self.crates, foreign, &mut |_| vec![]).map(|r| r.rules);
+                if let Some(g) = &self.gpu {
+                    if g.1.resolve(&self.text, &self.words, from, &self.crates, foreign, &[]).unwrap_or_else(|e| fail(e)).map(|r| r.rules) != r { fail("DIFFERENT macros of calls on the GPU") }
+                }
+                r.filter(|r| r.iter().any(|r| *r != NONE))
+            });
+            let (next, calls) = round_cpu(&self.text, &self.words, from as u32, &self.crates, known.as_deref());
             if let Some(g) = &self.gpu {
-                if g.round(&self.text, &self.words, from as u32, &self.crates).unwrap_or_else(|e| fail(e)) != (next.clone(), calls.clone()) { fail("DIFFERENT on the GPU") }
+                if g.0.round(&self.text, &self.words, from as u32, &self.crates, known.as_deref()).unwrap_or_else(|e| fail(e)) != (next.clone(), calls.clone()) { fail("DIFFERENT on the GPU") }
             }
             if calls.is_empty() { break }
+            if self.foreign.is_some() && known.is_none() { for c in &calls { n.by_name += 1; println!("found by name: {}", concat(&self.text, &self.words[c.start as usize..c.args as usize])) } }
             let mut shift = 0;
             for c in &calls {
                 let (args, last) = (c.args as usize, self.words[c.args as usize].partner as usize);
@@ -125,6 +137,24 @@ impl World {
         n.left += conditions as usize;
         modules.missing.iter().for_each(|m| println!("not found: {}", m.display()));
         (from, n)
+    }
+
+    /// The macros of all crates so far: the word of their name, by crate and name
+    pub fn macros(&self) -> HashMap<(u32, String), u32> {
+        let text = |k: usize| self.words.get(k).map_or("", |w| std::str::from_utf8(&self.text.bytes[w.start as usize..w.end as usize]).unwrap_or(""));
+        let open = |k: usize| self.words.get(k).is_some_and(|w| matches!(w.code as u8, b'(' | b'[' | b'{') && w.code < 128 && w.partner != NONE);
+        let (mut all, mut i) = (HashMap::new(), 0);
+        while i < self.words.len() {
+            let name = if text(i) == "macro_rules" && text(i + 1) == "!" { i + 2 } else if text(i) == "macro" { i + 1 } else { i += 1; continue };
+            if !open(name + 1) { i += 1; continue }
+            let start = self.words[name].start;
+            // Those without rules are in builtin.rs as well.
+            let built_in = (0..i).rev().take(40).take_while(|k| !matches!(text(*k), "}" | ";")).any(|k| text(k) == "rustc_builtin_macro");
+            let c = self.crates.partition_point(|c| c.start <= start) as u32 - 1;
+            if !built_in { all.insert((c, text(name).trim_start_matches("r#").into()), name as u32); }
+            i = self.words[name + 1].partner as usize + 1;
+        }
+        all
     }
 
     /// Expands a crate that others use, and keeps only the macros that it exports.
@@ -161,7 +191,9 @@ impl Compiled {
         let edition = args.iter().find_map(|a| a.strip_prefix("--edition=")).map_or(2015, |e| e.parse().unwrap());
         let root = args[1..].iter().find(|a| a.ends_with(".rs")).cloned().unwrap_or_else(|| "missing.rs".into());
         let set = read(&self.folder.join(format!("{name}.cfg"))).unwrap_or_default();
-        Source { name: args[args.iter().position(|a| a == "--crate-name").unwrap() + 1].clone(), root: Path::new(&args[0]).join(root), edition, set: cfg_set(set.lines()) }
+        let crate_name = args[args.iter().position(|a| a == "--crate-name").unwrap() + 1].clone();
+        let extra = args.iter().find_map(|a| a.strip_prefix("extra-filename=")).unwrap_or("");
+        Source { file: format!("lib{crate_name}{extra}.rmeta"), name: crate_name, root: Path::new(&args[0]).join(root), edition, set: cfg_set(set.lines()) }
     }
     /// Adds all crates that this one needs before it, but no proc macros.
     pub fn needs(&self, name: &str, list: &mut Vec<String>) {

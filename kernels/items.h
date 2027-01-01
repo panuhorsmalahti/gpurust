@@ -51,6 +51,7 @@ enum ItemKind : u32 {
     I_UNKNOWN, I_EXTERN_CRATE, I_USE, I_STATIC, I_CONST, I_CONST_BLOCK, I_FN, I_MOD, I_FOREIGN_MOD, I_TYPE, I_ENUM, I_STRUCT, I_UNION,
     I_TRAIT, I_TRAIT_ALIAS, I_IMPL, I_MACRO_CALL, I_MACRO_DEF,
     I_GROUP, // an item from a variable of a macro
+    I_BLOCK, // not an item, but braces with items in them, like the body of a function (resolve.h)
 };
 // Words: start and last are of the item without attributes, body is the { of a container or function. name
 // and body can be NONE.

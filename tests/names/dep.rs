@@ -9,3 +9,7 @@ pub fn both() {}
 pub mod both {}
 #[macro_export] macro_rules! dep_macro { () => {}; }
 #[non_exhaustive] pub struct Later;
+#[macro_export] macro_rules! dep_items { ($n:ident) => { pub fn $n() {} }; }
+#[macro_export] macro_rules! chain { ($n:ident) => { $crate::chain!(@ $n); }; (@ hidden) => { pub fn hidden_chained() {} }; (@ $n:ident) => { $crate::dep_items!($n); }; }
+#[macro_export(local_inner_macros)] macro_rules! inner_macros { ($n:ident) => { dep_items!($n); }; }
+#[macro_export] macro_rules! other_items { ($n:ident) => { pub struct $n; }; }

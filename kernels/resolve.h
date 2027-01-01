@@ -7,7 +7,8 @@ enum Space : u32 { S_TYPE, S_VALUE, S_MACRO, SPACES };
 #define PUBLIC NONE // as a visibility. Others are the module that can see it, with those inside of it.
 
 // Other crates come first, and have no imports: what they export is known. Then the root of this crate, and its items.
-// normal: the module itself, or for enums and traits the one around. thing: its number, see below
+// Blocks with items in them are modules without a name.
+// normal: the module itself, or for enums, traits and blocks the one around. thing: its number, see below
 struct Scope { u32 parent, normal, thing, vis; };
 struct Entry {
     u64 name;
@@ -22,6 +23,8 @@ enum EntryKind : u32 {
     E_CRATE,         // extern crate: a is its name
 };
 enum PathStart : u32 { P_ANYWHERE, P_ROOT /* in the 2015 edition */, P_CRATES /* :: */ };
+// The module with what #[macro_use] extern crate makes known everywhere has a fixed number.
+#define MACRO_PRELUDE 3u
 // What an import stands for in each space
 struct Meaning { u32 res[SPACES], vis[SPACES]; };
 struct Hit { u32 res, vis; };
@@ -37,6 +40,68 @@ struct Names {
     u32 foreign;                         // how many things other crates have, and the root of this one is the last
     // The module of this crate, and those with what is known everywhere: all crates, those of --extern, the prelude, and primitive types
     u32 root, all_crates, extern_prelude, prelude, primitives;
+    const u32* macro_word; // for each thing of other crates: if it is a macro whose rules are here, its name
+};
+
+// --- items and blocks ---
+// Items in modules are a chain, where each ends before the next one (items.h). Those in the bodies of functions and the like
+// can only follow a brace or a semicolon. Calls are known there only after they are expanded.
+struct Finder : Rounds {
+    LX bool starts_item(u32 i, Item& it) const {
+        const u32 c = at(i);
+        if (!(c == K_USE || c == K_STRUCT || c == K_ENUM || c == K_TRAIT || c == K_IMPL || c == K_MOD || c == K_FN || c == K_STATIC || c == K_CONST || c == K_TYPE || c == K_EXTERN
+            || c == K_PUB || c == G_VIS || c == K_UNSAFE || c == K_ASYNC || c == K_UNION || c == K_MACRO_RULES || c == K_MACRO || c == K_AUTO || c == K_DEFAULT || c == K_FINAL
+            || c == K_GEN || c == K_SAFE)) return false;
+        u32 k = i;
+        while (k > 1 && at(k - 1) == ']' && w[k - 1].partner != NONE && w[k - 1].partner && at(w[k - 1].partner - 1) == '#') k = w[k - 1].partner - 1;
+        if (!k) return false;
+        const u32 b = at(k - 1), kind = b & ~1u;
+        const bool inner = b == ']' && w[k - 1].partner != NONE && w[k - 1].partner && at(w[k - 1].partner - 1) == '!'; // #![..]
+        if (!(b == '{' || b == '}' || b == ';' || inner || kind == G_RESULT || kind == G_ITEM || kind == G_STMT || b == G_BLOCK + 1)) return false;
+        read(i, it);
+        return it.kind != I_NONE && it.kind != I_UNKNOWN && it.kind != I_CONST_BLOCK && it.kind != I_MACRO_CALL && it.kind != I_GROUP;
+    }
+    // The braces around word i, or NONE
+    LX u32 braces(u32 i) const {
+        while (i--) {
+            if (closes(at(i)) && w[i].partner != NONE) i = w[i].partner;
+            else if (at(i) == '{') return i;
+        }
+        return NONE;
+    }
+    LX Item block(u32 i) const { return {I_BLOCK, i, w[i].partner, NONE, i}; }
+};
+LX bool holds_items(const Item& x) { return x.body != NONE && x.kind != I_FN; }
+LX bool is_scope(u32 kind) { return kind == I_MOD || kind == I_ENUM || kind == I_TRAIT || kind == I_BLOCK; }
+
+// around: for each item the one that it is in, or NONE
+struct Around {
+    const Item* items; const u32* around; u32 count;
+    const u32* at; // how many scopes are before each item
+    u32 root;
+    // The closest scope around item i. NONE if there is none, and then the names are in the root, or inside of an impl.
+    // Blocks do not see the names in enums and traits.
+    LX u32 scope(u32 i, bool& in_impl) const {
+        in_impl = false;
+        const bool block = items[i].kind == I_BLOCK;
+        for (u32 k = around[i]; k != NONE; k = around[k]) {
+            const u32 c = items[k].kind;
+            if (block ? c == I_MOD || c == I_BLOCK : is_scope(c)) return k;
+            if (c == I_IMPL && !block) { in_impl = true; return NONE; }
+        }
+        return NONE;
+    }
+    LX u32 number(u32 k) const { return k == NONE ? root : root + 1 + at[k]; }
+    LX u32 normal(u32 i) const { u32 k = i; while (k != NONE && items[k].kind != I_MOD) k = around[k]; return number(k); }
+    LX Scope make(u32 i, u32 parent, u32 foreign) const { return {parent, normal(i), items[i].kind == I_BLOCK ? NONE : foreign + 2 * items[i].name, items[i].kind == I_BLOCK ? normal(i) : PUBLIC}; }
+    // The module or block around word i
+    LX u32 scope_at(u32 i) const {
+        u32 lo = 0, hi = count; // the first item after it
+        while (lo < hi) { const u32 m = (lo + hi) / 2; if (items[m].start <= i) lo = m + 1; else hi = m; }
+        u32 k = lo ? lo - 1 : NONE;
+        while (k != NONE && !(items[k].last >= i && (items[k].kind == I_MOD || items[k].kind == I_BLOCK))) k = around[k];
+        return number(k);
+    }
 };
 
 LX u64 name_hash(const u8* s, u32 from, u32 to) {
@@ -127,8 +192,16 @@ struct Resolver : Rounds {
         if (space == S_MACRO) {
             for (u32 j = macro_count; j--;) if (macros[j].from < i && i < macros[j].to && same(macros[j].name, i)) return {t.foreign + 2 * macros[j].name, macros[j].exported ? PUBLIC : t.root};
         }
-        Hit h = within(m, name, space, except, m, several);
-        if (h.res != NONE) return h;
+        Hit h;
+        for (u32 x = m;; x = t.scopes[x].parent) {
+            h = within(x, name, space, except, m, several);
+            if (h.res != NONE) return h;
+            if (x == t.scopes[m].normal || x == NONE) break; // blocks are in others, but modules do not see those around
+        }
+        if (space == S_MACRO) {
+            h = within(MACRO_PRELUDE, name, space, NONE, m, several);
+            if (h.res != NONE) return h;
+        }
         if (space == S_TYPE) {
             h = crate_named(name, except);
             if (h.res != NONE) return h;
@@ -163,7 +236,11 @@ struct Resolver : Rounds {
             if (x.kind == E_GLOB && x.b == P_ROOT) { out.res[S_TYPE] = t.scopes[t.root].thing; out.vis[S_TYPE] = x.vis; }
             return out;
         }
-        u32 m = x.module;
+        return follow(path, count, x.module, x.b, x.vis, x.kind == E_IMPORT, S_TYPE, e);
+    }
+    // What a path stands for, with its last word first: in `only`, or in all spaces
+    LX Meaning follow(const u32* path, u32 count, u32 m, u32 start_at, u32 vis, bool all, u32 only, u32 e) {
+        Meaning out = {{NONE, NONE, NONE}, {NONE, NONE, NONE}};
         u32 place = NONE; // the module where the next name is, or NONE for the first one
         bool several = false;
         const u32 words = count;
@@ -175,18 +252,19 @@ struct Resolver : Rounds {
                 next = count == words ? start_of(i, m) : at(i) == K_SELF ? place : place != NONE ? t.scopes[place].parent : NONE;
                 if (next != NONE && at(i) == K_SUPER && count != words) next = t.scopes[next].normal;
                 if (next == NONE) return out;
-                if (last) { out.res[S_TYPE] = t.scopes[next].thing; out.vis[S_TYPE] = x.vis; return out; }
+                if (last) { out.res[S_TYPE] = t.scopes[next].thing; out.vis[S_TYPE] = vis; return out; }
                 place = next;
                 continue;
             }
             const u64 name = hash(i);
-            const u32 start = count == words ? x.b : (u32)P_ANYWHERE;
-            for (u32 space = 0; space < (last && x.kind == E_IMPORT ? (u32)SPACES : 1u); space++) {
+            const u32 start = count == words ? start_at : (u32)P_ANYWHERE;
+            for (u32 space = 0; space < SPACES; space++) {
+                if (last ? !all && space != only : space != S_TYPE) continue;
                 Hit h = {NONE, NONE};
                 if (start == P_ROOT) h = within(t.root, name, space, e, m, several);
                 else if (!start) h = place == NONE ? anywhere(i, m, name, space, e) : within(place, name, space, e, m, several);
                 if (start && h.res == NONE && space == S_TYPE) h = crate_named(name, e);
-                if (last) { out.res[space] = h.res; out.vis[space] = h.res == NONE ? NONE : narrower(h.vis, x.vis); }
+                if (last) { out.res[space] = h.res; out.vis[space] = h.res == NONE ? NONE : narrower(h.vis, vis); }
                 else next = module(h.res);
             }
             if (last) return out;
@@ -194,6 +272,40 @@ struct Resolver : Rounds {
             place = next;
         }
         return out;
+    }
+
+    // What the call name!(..) at i stands for if it comes from a #[macro_export(local_inner_macros)], where it means $crate::name!(..)
+    LX u32 inner_macro(u32 i) const {
+        const u32 from = crate_of(i) < crate_count ? crate_root[crate_of(i)] : NONE;
+        for (u32 j = 0; j < macro_count && from != NONE; j++) {
+            const Macro& x = macros[j];
+            if (!x.exported || x.rules == NONE || w[x.rules].start > w[i].start || w[w[x.rules].partner].start < w[i].start) continue;
+            const u32 a = attribute_at(x.name - 2, "macro_export");
+            return a != NONE && at(a + 1) == '(' && text(a + 2, "local_inner_macros") ? direct(from, hash(i), S_MACRO, NONE).res : NONE;
+        }
+        return NONE;
+    }
+    // The rules for the call at i, whose name is at k, or NONE if that is not known (yet). m: the module or block around it
+    LX u32 rules(u32 i, u32 k, u32 m) {
+        // The metadata of other crates does not tell what is public in core for macros of alloc, which is part of it here.
+        if (at(i) == K_CRATE && crate_of(i) <= STD) return find(i, k, macros, macro_count);
+        u32 path[32], count = (k - (path_sep(i) ? i + 2 : i)) / 3 + 1;
+        if (count > 32) return NONE;
+        for (u32 j = 0; j < count; j++) path[j] = k - 3 * j;
+        const u32 start = !path_sep(i) ? P_ANYWHERE : crates[crate_of(k)].edition < 2018 ? P_ROOT : P_CRATES;
+        u32 res = k == i ? inner_macro(i) : NONE;
+        if (res == NONE) res = follow(path, count, m, start, PUBLIC, false, S_MACRO, NONE).res[S_MACRO];
+        if (res == NONE) return NONE;
+        const u32 word = res < t.foreign ? t.macro_word[res] : (res - t.foreign) / 2;
+        if (word == NONE) return NONE;
+        const u32 c = crate_of(word);
+        if (c > STD) return word + 1;
+        // What panic! and others are depends on the edition.
+        for (u32 j = macro_count; j--;) {
+            const Macro& x = macros[j];
+            if (x.editions && crate_of(x.name) == c && same(x.name, word) && (x.editions == 2) == (panic_edition(i, k) >= 2021)) return x.rules;
+        }
+        return word + 1;
     }
 };
 
@@ -225,6 +337,10 @@ struct Collector : Rounds {
         }
         i = at(i) == G_VIS ? after(i) : k;
         return vis;
+    }
+    LX u32 scope_vis(const Item& it, u32 m, u32 own) const {
+        u32 k = it.start;
+        return it.kind == I_BLOCK ? scopes[own].normal : visibility(k, m, scopes[m].normal == m ? m : scopes[m].vis);
     }
     LX u32 depth(u32 m) const { u32 d = 0; for (; m != root && m != NONE; m = scopes[m].parent) d++; return d; }
     // (crate), (self), (super) or (in path). Only modules around this one can be in the path, so its length tells which one.
@@ -311,7 +427,10 @@ struct Collector : Rounds {
         if (it.kind == I_USE) { if (!attribute(it.start, "prelude_import")) imports(k + 1, it.last, m, vis); return; }
         if (x == NONE || at(x) == K_UNDERSCORE) return;
         switch (it.kind) {
-        case I_EXTERN_CRATE: add(x, m, E_CRATE, vis, k + 2, P_ANYWHERE, NONE); return;
+        case I_EXTERN_CRATE:
+            add(x, m, E_CRATE, vis, k + 2, P_ANYWHERE, NONE);
+            if (m == root && attribute(it.start, "macro_use")) { if (before) before[k + 2] = NONE; add(NONE, MACRO_PRELUDE, E_GLOB, PUBLIC, k + 2, P_CRATES, NONE); }
+            return;
         case I_FN: {
             add(x, m, E_DEFINED, vis, NONE, thing(x), NONE);
             // Proc macros

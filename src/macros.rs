@@ -16,7 +16,7 @@ static MACROS: Program = Program {
 unsafe extern "C" {
     fn cpu_desugar(words: *const Word, n: u32, out: *mut Word, room: u32) -> u32;
     fn cpu_cfg(s: *const u8, words: *const Word, n: u32, from: u32, set: *const u8, set_size: u32, out: *mut Word, left: *mut u32) -> u32;
-    fn cpu_round(s: *const u8, words: *const Word, n: u32, from: u32, crates: *const Crate, crate_count: u32, out: *mut Word, room: u32, calls: *mut Expansion, count: *mut u32) -> u32;
+    fn cpu_round(s: *const u8, words: *const Word, n: u32, from: u32, crates: *const Crate, crate_count: u32, known: *const u32, out: *mut Word, room: u32, calls: *mut Expansion, count: *mut u32) -> u32;
     fn cpu_expand(s: *const u8, words: *const Word, n: u32, call: *const Call, out: *mut Word, room: u32, outcome: *mut u32) -> u32;
 }
 
@@ -53,15 +53,16 @@ pub const BUILTIN: [&str; 2] = [concat!(include_str!("../kernels/builtin_panic.r
 #[derive(Copy, Clone, Default, Debug)]
 pub struct Crate { pub start: u32, pub edition: u32, pub name_size: u32, pub no_std: u32 }
 
-/// Replaces all calls from word `from` on whose macro is known and that are not inside of others.
-pub fn round_cpu(text: &Text, words: &[Word], from: u32, crates: &[Crate]) -> (Vec<Word>, Vec<Expansion>) {
+/// Replaces all calls from word `from` on whose macro is known and that are not inside of others. known: for every word, the rules
+/// if such a call starts there. Otherwise, macros are found by their names.
+pub fn round_cpu(text: &Text, words: &[Word], from: u32, crates: &[Crate], known: Option<&[u32]>) -> (Vec<Word>, Vec<Expansion>) {
     let (mut out, mut calls) = (vec![], vec![Expansion::default(); words.len()]);
     let mut count = 0;
     // Once for the size
     for _ in 0..2 {
         let n = unsafe {
             let (c, n) = (crates.as_ptr(), crates.len() as u32);
-            cpu_round(text.bytes.as_ptr(), words.as_ptr(), words.len() as u32, from, c, n, out.as_mut_ptr(), out.len() as u32, calls.as_mut_ptr(), &mut count)
+            cpu_round(text.bytes.as_ptr(), words.as_ptr(), words.len() as u32, from, c, n, known.map_or(std::ptr::null(), |k| k.as_ptr()), out.as_mut_ptr(), out.len() as u32, calls.as_mut_ptr(), &mut count)
         };
         out.resize(n as usize, Word::default());
     }
@@ -168,7 +169,7 @@ impl GpuMacros {
     }
 
     /// Same as `round_cpu`
-    pub fn round(&self, text: &Text, words: &[Word], from: u32, crates: &[Crate]) -> R<(Vec<Word>, Vec<Expansion>)> {
+    pub fn round(&self, text: &Text, words: &[Word], from: u32, crates: &[Crate], known: Option<&[u32]>) -> R<(Vec<Word>, Vec<Expansion>)> {
         let g = &self.0;
         g.start()?;
         let n = words.len();
@@ -186,7 +187,8 @@ impl GpuMacros {
         let crate_list = g.alloc(size_of_val(crates))?;
         g.upload(crate_list, crates)?;
         let (rules, is) = (g.alloc(4 * n)?, g.zeros(n + 1)?);
-        g.run("r_find", n, &[s, w, len, depth, from as u64, crate_list, crates.len() as u64, macros, count as u64, rules, is])?;
+        let known = match known { Some(k) => { let p = g.alloc(4 * n)?; g.upload(p, k)?; p } None => 0 };
+        g.run("r_find", n, &[s, w, len, depth, from as u64, crate_list, crates.len() as u64, macros, count as u64, known, rules, is])?;
         let count = total(is, n)?;
         if count == 0 { return Ok((words.to_vec(), vec![])) }
         let calls = g.alloc(count * size_of::<Call>())?;

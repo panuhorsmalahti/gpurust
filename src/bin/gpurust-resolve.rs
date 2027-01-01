@@ -19,7 +19,7 @@ const SPACES: [&str; 3] = ["type", "value", "macro"];
 fn space<T>(res: &Res<T>) -> Option<usize> { res.ns().map(|n| match n { Namespace::TypeNS => 0, Namespace::ValueNS => 1, Namespace::MacroNS => 2 }) }
 
 /// Everything that other crates export, from their metadata
-struct Other { all: Foreign, modules: HashMap<DefId, u32>, queue: Vec<DefId>, things: HashMap<Res<!>, u32>, names: Vec<String> }
+struct Other { all: Foreign, macros: Vec<(u32, u32, String)>, modules: HashMap<DefId, u32>, queue: Vec<DefId>, things: HashMap<Res<!>, u32>, names: Vec<String> }
 
 impl Other {
     fn scope(&mut self, thing: u32) -> u32 {
@@ -33,6 +33,7 @@ impl Other {
         self.things.insert(res, k);
         self.names.push(format!("{res:?}"));
         self.all.module_of.push(NONE);
+        self.all.macro_word.push(NONE);
         if let Res::Def(DefKind::Mod | DefKind::Enum | DefKind::Trait, id) = res {
             self.all.module_of[k as usize] = self.scope(k);
             self.modules.insert(id, self.all.module_of[k as usize]);
@@ -49,9 +50,10 @@ impl Other {
     fn crate_root(&mut self, c: CrateNum) -> u32 { let k = self.thing(Res::Def(DefKind::Mod, c.as_def_id())); self.all.module_of[k as usize] }
 }
 
+/// crates: the files that they were compiled to, or for those of the standard library their names
 fn other_crates(tcx: TyCtxt, crates: &[String], edition: u32, no_std: bool) -> Other {
-    let mut o = Other { all: Foreign::default(), modules: HashMap::new(), queue: vec![], things: HashMap::new(), names: vec![] };
-    let places = [(); 3].map(|_| o.scope(NONE));
+    let mut o = Other { all: Foreign::default(), modules: HashMap::new(), queue: vec![], things: HashMap::new(), names: vec![], macros: vec![] };
+    let places = [(); 4].map(|_| o.scope(NONE));
     let same = |a: &Path, b: &Path| a.file_name() == b.file_name();
     let mut found: BTreeMap<String, CrateNum> = BTreeMap::new();
     for c in tcx.crates(()) {
@@ -70,7 +72,11 @@ fn other_crates(tcx: TyCtxt, crates: &[String], edition: u32, no_std: bool) -> O
     }
     for (name, c) in &found { o.add(places[0], name, Res::Def(DefKind::Mod, c.as_def_id())) }
     for p in rustc_hir::PrimTy::ALL { o.add(places[2], p.name_str(), Res::PrimTy(p)) }
-    o.all.crate_root = crates.iter().map(|n| found.get(n).map_or(NONE, |c| o.crate_root(*c))).collect();
+    let compiled: Vec<Option<CrateNum>> = crates.iter().map(|n| {
+        let from_file = tcx.crates(()).iter().find(|c| tcx.used_crate_source(**c).paths().any(|p| p.file_name().is_some_and(|f| f.to_string_lossy() == n[..])));
+        from_file.or(found.get(n)).copied()
+    }).collect();
+    o.all.crate_root = compiled.iter().map(|c| c.map_or(NONE, |c| o.crate_root(c))).collect();
     while let Some(id) = o.queue.pop() {
         let module = o.modules[&id];
         let main = tcx.module_children(id).iter();
@@ -90,7 +96,14 @@ fn other_crates(tcx: TyCtxt, crates: &[String], edition: u32, no_std: bool) -> O
         o.add(root, first, Res::Def(DefKind::Mod, c.as_def_id()));
         o.all.entries.last_mut().unwrap().vis = root;
     }
+    for (res, k) in &o.things {
+        let Res::Def(DefKind::Macro(..), id) = res else { continue };
+        // alloc is part of core here.
+        let c = if tcx.crate_name(id.krate).as_str() == "alloc" { Some(0) } else { compiled.iter().position(|c| *c == Some(id.krate)) };
+        if let Some(c) = c { o.macros.push((*k, c as u32, tcx.item_name(*id).to_string())) }
+    }
     o.all.module_of.push(NONE); // the root of this crate
+    o.all.macro_word.push(NONE);
     o.names.push("crate".into());
     o
 }
@@ -108,8 +121,8 @@ impl rustc_driver::Callbacks for Compare {
 type Listed = BTreeMap<(String, String, usize, String), String>;
 
 impl Compare {
-    /// Compares the syntax tree of the expanded crate with rustc's. Returns how many items differ.
-    fn syntax(&self, theirs: Vec<Branch>, world: &World, from: usize) -> usize {
+    /// Compares the syntax tree of the expanded crate with rustc's. Returns how many items differ, and where all items start.
+    fn syntax(&self, theirs: Vec<Branch>, world: &World, from: usize) -> (usize, BTreeSet<u32>) {
         let (_, words) = world.words.split_at(from);
         // As if there was nothing before the crate
         let words: Vec<Word> = words.iter().map(|w| Word { partner: if w.partner == NONE { NONE } else { w.partner - from as u32 }, ..*w }).collect();
@@ -139,10 +152,12 @@ impl Compare {
             println!("different syntax: {} IN {}", close.chars().take(400).collect::<String>(), concat(&world.text, &words[*w as usize..(*w as usize + 60).min(words.len())]));
         }
         println!("{nodes} nodes in {} items, {left} groups without syntax: {} items only by rustc, {} only here", items.len(), only_theirs.len(), only_ours.len());
-        left + only_ours.len().max(only_theirs.len())
+        let starts = syntax.nodes.iter().filter(|n| n.kind == 97).map(|n| n.start + from as u32).collect();
+        (left + only_ours.len().max(only_theirs.len()), starts)
     }
     fn compare(&self, tcx: TyCtxt) -> i32 {
-        let tree = branches_rustc(&tcx.resolver_for_lowering().1.borrow()); // other queries remove it
+        // Other queries remove it.
+        let (tree, no_std) = { let krate = tcx.resolver_for_lowering().1.borrow(); (branches_rustc(&krate), krate.attrs.iter().any(|a| a.has_name(rustc_span::sym::no_std))) };
         // What rustc found
         let local = |id: DefId| {
             let path = tcx.def_path(id).to_string_no_crate_verbose();
@@ -172,17 +187,17 @@ impl Compare {
         let crates = Compiled::read(self.base.parent().unwrap());
         let (name, mut needed) = (self.base.file_name().unwrap().to_string_lossy(), vec![]);
         let source = crates.source(&name);
-        let mut world = World::new(&self.library, true, &source.set);
+        let mut world = World::new(&self.library, self.cpu, &source.set);
         crates.needs(&name, &mut needed);
         for n in &needed { world.depend(&crates.source(n)) }
-        let (from, _) = world.expand(&source, |_, _| ());
-        let syntax = self.syntax(tree, &world, from);
-        let mut names: Vec<String> = ["core", "std"].map(String::from).into();
-        names.extend(world.crates[2..world.crates.len() - 1].iter().map(|c| String::from_utf8_lossy(&world.text.bytes[c.start as usize..][..c.name_size as usize]).into_owned()));
-        let other = other_crates(tcx, &names, source.edition, world.crates.last().unwrap().no_std != 0);
+        let mut other = other_crates(tcx, &world.files, source.edition, no_std);
+        let known = world.macros();
+        for (thing, c, name) in &other.macros { if let Some(w) = known.get(&(*c, name.clone())) { other.all.macro_word[*thing as usize] = *w } }
+        world.foreign = Some(other.all.clone());
+        let (from, counts) = world.expand(&source, |_, _| ());
+        let (mut syntax, starts) = self.syntax(tree, &world, from);
         let word = |w: u32| { let w = world.words[w as usize]; std::str::from_utf8(&world.text.bytes[w.start as usize..w.end as usize]).unwrap().trim_start_matches("r#").to_string() };
         let mut asked: Vec<(u32, String)> = vec![];
-        let time = std::time::Instant::now();
         let resolved = resolve_cpu(&world.text, &world.words, from, &world.crates, &other.all, &mut |r| {
             // Every name that a module could have: its own, and those of the modules that it has glob imports of
             let root = other.all.scopes.len();
@@ -202,28 +217,41 @@ impl Compare {
                 }
                 if !more { break }
             }
-            for m in root..r.scopes.len() { for n in &own[m] { asked.push((m as u32, spelled.get(n).cloned().unwrap_or_else(|| "?".into()))) } }
+            // Not those in blocks
+            let mut in_block = vec![false; r.scopes.len()];
+            for m in root + 1..r.scopes.len() { in_block[m] = r.scopes[m].thing == NONE || in_block[r.scopes[m].parent as usize] }
+            for m in (root..r.scopes.len()).filter(|m| !in_block[*m]) { for n in &own[m] { asked.push((m as u32, spelled.get(n).cloned().unwrap_or_else(|| "?".into()))) } }
             asked.iter().map(|(m, n)| Query { name: name_hash(n), module: *m, pad: 0 }).collect()
         });
-        let on_cpu = time.elapsed();
         let Some(r) = resolved else { println!("left to rustc"); return 1 };
+        // Those in bodies are found without the parser.
+        let found: BTreeSet<u32> = r.items.iter().filter(|i| !matches!(i.kind, 0 | 1 | 19 | 20)).map(|i| i.start).collect();
+        for w in found.symmetric_difference(&starts) { syntax += 1; println!("item only {}: {}", if found.contains(w) { "without the parser" } else { "from the parser" }, concat(&world.text, &world.words[*w as usize..(*w as usize + 20).min(world.words.len())])) }
         if !self.cpu {
             let queries: Vec<Query> = asked.iter().map(|(m, n)| Query { name: name_hash(n), module: *m, pad: 0 }).collect();
             let g = GpuNames::new().unwrap_or_else(|e| fail(e));
             let run = || g.resolve(&world.text, &world.words, from, &world.crates, &other.all, &queries).unwrap_or_else(|e| fail(e));
-            run();
-            let time = std::time::Instant::now();
             let gpu = run();
-            println!("Names: CPU {:.1} ms with the questions, GPU {:.1} ms", on_cpu.as_secs_f64() * 1e3, time.elapsed().as_secs_f64() * 1e3);
+            let time = std::time::Instant::now();
+            resolve_cpu(&world.text, &world.words, from, &world.crates, &other.all, &mut |_| vec![]);
+            let on_cpu = time.elapsed();
+            let time = std::time::Instant::now();
+            g.resolve(&world.text, &world.words, from, &world.crates, &other.all, &[]).unwrap_or_else(|e| fail(e));
+            println!("Names: CPU {:.1} ms, GPU {:.1} ms", on_cpu.as_secs_f64() * 1e3, time.elapsed().as_secs_f64() * 1e3);
             let Some(g) = gpu else { fail("left to rustc on the GPU") };
             for (what, same) in [("items", g.items == r.items), ("modules", g.scopes == r.scopes && g.item_scope == r.item_scope && g.own_scope == r.own_scope), ("entries", g.entries == r.entries),
-                ("imports", g.meanings == r.meanings), ("names", g.answers == r.answers), ("rounds", g.rounds == r.rounds)] { if !same { fail(format!("DIFFERENT {what} on the GPU")) } }
+                ("imports", g.meanings == r.meanings), ("names", g.answers == r.answers), ("macros", g.rules == r.rules), ("rounds", g.rounds == r.rounds)] { if !same { fail(format!("DIFFERENT {what} on the GPU")) } }
         }
         let mut path = vec![String::from("?"); r.scopes.len()];
         path[other.all.scopes.len()] = "crate".into();
         let things = other.names.len() as u32;
         let mut called: HashMap<u32, String> = HashMap::new();
         for (i, item) in r.items.iter().enumerate() {
+            if item.kind == 20 { // a block, as its function
+                let f = r.items[..i].iter().rposition(|f| f.kind == 7 && f.last >= item.last);
+                let around = path[r.item_scope[i] as usize].clone();
+                path[r.own_scope[i] as usize] = f.filter(|f| r.item_scope[*f] == r.item_scope[i]).map_or(around.clone(), |f| format!("{around}::{}", word(r.items[f].name)));
+            }
             if r.item_scope[i] == NONE || item.name == NONE { continue }
             let p = format!("{}::{}", path[r.item_scope[i] as usize], word(item.name));
             if r.own_scope[i] != NONE { path[r.own_scope[i] as usize] = p.clone() }
@@ -257,7 +285,7 @@ impl Compare {
         let imports = r.entries.iter().filter(|e| e.kind != 0).count();
         println!("{} names in {} modules, {imports} imports in {} rounds: {missing} only by rustc, {extra} only here, {vis} with another visibility; {} stand for several things",
             theirs.len(), r.scopes.len() - other.all.scopes.len(), r.rounds, unclear.len());
-        (syntax > 0 || extra > 0 || vis > 0 || theirs.is_empty() || missing > std::env::var("MISSING").ok().and_then(|m| m.parse().ok()).unwrap_or(0)) as i32
+        (syntax > 0 || counts.by_name > 0 || extra > 0 || vis > 0 || theirs.is_empty() || missing > std::env::var("MISSING").ok().and_then(|m| m.parse().ok()).unwrap_or(0)) as i32
     }
 }
 
