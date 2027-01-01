@@ -50,6 +50,7 @@ enum ItemKind : u32 {
     I_NONE, // the end of a module or file
     I_UNKNOWN, I_EXTERN_CRATE, I_USE, I_STATIC, I_CONST, I_CONST_BLOCK, I_FN, I_MOD, I_FOREIGN_MOD, I_TYPE, I_ENUM, I_STRUCT, I_UNION,
     I_TRAIT, I_TRAIT_ALIAS, I_IMPL, I_MACRO_CALL, I_MACRO_DEF,
+    I_GROUP, // an item from a variable of a macro
 };
 // Words: start and last are of the item without attributes, body is the { of a container or function. name
 // and body can be NONE.
@@ -99,7 +100,7 @@ struct Outline {
         const u32 before = i;
         i = attributes(i);
         out.start = i; out.last = i; out.name = NONE; out.body = NONE;
-        if (at(i) == T_END || at(i) == '}') {
+        if (at(i) == T_END || at(i) == '}' || at(i) == G_ITEM + 1) {
             // Attributes that belong to nothing are an error.
             out.kind = I_NONE;
             for (u32 k = before; k < i; k = after(k)) if (at(k) == W_DOC || (at(k) == '#' && at(k + 1) == '[')) out.kind = I_UNKNOWN;
@@ -107,7 +108,9 @@ struct Outline {
         }
         const u32 start = i;
         out.kind = I_UNKNOWN;
-        if (at(i) == K_PUB) { i++; if (at(i) == '(') i = after(i); }
+        if (at(i) == G_ITEM && w[i].partner != NONE) { out.kind = I_GROUP; out.last = w[i].partner; out.body = i; return i + 1; }
+        if (at(i) == G_VIS) i = after(i);
+        else if (at(i) == K_PUB) { i++; if (at(i) == '(') i = after(i); }
         if (at(i) == K_DEFAULT || at(i) == K_FINAL) {
             const u32 c = at(i + 1);
             if (c == K_FN || c == K_CONST || c == K_UNSAFE || c == K_SAFE || c == K_ASYNC || c == K_GEN || c == K_EXTERN || c == K_TYPE || c == K_IMPL) i++;
@@ -154,8 +157,9 @@ struct Outline {
             if (c == K_MACRO_RULES && d == '!' && name(at(i + 2))) { kind = I_MACRO_DEF; out.name = i + 2; from = i + 3; }
             else {
                 if (path_sep(i)) i += 2;
-                while (path_sep(i + 1)) { if (!name(at(i)) && !(at(i) >= K_CRATE && at(i) <= K_SUPER)) return start + 1; i += 3; }
-                if (!name(at(i)) || at(i + 1) != '!') return start + 1;
+                if (at(i) == G_PATH) i = after(i) - 1;
+                else while (path_sep(i + 1)) { if (!name(at(i)) && !(at(i) >= K_CRATE && at(i) <= K_SUPER)) return start + 1; i += 3; }
+                if (!(name(at(i)) || at(i) == G_PATH + 1) || at(i + 1) != '!') return start + 1;
                 kind = I_MACRO_CALL; from = i + 2;
             }
             if (!opens(at(from)) || w[from].partner == NONE) return start + 1;

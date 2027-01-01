@@ -13,7 +13,18 @@ esac
 out=${OUT:-target/rt-macros}
 mkdir -p "$out"
 [ "${GPURUST_BACKEND:-gpu}" = cpu ] && flags=--cpu || flags=
-for f in tests/macros.rs tests/run/*.rs; do
-    rustc --edition 2021 -Ztrace-macros --error-format=json --emit=metadata -o "$out/macros.rmeta" "$f" 2>&1 || { echo "$f does not compile" >&2; exit 1; }
-done > "$out/trace.json"
-"target/${GPURUST_BUILD:-debug}/gpurust-expand" $flags --all-known "$out/trace.json" tests/macros.rs tests/run "$sysroot/lib/rustlib/src/rust/library"
+expand="target/${GPURUST_BUILD:-debug}/gpurust-expand"
+library="$sysroot/lib/rustlib/src/rust/library"
+programs=(tests/macros.rs tests/run/*.rs)
+for f in "${programs[@]}"; do
+    rustc --edition 2021 -Ztrace-macros --error-format=json --emit=metadata -o "$out/macros.rmeta" "$f" 2> "$out/$(basename "$f").json" || { echo "$f does not compile" >&2; exit 1; }
+done
+cat "$out"/*.rs.json > "$out/trace.json"
+echo "Every call on its own, with any macro of that name:"
+"$expand" $flags --all-known "$out/trace.json" tests/macros.rs tests/run "$library"
+echo "Whole programs, with the macros that are known at each call:"
+for f in "${programs[@]}"; do
+    grep -q trace_macro "$out/$(basename "$f").json" || continue
+    "$expand" $flags --rounds "$out/$(basename "$f").json" "$f" "$library/core/src/macros" "$library"/{alloc,std}/src/macros.rs > "$out/rounds.txt" || { echo "$f:"; cat "$out/rounds.txt"; exit 1; }
+    echo "$f: $(tail -n 1 "$out/rounds.txt")"
+done

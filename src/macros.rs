@@ -8,18 +8,41 @@ static MACROS: Program = Program {
     source: include_str!("../kernels/macros.cu"),
     headers: &[("lexer.h", include_str!("../kernels/lexer.h")), ("items.h", include_str!("../kernels/items.h")), ("syntax.h", include_str!("../kernels/syntax.h")),
         ("macros.h", include_str!("../kernels/macros.h")), SCAN],
-    kernels: &["x_sizes", "x_desugar", "x_expand", "k_scan_reduce", "k_scan_totals", "k_scan_apply"],
+    kernels: &["x_sizes", "x_desugar", "x_expand", "r_steps", "r_definitions", "r_macros", "r_find", "r_calls", "r_rooms", "r_cover", "r_plain", "r_sizes",
+        "r_copy", "r_place", "r_owner", "r_results", "k_scan_reduce", "k_scan_totals", "k_scan_apply"],
 };
 
 unsafe extern "C" {
     fn cpu_desugar(words: *const Word, n: u32, out: *mut Word, room: u32) -> u32;
+    fn cpu_round(s: *const u8, words: *const Word, n: u32, from: u32, edition: u32, out: *mut Word, room: u32, calls: *mut Expansion, count: *mut u32) -> u32;
     fn cpu_expand(s: *const u8, words: *const Word, n: u32, call: *const Call, out: *mut Word, room: u32, outcome: *mut u32) -> u32;
 }
 
 /// Same as in `macros.h`: the brackets around the rules of a macro and around the arguments of a call
 #[repr(C)]
 #[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
-pub struct Call { pub rules: u32, pub args: u32, pub edition: u32 }
+pub struct Call { pub rules: u32, pub args: u32, pub edition: u32, pub start: u32 }
+
+/// A call that a round has replaced: its first word, the brackets of its arguments and of its rules, and as in `expand_cpu`
+/// why it was not expanded, or 0. The result has `size` words, without the brackets around it.
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
+pub struct Expansion { pub start: u32, pub args: u32, pub rules: u32, pub outcome: u32, pub size: u32 }
+
+/// Replaces all calls from word `from` on whose macro is known and that are not inside of others.
+pub fn round_cpu(text: &Text, words: &[Word], from: u32, edition: u32) -> (Vec<Word>, Vec<Expansion>) {
+    let (mut out, mut calls) = (vec![], vec![Expansion::default(); words.len()]);
+    let mut count = 0;
+    // Once for the size
+    for _ in 0..2 {
+        let n = unsafe {
+            cpu_round(text.bytes.as_ptr(), words.as_ptr(), words.len() as u32, from, edition, out.as_mut_ptr(), out.len() as u32, calls.as_mut_ptr(), &mut count)
+        };
+        out.resize(n as usize, Word::default());
+    }
+    calls.truncate(count as usize);
+    (out, calls)
+}
 
 /// The words as macros see them, where comments with documentation are attributes
 pub fn desugar_cpu(words: &[Word]) -> Vec<Word> {
@@ -47,7 +70,7 @@ pub fn expand_cpu(text: &Text, words: &[Word], call: Call) -> Result<Vec<Word>, 
 }
 
 /// Bytes of `Found` in `macros.h`, and how many a call gets (`found_room`)
-const FOUND: usize = 28;
+const FOUND: usize = 32;
 fn found_room(words: &[Word], c: &Call) -> usize { 16 * (words[c.args as usize].partner - c.args) as usize + 64 }
 
 pub struct GpuMacros(Gpu);
@@ -95,5 +118,70 @@ impl GpuMacros {
             results.extend(outcome.iter().zip(at.windows(2)).map(|(o, a)| if *o == 0 { Ok(all[a[0] as usize..a[1] as usize].to_vec()) } else { Err(*o) }));
         }
         Ok((words, results))
+    }
+
+    /// Same as `round_cpu`
+    pub fn round(&self, text: &Text, words: &[Word], from: u32, edition: u32) -> R<(Vec<Word>, Vec<Expansion>)> {
+        let g = &self.0;
+        g.start()?;
+        let n = words.len();
+        let (s, w, sum) = (g.alloc(text.bytes.len())?, g.alloc(size_of_val(words))?, g.alloc(4)?);
+        g.upload(s, &text.bytes)?;
+        g.upload(w, words)?;
+        let total = |v, n: usize| -> R<usize> { g.scan(v, n + 1, sum)?; Ok(g.download::<u32>(sum, 1)?[0] as usize) };
+        let (len, depth, is) = (n as u64, g.zeros(n + 1)?, g.zeros(n + 1)?);
+        g.run("r_steps", n, &[s, w, len, depth])?;
+        g.scan(depth, n + 1, sum)?;
+        g.run("r_definitions", n, &[s, w, len, depth, is])?;
+        let count = total(is, n)?;
+        let macros = g.alloc(20 * count.max(1))?;
+        g.run("r_macros", n, &[s, w, len, is, macros])?;
+        let (rules, is) = (g.alloc(4 * n)?, g.zeros(n + 1)?);
+        g.run("r_find", n, &[s, w, len, depth, from as u64, macros, count as u64, rules, is])?;
+        let count = total(is, n)?;
+        if count == 0 { return Ok((words.to_vec(), vec![])) }
+        let calls = g.alloc(count * size_of::<Call>())?;
+        g.run("r_calls", n, &[w, rules, len, is, edition as u64, calls])?;
+
+        let found_at = g.zeros(count + 1)?;
+        g.run("r_rooms", count, &[w, calls, count as u64, found_at])?;
+        total(found_at, count)?;
+        let starts = g.download::<u32>(found_at, count + 1)?;
+        let (outcome, size_at) = (g.alloc(4 * count)?, g.zeros(count + 1)?);
+        let room = starts.windows(2).map(|a| a[1] - a[0]).max().unwrap().max(8 << 20);
+        let found = g.alloc(room.min(starts[count]) as usize * FOUND)?;
+        // As many calls at once as there is memory for
+        let run = |out: u64| -> R<()> {
+            let mut k = 0;
+            while k < count {
+                let end = starts.partition_point(|x| *x <= starts[k] + room) - 1;
+                let (o, base) = (4 * k as u64, starts[k] as u64 * FOUND as u64);
+                let args = [s, w, len, calls + k as u64 * size_of::<Call>() as u64, (end - k) as u64, found.wrapping_sub(base), found_at + o, size_at + o, outcome + o, out];
+                g.run("x_expand", end - k, &args)?;
+                k = end;
+            }
+            Ok(())
+        };
+        run(0)?;
+        let made = total(size_at, count)?;
+        let results = g.alloc((made * size_of::<Word>()).max(1))?;
+        run(results)?;
+
+        let (c, covered, at) = (count as u64, g.zeros(n + 2)?, g.zeros(n + 1)?);
+        g.run("r_cover", count, &[w, calls, c, outcome, covered])?;
+        g.scan(covered, n + 2, sum)?;
+        g.run("r_plain", n, &[covered, len, at])?;
+        g.run("r_sizes", count, &[calls, c, outcome, size_at, at])?;
+        let size = total(at, n)?;
+        let (out, owner) = (g.alloc(size * size_of::<Word>())?, g.alloc(4 * made.max(1))?);
+        g.run("r_copy", n, &[w, len, covered, at, out])?;
+        g.run("r_place", count, &[w, calls, c, outcome, size_at, at, out])?;
+        if made > 0 {
+            g.run("r_owner", made, &[size_at, c, made as u64, owner])?;
+            g.run("r_results", made, &[results, owner, made as u64, calls, size_at, at, out])?;
+        }
+        let (list, outcome, sizes) = (g.download::<Call>(calls, count)?, g.download::<u32>(outcome, count)?, g.download::<u32>(size_at, count + 1)?);
+        let list = list.iter().enumerate().map(|(k, x)| Expansion { start: x.start, args: x.args, rules: x.rules, outcome: outcome[k], size: sizes[k + 1] - sizes[k] });
+        Ok((g.download(out, size)?, list.collect()))
     }
 }

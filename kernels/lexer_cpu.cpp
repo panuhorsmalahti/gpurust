@@ -99,10 +99,63 @@ extern "C" u32 cpu_desugar(const Word* words, u32 n, Word* out, u32 room) {
 extern "C" u32 cpu_expand(const u8* s, const Word* words, u32 n, const Call* call, Word* out, u32 room, u32* outcome) {
     std::vector<Found> found(found_room(words[call->args].partner - call->args));
     Expander x;
-    x.w = words; x.n = n; x.s = s; x.found = found.data(); x.room = (u32)found.size(); x.out = nullptr;
+    x.w = words; x.n = n; x.s = s; x.found = found.data(); x.room = (u32)found.size(); x.out = nullptr; x.base = 0;
     *outcome = x.run(*call);
     if (*outcome != X_GOOD || x.out_count > room) return x.out_count;
     x.out = out;
     x.run(*call);
     return x.out_count;
+}
+
+// Replaces the calls from word `from` on, once. Returns the number of words after that, and the calls.
+extern "C" u32 cpu_round(const u8* s, const Word* words, u32 n, u32 from, u32 edition, Word* out, u32 room, Expansion* calls, u32* call_count) {
+    Rounds r;
+    r.w = words; r.n = n; r.s = s;
+    std::vector<Macro> macros;
+    std::vector<Expansion> list;
+    u32 depth = 0;
+    for (u32 i = 0; i < n; i++) {
+        if (!depth && r.definition(i)) macros.push_back(r.macro(i));
+        depth += r.step(i);
+    }
+    for (u32 i = 0; i < n; i++) {
+        const u32 k = !depth && i >= from ? r.call(i) : NONE;
+        if (k != NONE) {
+            const u32 rules = r.find(i, k, macros.data(), (u32)macros.size());
+            if (rules != NONE) list.push_back({i, k + 2, rules, X_GOOD, 0});
+        }
+        depth += r.step(i);
+    }
+    *call_count = (u32)list.size();
+    std::vector<u32> at(n + 1);
+    u32 total = 0;
+    for (u32 i = 0, k = 0; i <= n;) {
+        at[i] = total;
+        if (k == list.size() || list[k].start != i) { total += i < n; i++; continue; }
+        Expansion& e = list[k++];
+        const Call c = {e.rules, e.args, edition, e.start};
+        e.size = cpu_expand(s, words, n, &c, nullptr, 0, &e.outcome);
+        if (e.outcome != X_GOOD) { e.size = 0; total++; i++; continue; }
+        total += e.size + 2;
+        for (const u32 last = words[e.args].partner; i < last;) at[++i] = total;
+        i++;
+    }
+    if (total > room) return total;
+    for (u32 i = 0, k = 0; i < n; i++) {
+        if (k == list.size() || list[k].start != i) { out[at[i]] = words[i]; if (words[i].partner != NONE) out[at[i]].partner = at[words[i].partner]; continue; }
+        const Expansion& e = list[k];
+        calls[k++] = e;
+        if (e.outcome != X_GOOD) { out[at[i]] = words[i]; continue; } // the ! follows below
+        std::vector<Found> found(found_room(words[e.args].partner - e.args));
+        Expander x;
+        x.w = words; x.n = n; x.s = s; x.found = found.data(); x.room = (u32)found.size();
+        x.out = out + at[i] + 1; x.base = at[i] + 1;
+        x.run({e.rules, e.args, edition, e.start});
+        const u32 a = words[i].start, last = words[e.args].partner, b = words[last].end;
+        out[at[i]] = {a, a, G_RESULT, at[i] + e.size + 1};
+        out[at[i] + e.size + 1] = {b, b, G_RESULT + 1, at[i]};
+        i = last;
+    }
+    for (const Expansion& e : list) if (e.outcome != X_GOOD) out[at[e.args - 1]].code = W_LEFT;
+    return total;
 }

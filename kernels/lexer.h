@@ -52,8 +52,17 @@ struct Token { u32 start, kind, suffix; }; // where the suffix of a literal star
 
 // Brackets. Each has a partner, or NONE. Files are bad if a bracket in them has none, or one of another shape.
 #define NONE ~0u
-LX bool opens(u32 kind) { return kind == '(' || kind == '[' || kind == '{'; }
-LX bool closes(u32 kind) { return kind == ')' || kind == ']' || kind == '}'; }
+// Macros put invisible brackets around what a variable stands for, so that it stays one thing, whatever is next to
+// it. The codes tell what it is. Each has an odd one for the end.
+enum InvisibleGroup : u32 {
+    G_FIRST = 400, G_EXPR = G_FIRST, G_EXPR_LITERAL = 402, G_LITERAL = 404, G_BLOCK = 406, G_PATH = 408, G_TYPE = 410, G_TYPE_PATH = 412,
+    G_PAT = 414, G_STMT = 416, G_ITEM = 418, G_VIS = 420, G_META = 422,
+    G_RESULT = 424, // what a macro call became
+    G_LAST = G_RESULT + 1,
+};
+LX bool invisible(u32 code) { return code >= G_FIRST && code <= G_LAST; }
+LX bool opens(u32 kind) { return kind == '(' || kind == '[' || kind == '{' || (invisible(kind) && !(kind & 1)); }
+LX bool closes(u32 kind) { return kind == ')' || kind == ']' || kind == '}' || (invisible(kind) && kind & 1); }
 LX bool fits(u32 open, u32 close) { return close == (open == '(' ? ')' : open + 2); }
 
 struct Lexer {

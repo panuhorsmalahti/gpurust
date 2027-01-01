@@ -19,16 +19,16 @@ LX void desugar(const Word* w, const u32* at, u32 i, Word* out) {
 }
 
 // The brackets around the rules of the macro, and around the arguments
-struct Call { u32 rules, args, edition; };
+// start: the first word, which is only needed for rounds.
+struct Call { u32 rules, args, edition, start; };
 enum Outcome : u32 { X_GOOD, X_NO_RULE /* an error */, X_LEFT /* not supported here */ };
-// Around what a variable stands for, if it is more than a token. So it stays one thing, whatever is next to it.
-enum { W_OPEN = 400, W_CLOSE };
 
 // What was matched, as a list of these in order
 struct Found {
     enum : u32 { VAR, LIST, ROUND, LIST_END };
     u32 kind, word;      // the $ in the matcher
     u32 from, to;        // VAR: words of the arguments
+    u32 group;           // VAR: the invisible brackets around it, or 0
     u32 prev, next;      // `next` is only valid for the rule that was chosen. NONE at the ends
     u32 later;           // LIST, ROUND: the next ROUND or the LIST_END of the same list
 };
@@ -36,6 +36,7 @@ struct Found {
 LX u32 found_room(u32 words) { return 16 * words + 64; }
 #define MAX_THREADS 16u  // possibilities that are followed at the same time
 #define MAX_NESTING 8u   // of repetitions
+#define MAX_OPEN 64u     // brackets inside of each other in a macro
 
 struct Expander {
     const Word* w; u32 n;
@@ -44,6 +45,7 @@ struct Expander {
     Call call;
     Found* found; u32 room, used, head;
     Word* out; u32 out_count; // only counts if null
+    u32 base;                 // added to partners
     bool left;
     struct Thread { u32 at, found; };
     Thread now[MAX_THREADS], next[MAX_THREADS];
@@ -69,6 +71,7 @@ struct Expander {
     LX static bool symbol(u32 c) { return c > ' ' && c < 128; } // and not a kind of token
     LX bool is_doc(u32 k) const { return at(k) == T_IDENT && s[w[k].start] == '/'; } // from a comment
     LX bool same_word(u32 a, u32 b) const {
+        if (invisible(at(a)) || invisible(at(b))) return false;
         if (symbol(at(a)) || symbol(at(b))) return at(a) == at(b);
         if (is_doc(a) || is_doc(b)) return (is_doc(a) || text(a, "doc")) && (is_doc(b) || text(b, "doc"));
         const u32 n = w[a].end - w[a].start;
@@ -87,7 +90,7 @@ struct Expander {
         while (p < w[k].end && *t && s[p] == *t) { p++; t++; }
         return p == w[k].end && !*t;
     }
-    LX static bool any_name(u32 c) { return c == T_IDENT || c == T_RAW_IDENT || c >= 256; }
+    LX static bool any_name(u32 c) { return c == T_IDENT || c == T_RAW_IDENT || (c >= 256 && c < G_FIRST); }
 
     // --- what is at a place of a matcher or body ---
     LX bool is_operator(u32 k) const { return (at(k) == '*' || at(k) == '+' || at(k) == '?') && glue(k) == 1; }
@@ -105,7 +108,7 @@ struct Expander {
     // --- matching ---
     LX u32 add(u32 kind, u32 word, u32 from, u32 to, u32 prev) {
         if (used == room) { left = true; return NONE; }
-        found[used] = {kind, word, from, to, prev, NONE, NONE};
+        found[used] = {kind, word, from, to, 0, prev, NONE, NONE};
         return used++;
     }
     LX void go(u32 at, u32 f) { if (now_count == MAX_THREADS) left = true; else now[now_count++] = {at, f}; }
@@ -114,11 +117,11 @@ struct Expander {
     LX bool starts_type(u32 i) const {
         const u32 k = at(i);
         return Parser::path_name(k) || k == K_UNDERSCORE || k == K_FOR || k == K_IMPL || k == K_FN || k == K_UNSAFE || k == K_EXTERN || k == K_DYN || k == '(' || k == '[' || k == '!'
-            || k == '*' || k == '&' || k == '?' || k == T_LIFETIME || k == '<' || (k == ':' && glue(i) == 2);
+            || k == '*' || k == '&' || k == '?' || k == T_LIFETIME || k == '<' || k == G_TYPE || Parser::path_group(k) || (k == ':' && glue(i) == 2);
     }
     LX bool starts_pattern(u32 i) const {
         const u32 k = at(i);
-        return any_name(k) || Parser::literal(k) || k == '(' || k == '[' || k == '&' || k == '-' || k == '<' || k == '!' || (k == '.' && glue(i) > 1) || (k == ':' && glue(i) == 2);
+        return any_name(k) || Parser::literal(k) || Parser::value_group(k) || Parser::path_group(k) || k == G_META || k == G_PAT || k == G_TYPE || k == '(' || k == '[' || k == '&' || k == '-' || k == '<' || k == '!' || (k == '.' && glue(i) > 1) || (k == ':' && glue(i) == 2);
     }
     enum Fragment : u32 { F_BAD, F_EXPR, F_EXPR_2021, F_TY, F_PAT, F_PAT_PARAM, F_STMT, F_BLOCK, F_ITEM, F_PATH, F_TT, F_IDENT, F_LIFETIME, F_LITERAL, F_VIS, F_META };
     LX u32 fragment(u32 k) const {
@@ -148,12 +151,12 @@ struct Expander {
         case F_TY: return starts_type(i);
         case F_PAT: return starts_pattern(i) || k == '|';
         case F_PAT_PARAM: return starts_pattern(i);
-        case F_BLOCK: return k == '{' || (k == T_LIFETIME);
-        case F_PATH: case F_META: return any_name(k) || (k == ':' && glue(i) == 2);
+        case F_BLOCK: return k == '{' || k == G_BLOCK || k == G_STMT || Parser::value_group(k);
+        case F_PATH: case F_META: return any_name(k) || (invisible(k) && k != G_ITEM && k != G_BLOCK && k != G_VIS) || (k == ':' && glue(i) == 2);
         case F_IDENT: return any_name(k) && k != K_UNDERSCORE;
         case F_LIFETIME: return k == T_LIFETIME;
-        case F_LITERAL: return Parser::literal(k) || k == '-';
-        case F_VIS: return k == ',' || any_name(k) || starts_type(i);
+        case F_LITERAL: return Parser::literal(k) || k == '-' || k == G_LITERAL || k == G_EXPR_LITERAL;
+        case F_VIS: return k == ',' || any_name(k) || invisible(k) || starts_type(i);
         }
         return true;
     }
@@ -173,11 +176,13 @@ struct Expander {
         case F_LITERAL: p.eat('-'); p.literal_expr(); break;
         case F_BLOCK: if (k == T_LIFETIME) { p.i++; p.expect(':'); } p.block(); break;
         case F_VIS:
+            if (k == G_VIS) return w[i].partner + 1;
             if (k != K_PUB) return i;
             p.i++;
             if (p.is('(')) { const u32 d = at(i + 2); if (d == K_IN || ((d == K_CRATE || d == K_SELF || d == K_SUPER) && at(i + 3) == ')')) p.skip_group(); }
             break;
         case F_META:
+            if (k == G_META) return w[i].partner + 1;
             if (k == K_UNSAFE) return opens(at(i + 1)) ? w[i + 1].partner + 1 : NONE;
             p.run_routine(Parser::R_PATH, 0);
             if (opens(p.c())) p.skip_group();
@@ -188,8 +193,9 @@ struct Expander {
             p.read(i, it);
             if (it.kind != I_UNKNOWN && it.kind != I_NONE && !(f == F_STMT && (it.kind == I_MACRO_CALL || it.kind == I_CONST_BLOCK))) return it.last + 1;
             if (f == F_ITEM) return NONE;
+            if (k == G_STMT) return w[i].partner + 1;
             p.skip_attributes();
-            if (p.is(K_LET)) { p.i++; p.pattern(); if (p.eat(':')) p.type(true); if (p.is('=') && glue(p.i) == 1) { p.i++; p.expr(ANY, 0); if (p.is(K_ELSE)) { p.i++; p.block(); } } break; }
+            if (p.is(K_LET)) { p.let_statement(); break; }
             p.i = i;
             p.expr(ANY, STATEMENT);
             break;
@@ -197,6 +203,28 @@ struct Expander {
         default: return NONE;
         }
         return p.bad ? NONE : p.i;
+    }
+
+    // The brackets around a fragment that was just parsed. Those that it has already are not repeated.
+    LX u32 group_of(u32 f, u32 from, u32 to) const {
+        const u32 k = at(from);
+        u32 g = 0;
+        switch (f) {
+        case F_EXPR: case F_EXPR_2021:
+            g = p.last_kind == E_LITERAL || (k == '-' && to - from == 2) || (to - from > 1 && w[from].partner == to - 1 && (k == G_LITERAL || k == G_EXPR_LITERAL)) ? G_EXPR_LITERAL : G_EXPR;
+            break;
+        case F_TY: g = Parser::path_group(k) || (p.last_kind == Y_PATH && k != '<') ? G_TYPE_PATH : G_TYPE; break;
+        case F_PAT: case F_PAT_PARAM: g = G_PAT; break;
+        case F_STMT: g = G_STMT; break;
+        case F_BLOCK: g = G_BLOCK; break;
+        case F_ITEM: g = G_ITEM; break;
+        case F_PATH: g = G_PATH; break;
+        case F_LITERAL: g = G_LITERAL; break;
+        case F_VIS: g = G_VIS; break;
+        case F_META: g = G_META; break;
+        default: return 0;
+        }
+        return g == k && w[from].partner == to - 1 ? 0 : g;
     }
 
     // One step of all threads, like `parse_tt_inner` in rustc_expand/src/mbe/macro_parser.rs. They all are before
@@ -250,7 +278,10 @@ struct Expander {
             const u32 after = parse(fragment(variable + 3), i, to);
             // rustc ends with an error, and does not try other rules.
             if (after == NONE) { left = true; return false; }
-            go(variable + 4, add(Found::VAR, variable, i, after, var_found));
+            const u32 f = add(Found::VAR, variable, i, after, var_found);
+            if (left) return false;
+            found[f].group = group_of(fragment(variable + 3), i, after);
+            go(variable + 4, f);
             i = after;
             return true;
         }
@@ -264,7 +295,11 @@ struct Expander {
 
     // --- writing ---
     LX void word(const Word& x) { if (out) out[out_count] = x; out_count++; }
-    LX void copy(u32 from, u32 to) { for (u32 k = from; k < to; k++) word(w[k]); }
+    // Words with all of their brackets. Partners are numbers of words of the result.
+    LX void copy(u32 from, u32 to) {
+        const u32 here = out_count;
+        for (u32 k = from; k < to; k++) { Word x = w[k]; if (x.partner != NONE) x.partner = x.partner - from + here + base; word(x); }
+    }
 
     // Links what was found in the order of the arguments, and the rounds of lists
     LX void link() {
@@ -320,6 +355,7 @@ struct Expander {
         rounds = 0;
         u32 total[MAX_NESTING], list[MAX_NESTING];
         const u32 end = w[body].partner;
+        u32 open[MAX_OPEN], opened = 0; // brackets of the body, in the result
         for (u32 k = body + 1; !left;) {
             if (rounds && k == w[list[rounds - 1] + 1].partner) {
                 u32 separator;
@@ -347,19 +383,23 @@ struct Expander {
                 if (f != NONE) {
                     const Found& x = found[f];
                     if (x.kind != Found::VAR) { left = true; return; } // still repeating
-                    const u32 kind = fragment(x.word + 3);
-                    const bool whole = kind != F_TT && kind != F_IDENT && kind != F_LIFETIME;
-                    if (whole) word({x.from, x.to, W_OPEN, NONE});
+                    const u32 here = out_count, a = w[x.from].start, b = x.to > x.from ? w[x.to - 1].end : a, size = x.to - x.from;
+                    if (x.group) word({a, a, x.group, here + size + 1 + base});
                     copy(x.from, x.to);
-                    if (whole) word({x.from, x.to, W_CLOSE, NONE});
+                    if (x.group) word({b, b, x.group + 1, here + base});
                     k += 2;
                     continue;
                 }
-                copy(k, k + 2);
+                // $crate is a word, like for rustc.
+                if (at(k + 1) == K_CRATE) word({w[k].start, w[k + 1].end, K_CRATE, NONE});
+                else copy(k, k + 2);
                 k += 2;
                 continue;
             }
-            word(w[k++]);
+            Word x = w[k++];
+            if (opens(x.code)) { if (opened == MAX_OPEN) { left = true; return; } open[opened++] = out_count; }
+            else if (closes(x.code)) { const u32 o = open[--opened]; x.partner = o + base; if (out) out[o].partner = out_count + base; }
+            word(x);
         }
     }
 
@@ -390,5 +430,93 @@ struct Expander {
             if (at(k) == ';') k++;
         }
         return X_NO_RULE;
+    }
+};
+
+// --- rounds ---
+// A round replaces all calls that are not inside of other calls and whose macro is known. Everything stays in the
+// order of the source, so scopes are ranges of words, also for macros that other macros define.
+#define W_LEFT 450u // instead of the ! of calls that cannot be expanded here
+
+struct Macro { u32 rules, name, from, to, exported; }; // the brackets with the rules, its name, and where it is known
+struct Expansion { u32 start, args, rules, outcome, size; };
+
+struct Rounds : Outline {
+    const u8* s;
+
+    LX static bool bracket(u32 c) { return c == '(' || c == '[' || c == '{'; }
+    // If a call starts at i: where the name of the macro is, or NONE. Of those with a path, only $crate::name!.
+    LX u32 call(u32 i) const {
+        if (i >= 2 && path_sep(i - 2)) return NONE;
+        const u32 k = at(i) == K_CRATE && path_sep(i + 1) ? i + 3 : i;
+        return name(at(k)) && at(k + 1) == '!' && bracket(at(k + 2)) && w[k + 2].partner != NONE ? k : NONE;
+    }
+    LX bool definition(u32 i) const { return at(i) == K_MACRO_RULES && at(i + 1) == '!' && name(at(i + 2)) && bracket(at(i + 3)) && w[i + 3].partner != NONE; }
+    // Whether the calls in the brackets at k have to wait: those in arguments, and in macros.
+    LX bool waits(u32 k) const {
+        if (k < 2 || !bracket(at(k))) return false;
+        const u32 a = at(k - 1), b = at(k - 2);
+        if ((a == '!' || a == W_LEFT) && name(b)) return true;
+        if (name(a) && ((b == '!' && k > 2 && at(k - 3) == K_MACRO_RULES) || b == K_MACRO)) return true;
+        const u32 p = a == ')' ? w[k - 1].partner : 0; // macro name(..) {..}
+        return p != NONE && p >= 2 && name(at(p - 1)) && at(p - 2) == K_MACRO;
+    }
+    LX u32 step(u32 k) const {
+        if (w[k].partner == NONE) return 0;
+        return opens(at(k)) ? waits(k) : closes(at(k)) && waits(w[k].partner) ? ~0u : 0u;
+    }
+    LX bool text(u32 k, const char* t) const {
+        u32 p = w[k].start;
+        while (p < w[k].end && *t && s[p] == *t) { p++; t++; }
+        return p == w[k].end && !*t;
+    }
+    // Whether one of the attributes before word i has this name
+    LX bool attribute(u32 i, const char* t) const {
+        while (i > 2 && at(i - 1) == ']' && w[i - 1].partner != NONE) {
+            const u32 open = w[i - 1].partner;
+            if (open < 1 || at(open - 1) != '#') return false;
+            if (text(open + 1, t)) return true;
+            i = open - 1;
+        }
+        return false;
+    }
+    // Where the scope around word k ends
+    LX u32 scope(u32 k) const {
+        for (;;) {
+            while (k < n && at(k) != T_END && !(closes(at(k)) && !invisible(at(k)))) k = after(k);
+            if (at(k) != '}' || w[k].partner == NONE) return k;
+            // #[macro_use] mod name { .. }
+            u32 m = w[k].partner;
+            if (m < 2 || at(m - 2) != K_MOD) return k;
+            m -= 2;
+            if (m && at(m - 1) == K_PUB) m--;
+            else if (m && at(m - 1) == ')' && w[m - 1].partner != NONE && w[m - 1].partner && at(w[m - 1].partner - 1) == K_PUB) m = w[m - 1].partner - 1;
+            if (!attribute(m, "macro_use")) return k;
+            k++;
+        }
+    }
+    LX Macro macro(u32 i) const {
+        const u32 last = w[i + 3].partner;
+        if (attribute(i, "rustc_builtin_macro")) return {NONE, i + 2, 0, 0, 0};
+        return {i + 3, i + 2, last, scope(last + 1), attribute(i, "macro_export")};
+    }
+    LX bool same(u32 a, u32 b) const {
+        const u32 size = w[a].end - w[a].start;
+        if (size != w[b].end - w[b].start) return false;
+        for (u32 k = 0; k < size; k++) if (s[w[a].start + k] != s[w[b].start + k]) return false;
+        return true;
+    }
+    // The rules for the call at i, whose name is at k, or NONE. Macros of the same scope hide earlier ones. Without any, one that
+    // is exported: that is not name resolution yet, but right for the macros of the standard library.
+    LX u32 find(u32 i, u32 k, const Macro* macros, u32 count) const {
+        u32 exported = NONE;
+        for (u32 j = count; j--;) {
+            const Macro& m = macros[j];
+            const bool known = k == i && m.from < i && i < m.to;
+            if ((!known && (!m.exported || exported != NONE)) || !same(m.name, k)) continue;
+            if (known) return m.rules;
+            exported = m.rules;
+        }
+        return exported;
     }
 };

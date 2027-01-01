@@ -43,6 +43,30 @@ macro_rules! choose {
     ) => { 6 };
 }
 
+// What variables stand for is passed on, as one thing.
+macro_rules! pass { ($e:expr, $t:ty, $p:path, $b:block, $l:literal, $i:ident, $q:pat) => { pass_on!($e, $t, $p, $b, $l, $i, $q) }; }
+macro_rules! pass_on {
+    ($e:literal, $($rest:tt)*) => { 1 };
+    ($e:expr, $t:ty, $p:path, $b:block, $l:literal, $i:ident, $q:pat) => {{
+        let $i: $t = $e * 2;
+        let x = <$t as $p>::clone(&$i);
+        match x { $q => $b, _ if x == $l => 2, _ => 3 }
+    }};
+}
+macro_rules! bound { ($t:ty) => { bound!(impl $t); }; (impl $t:ty) => { type Bound = $t; }; }
+macro_rules! labels { ($l:lifetime $($b:block)?) => { 1 }; ($($l:lifetime)+) => { 2 }; }
+macro_rules! many { ($($l:lifetime)* $($b:block)*) => { 1 }; }
+macro_rules! as_path { ($t:ty) => { as_path!(@ $t) }; (@ $p:path) => { <$p>::MAX }; }
+macro_rules! scoped { () => { 1 }; }
+macro_rules! whole { ($($i:item)*) => { $($i)* }; }
+macro_rules! shown { ($v:vis $s:ident) => { whole! { $v struct $s; $v const N: u8 = 1; } }; }
+macro_rules! define { ($n:ident) => { macro_rules! $n { ($x:expr) => { $crate::inner!($x + 1) }; } }; }
+#[macro_export] macro_rules! inner { ($x:expr) => { $x }; }
+define!(made);
+bound! { u8 }
+mod shown { shown!(pub(crate) A); }
+#[macro_use] mod used { macro_rules! from_used { () => { 1 }; } macro_rules! hidden { () => { 1 }; } macro_rules! hidden { () => { 2 }; } }
+
 nested! { one { A: 1, B: { 2 } } two {} three { C: 1 << 3 } }
 twice! { S1, S2; u8, Vec<u8> }
 items! {
@@ -76,6 +100,11 @@ fn main() {
     let j = tokens!(1 2 3);
     let k = dollar!(a >>= b..=c :: d ... <- e);
     let m = (choose!(:: a), choose!(: : a), choose!(one), choose!(one 1 2), choose!(two), choose!(two 1 2), choose!(or | 1 | 2), choose!(docs));
+    let n = (pass!(1 + 2, u8, Clone, { 1 }, 7, y, 0 | 1), pass!(1, u8, Clone, { 1 }, 7, y, 0 | 1), labels!('a), labels!('a {}), made!(2), from_used!(), hidden!());
+    let o = (many!('a 'b {} {}), as_path!(u8));
+    { macro_rules! scoped { () => { 2 }; } scoped!(); }
+    scoped!();
+    { macro_rules! from_used { () => { 3 }; } from_used!(); }
     println!("{a:?} {} {:?}", b[0], vec![c; 2]);
     assert!(d > 1, "{d}");
     assert_eq!(e, "high");

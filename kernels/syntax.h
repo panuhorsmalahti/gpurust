@@ -28,6 +28,7 @@ enum Inside : u32 {
     IN_BLOCK, IN_ARGS, IN_PAREN, IN_ARRAY, IN_INDEX, IN_ARMS, IN_FIELD_VALUES, IN_TYPE_PAREN, IN_TYPE_ARRAY, IN_BOUND,
     IN_PAT_PAREN, IN_PATS, IN_PAT_FIELDS, IN_PARAMS, IN_TYPE_PARAMS, IN_FIELDS, IN_TUPLE_FIELDS, IN_VARIANTS, IN_USE, IN_ITEMS,
     IN_STATEMENTS, // part of a block
+    IN_INVISIBLE, // brackets, whose code says what is in them
 };
 // Bytes, and the first node inside of this one. So the nodes from there up to this one are its tree. For
 // N_GROUP, `end` is what is inside, and `first` the number of the group, which has its own nodes.
@@ -139,7 +140,11 @@ struct Parser : Outline {
 
     LX static bool path_name(u32 c) { return (name(c) && c != K_UNDERSCORE) || c == K_SELF || c == K_SUPER || c == K_CRATE || c == K_SELF_TYPE; }
     LX static bool literal(u32 c) { return (c >= T_INT && c <= T_RAW_C_STR) || c == K_TRUE || c == K_FALSE; }
-    LX bool path_start(u32 k) const { return path_name(at(k)) || path_sep(k) || at(k) == '<'; }
+    LX bool path_start(u32 k) const { return path_name(at(k)) || path_sep(k) || at(k) == '<' || at(k) == G_PATH; }
+    LX static bool path_group(u32 c) { return c == G_PATH || c == G_TYPE_PATH; }
+    LX static bool value_group(u32 c) { return c == G_EXPR || c == G_EXPR_LITERAL || c == G_LITERAL; }
+    // What r_value parses, except for paths
+    LX bool value(u32 k) const { const u32 c = at(k); return literal(c) || value_group(c) || c == '-' || c == '{' || c == G_BLOCK || (c == K_CONST && at(k + 1) == '{'); }
 
     // --- routines ---
     // GPUs have little room for recursion, or none. So routines that use each other are written like functions,
@@ -197,6 +202,7 @@ struct Parser : Outline {
     LX void r_path(Frame& f) {
         switch (f.line) {
         case 0:
+            if (path_group(c())) { skip_group(); END; }
             if (is('<')) { // <T as Trait>::name
                 i++;
                 RUN(R_TYPE, 1);
@@ -231,7 +237,7 @@ struct Parser : Outline {
             while (!bad && !is('>')) {
                 skip_attributes();
                 if (is(T_LIFETIME)) i++;
-                else if (literal(c()) || is('-') || is('{') || (is(K_CONST) && at(i + 1) == '{')) { RUN(R_VALUE, 0); }
+                else if (value(i)) { RUN(R_VALUE, 0); }
                 else {
                     // name = type, name: bounds, or name<..> with either
                     {
@@ -245,7 +251,7 @@ struct Parser : Outline {
                         if (eat(':')) { RUN(R_BOUNDS, 0); }
                         else {
                             expect('=');
-                            if (literal(c()) || is('-') || is('{') || (is(K_CONST) && at(i + 1) == '{')) { RUN(R_VALUE, 0); }
+                            if (value(i)) { RUN(R_VALUE, 0); }
                             else { RUN(R_TYPE, 1); }
                         }
                     } else { RUN(R_TYPE, 1); }
@@ -334,7 +340,8 @@ struct Parser : Outline {
     LX void r_value(Frame& f) {
         switch (f.line) {
         case 0:
-            if (is('{')) block_expr(f.from, f.first);
+            if (is('{') || is(G_BLOCK)) block_expr(f.from, f.first);
+            else if (value_group(c())) group(IN_INVISIBLE);
             else if (eat('-')) { literal_expr(); done(E_UNARY, f.from, f.first); }
             else if (literal(c())) literal_expr();
             else if (is(K_CONST)) { i++; block_expr(start(), node_count); done(E_CONST_BLOCK, f.from, f.first); }
@@ -360,6 +367,7 @@ struct Parser : Outline {
         case 0:
             f.k = c();
             if (f.k == '(') { group(IN_TYPE_PAREN); if (f.flags && is('+')) fail(); }
+            else if (f.k == G_TYPE || f.k == G_TYPE_PATH) group(IN_INVISIBLE);
             else if (f.k == '!') { i++; done(Y_NEVER, f.from, f.first); }
             else if (f.k == '*') { i++; if (!eat(K_CONST)) expect(K_MUT); RUN(R_TYPE, 0); done(Y_POINTER, f.from, f.first); }
             else if (f.k == '[') group(IN_TYPE_ARRAY);
@@ -399,7 +407,7 @@ struct Parser : Outline {
     }
 
     // --- patterns ---
-    LX bool range_end(u32 k) const { return path_start(k) || literal(at(k)) || at(k) == '-' || at(k) == '('; }
+    LX bool range_end(u32 k) const { return path_start(k) || literal(at(k)) || value_group(at(k)) || at(k) == '-' || at(k) == '('; }
     LX bool dots(u32 k) const { return two(k, '.', '.'); }
     LX bool three_dots() const { return two(i, '.', '.') && two(i + 1, '.', '.'); }
     LX void eat_dots() { i += 2; if (joined(i - 1) && (is('=') || is('.'))) i++; }
@@ -426,6 +434,7 @@ struct Parser : Outline {
             f.from = start();
             f.k = c();
             if (f.k == '&') { i++; eat(K_MUT); RUN(R_ONE_PATTERN, 1); done(P_REF, f.from, f.first); }
+            else if (f.k == G_PAT) group(IN_INVISIBLE);
             else if (f.k == '(') group(IN_PAT_PAREN);
             else if (f.k == '[') { group(IN_PATS); done(P_SLICE, f.from, f.first); }
             else if (f.k == K_UNDERSCORE) { i++; done(P_WILD, f.from, f.first); }
@@ -440,7 +449,7 @@ struct Parser : Outline {
                 i++;
                 if (eat('@')) RUN(R_ONE_PATTERN, 0);
                 done(P_IDENT, f.from, f.first);
-            } else if (literal(f.k) || f.k == '-' || (f.k == K_CONST && at(i + 1) == '{')) {
+            } else if (literal(f.k) || value_group(f.k) || f.k == '-' || (f.k == K_CONST && at(i + 1) == '{')) {
                 RUN(R_VALUE, 0);
                 if (dots(i)) {
                     eat_dots();
@@ -464,15 +473,23 @@ struct Parser : Outline {
     }
 
     // --- expressions ---
-    LX void literal_expr() { if (!literal(c())) { fail(); return; } const u32 from = start(); i++; done(E_LITERAL, from, node_count); }
+    LX void literal_expr() { if (is(G_LITERAL) || is(G_EXPR_LITERAL)) { group(IN_INVISIBLE); return; } if (!literal(c())) { fail(); return; } const u32 from = start(); i++; done(E_LITERAL, from, node_count); }
     LX void block() { block_from(start()); }
-    LX void block_from(u32 from) { const u32 first = node_count; if (!is('{')) { fail(); return; } group(IN_BLOCK); done(N_BLOCK, from, first); }
+    LX void block_from(u32 from) {
+        const u32 first = node_count;
+        u32 around = 0; // of variables
+        while (is(G_BLOCK)) { i++; around++; }
+        if (!is('{')) { fail(); return; }
+        group(IN_BLOCK);
+        for (; around; around--) expect(G_BLOCK + 1);
+        done(N_BLOCK, from, first);
+    }
     LX void block_expr(u32 from, u32 first) { block(); done(E_BLOCK, from, first); }
     LX bool starts_expr(u32 flags) const {
         const u32 k = c();
         if (k == '{') return !(flags & NO_STRUCT);
         return k == '(' || k == '[' || k == '!' || k == '-' || k == '*' || k == '|' || k == '&' || k == '<' || k == '#' || k == T_LIFETIME || dots(i) || path_sep(i)
-            || literal(k) || path_name(k) || k == K_UNDERSCORE || (k >= K_FIRST_EXPR && k <= K_LAST_EXPR) || k == K_ASYNC || k == K_CONST || k == K_UNSAFE || k == K_STATIC || k == K_FOR;
+            || literal(k) || value_group(k) || k == G_BLOCK || k == G_PATH || path_name(k) || k == K_UNDERSCORE || (k >= K_FIRST_EXPR && k <= K_LAST_EXPR) || k == K_ASYNC || k == K_CONST || k == K_UNSAFE || k == K_STATIC || k == K_FOR;
     }
     // The operator at i: how strongly it binds, its kind of node, and its length
     LX u32 operation(u32& kind, u32& words) const {
@@ -621,6 +638,8 @@ struct Parser : Outline {
             f.flags &= NO_STRUCT;
             whole = false;
             if (literal(f.k)) { literal_expr(); END; }
+            if (value_group(f.k)) { group(IN_INVISIBLE); END; }
+            if (f.k == G_BLOCK) f.k = '{';
             if (f.k == '(') { group(IN_PAREN); END; }
             if (f.k == '[') { group(IN_ARRAY); END; }
             if (f.k == T_LIFETIME) { i++; expect(':'); f.k = c(); if (f.k != '{' && f.k != K_LOOP && f.k != K_WHILE && f.k != K_FOR) fail(); }
@@ -733,11 +752,10 @@ struct Parser : Outline {
             const u32 outer = i;
             if (ends_after_attributes()) break;
             const u32 from = start(), first = node_count;
+            if (is(G_STMT)) { group(IN_INVISIBLE); eat(';'); continue; }
             if (is(K_LET) || (is(K_SUPER) && at(i + 1) == K_LET)) {
-                i += is(K_LET) ? 1 : 2;
-                pattern();
-                if (eat(':')) type(true);
-                if (is('=')) { i++; expr(ANY, 0); if (is(K_ELSE)) { if (at(i - 1) == '}' || lazy) fail(); i++; block(); } }
+                if (is(K_SUPER)) i++;
+                let_statement();
                 expect(';');
                 done(N_LOCAL, from, first);
                 continue;
@@ -762,10 +780,29 @@ struct Parser : Outline {
         }
     }
 
+    // A statement without its semicolon
+    LX void statement_in_group() {
+        const u32 from = start(), first = node_count;
+        skip_attributes();
+        if (is(K_LET)) { let_statement(); done(N_LOCAL, from, first); return; }
+        Item it;
+        read(i, it);
+        if (it.kind != I_UNKNOWN && it.kind != I_NONE && it.kind != I_CONST_BLOCK && it.kind != I_MACRO_CALL) item_inside(it, true);
+        else expr(ANY, STATEMENT);
+    }
+    // Without the semicolon
+    LX void let_statement() {
+        i++;
+        pattern();
+        if (eat(':')) type(true);
+        if (is('=')) { i++; expr(ANY, 0); if (is(K_ELSE)) { if (at(i - 1) == '}' || lazy) fail(); i++; block(); } }
+    }
+
     LX void field(bool named) {
         skip_attributes();
         const u32 from = start(), first = node_count;
-        if (eat(K_PUB) && is('(')) { const u32 d = at(i + 1); if (named || ((d == K_CRATE || d == K_SELF || d == K_SUPER) && at(i + 2) == ')') || d == K_IN) skip_group(); }
+        if (is(G_VIS)) skip_group();
+        else if (eat(K_PUB) && is('(')) { const u32 d = at(i + 1); if (named || ((d == K_CRATE || d == K_SELF || d == K_SUPER) && at(i + 2) == ')') || d == K_IN) skip_group(); }
         if (named) { eat(K_UNSAFE); if (!name(c())) fail(); i++; expect(':'); }
         type(true);
         if (!named) done(N_FIELD, from, first);
@@ -775,6 +812,7 @@ struct Parser : Outline {
     LX void use_tree() {
         const u32 from = start(), first = node_count;
         if (path_sep(i)) i += 2;
+        if (is(G_PATH)) { skip_group(); if (!path_sep(i)) { if (eat(K_AS)) { if (!name(c())) fail(); i++; } done(N_USE, from, first); return; } i += 2; }
         for (;;) {
             if (is('*')) { i++; break; }
             if (is('{')) { group(IN_USE); break; }
@@ -820,6 +858,16 @@ struct Parser : Outline {
         case IN_ITEMS:
             while (!at_end()) { Item it; read(i, it); if (it.kind == I_NONE) { inner_attributes(); break; } if (it.kind == I_UNKNOWN) { fail(); break; } item_inside(it, true); }
             return;
+        case IN_INVISIBLE:
+            switch (at(open)) {
+            case G_EXPR: case G_EXPR_LITERAL: expr(ANY, 0); break;
+            case G_LITERAL: eat('-'); literal_expr(); break;
+            case G_TYPE: case G_TYPE_PATH: type(true); break;
+            case G_PAT: pattern(); break;
+            case G_STMT: statement_in_group(); break;
+            default: fail();
+            }
+            return;
         case IN_INDEX: expr(ANY, 0); return;
         case IN_BOUND: run_routine(R_BOUNDS, 1); return;
         case IN_ARRAY:
@@ -855,7 +903,8 @@ struct Parser : Outline {
             case IN_VARIANTS: {
                 if (ends_after_attributes()) return;
                 const u32 from = start(), first = node_count;
-                if (eat(K_PUB) && is('(')) skip_group();
+                if (is(G_VIS)) skip_group();
+                else if (eat(K_PUB) && is('(')) skip_group();
                 if (!name(c())) { fail(); return; }
                 i++;
                 if (is('(')) group(IN_TUPLE_FIELDS); else if (is('{')) group(IN_FIELDS);
@@ -977,6 +1026,7 @@ struct Parser : Outline {
             if (nested) group(IN_ITEMS); else i = last;
             break;
         }
+        case I_GROUP: if (nested) { i = it.body; group(IN_ITEMS); } else i = last; break;
         case I_MOD: case I_FOREIGN_MOD:
             if (it.body != NONE && nested) { i = it.body; group(IN_ITEMS); } else i = last;
             break;
