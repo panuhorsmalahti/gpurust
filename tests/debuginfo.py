@@ -15,7 +15,12 @@ TESTS = ui.ROOT / ".toolchain/rust/tests/debuginfo"
 ETC = ui.ROOT / ".toolchain/rust/src/etc"
 GDB = "gdb"
 VERSION = (0, 0)
-EXCLUDED = {}
+EXTRA_STOP = "expects a second stop in a println!, which comes from how LLVM orders blocks"
+EXCLUDED = {
+    "macro-stepping.rs#opt-level-0": EXTRA_STOP,
+    "macro-stepping.rs#maximally-steppable": EXTRA_STOP,
+    "opt/dead_refs.rs": "variables in optimized builds are not described",
+}
 
 
 def version(s):

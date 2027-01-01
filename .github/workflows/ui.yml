@@ -55,9 +55,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: debuginfo
-          path: |
-            target/ui/debuginfo/*/*/log
-            target/ui/debuginfo/*/*/a.exe
+          path: target/ui/debuginfo/*/*/log
   report:
     needs: run
     runs-on: ubuntu-24.04

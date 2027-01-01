@@ -2418,6 +2418,14 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         }
     }
 
+    /// Whether a statement only puts a constant aside for a later one, where debuggers should not stop.
+    fn prepares_constant(&self, s: &Statement<'tcx>) -> bool {
+        let StatementKind::Assign(a) = &s.kind else { return false };
+        let (Some(to), Rvalue::Use(Operand::Constant(_), _)) = (a.0.as_local(), &a.1) else { return false };
+        self.has_variables() && to != RETURN_PLACE
+            && !self.mir.var_debug_info.iter().any(|v| matches!(&v.value, mir::VarDebugInfoContents::Place(p) if p.local == to))
+    }
+
     /// Keeps a slot in memory while the function runs, where debuggers find it.
     fn keep_in_memory(&mut self, s: u32) {
         let l = &mut self.r.cx.m.locals;
@@ -2563,7 +2571,9 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         for s in &data.statements {
             self.r.next_statement();
             self.span = s.source_info.span;
-            self.mark_line(s.source_info);
+            if !self.prepares_constant(s) {
+                self.mark_line(s.source_info);
+            }
             self.statement(s);
         }
         let t = &data.terminator;
