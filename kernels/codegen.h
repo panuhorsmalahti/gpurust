@@ -477,19 +477,23 @@ HD void encode(Enc& e, const Op* ops, u32 n, u32 idx, const Frame& fr) {
         const Func& f = fr.funcs[o.c];
         // Aligning the stack afterwards must not skip pages either.
         const u32 size = f.frame_size + (f.max_align > 4096 ? f.max_align : 0);
+        const u64 whole = size + (u64)o.imm;
         e.b(0x55);                       // push rbp
         e.rr(0, 1, 0x89, RSP, RBP);      // mov rbp, rsp
         // Each stack page must be touched in order, so that overflow always hits the guard page.
-        if (size >= 4096 && o.cc == 1) {
-            e.rm(0, 1, 0x8D, R11, RSP, -(i32)(size & ~4095u)); // lea r11, [rsp - pages]
+        if (whole >= 4096 && o.cc == 1) {
+            if (o.imm) {
+                e.movi(R11, -(i64)(whole & ~4095ull));
+                e.rr(0, 1, 0x01, RSP, R11);
+            } else e.rm(0, 1, 0x8D, R11, RSP, -(i32)(size & ~4095u)); // lea r11, [rsp - pages]
             u32 top = e.n;
             e.alui(5, 1, RSP, 4096);
             e.b(0x48); e.b(0x83); e.b(0x0C); e.b(0x24); e.b(0); // or qword [rsp], 0
             e.rr(0, 1, 0x39, R11, RSP);
             e.b(0x75); e.b(top - (e.n + 1)); // jne top
-            e.alui(5, 1, RSP, (i32)(size & 4095));
-        } else if (size >= 4096) {
-            e.b(0xB8); e.d(size);
+            e.alui(5, 1, RSP, (i32)(whole & 4095));
+        } else if (whole >= 4096) {
+            if (o.imm) e.movi(RAX, (i64)whole); else { e.b(0xB8); e.d(size); }
             e.b(0xE8); e.rel(REL_CALL, o.a, 0);
             e.rr(0, 1, 0x29, RAX, RSP);
         } else e.alui(5, 1, RSP, (i32)size);
@@ -500,7 +504,7 @@ HD void encode(Enc& e, const Op* ops, u32 n, u32 idx, const Frame& fr) {
     }
     case OP_RET:
         leave_frame(e, fr.funcs[o.c]);
-        e.b(0xC3);
+        if (o.imm) { e.b(0xC2); e.b((u32)o.imm); e.b((u32)(o.imm >> 8)); } else e.b(0xC3);
         break;
     case OP_FUNCLET: {
         const Func& f = fr.funcs[o.c];
@@ -575,12 +579,16 @@ HD void encode(Enc& e, const Op* ops, u32 n, u32 idx, const Frame& fr) {
         } else copy_bytes(e, pointer(), (i32)o.imm, SB, SLOT(o.b, o.boff), o.c, w == 16);
         break;
     case OP_LEA:
-        if (o.f & F_STACK) e.rm(0, 1, 0x8D, target(), o.cc ? RSP : RBP, (i32)o.c);
+        if ((o.f & F_STACK) && o.cc == 2) {
+            e.movi(target(), o.imm - (i64)fr.funcs[o.b].frame_size);
+            e.rr(0, 1, 0x01, RBP, target());
+        } else if (o.f & F_STACK) e.rm(0, 1, 0x8D, target(), o.cc ? RSP : RBP, (i32)o.c);
         else e.rm(0, 1, 0x8D, target(), SB, SLOT(o.a, o.aoff));
         put(target(), 8);
         break;
     case OP_SYMADDR:
-        if (o.cc == S_DIRECT) { e.b(0x48); e.b(0x8D); e.b(0x05); e.rel(REL_PC, o.c, (i32)o.imm); } // lea rax, [rip+sym]
+        if (o.cc == S_GUARD) { e.b(0x64); e.b(0x48); e.b(0x8B); e.b(0x04); e.b(0x25); e.d(0x28); } // mov rax, fs:[0x28]
+        else if (o.cc == S_DIRECT) { e.b(0x48); e.b(0x8D); e.b(0x05); e.rel(REL_PC, o.c, (i32)o.imm); } // lea rax, [rip+sym]
         else if (o.cc == S_SECREL) { // Windows thread-locals: the thread's block for this module, plus an offset
             get_a(RCX, 4, false);
             e.b(0x65); e.b(0x48); e.b(0x8B); e.b(0x04); e.b(0x25); e.d(0x58); // mov rax, gs:[0x58]
@@ -806,15 +814,32 @@ HD void encode(Enc& e, const Op* ops, u32 n, u32 idx, const Frame& fr) {
         } else get_a(o.cc, w, sg);
         break;
     }
-    case OP_CALL: e.b(0xE8); e.rel(REL_CALL, o.c, 0); break;
+    case OP_CALL:
+        e.b(0xE8); e.rel(REL_CALL, o.c, 0);
+        if (o.imm) e.alui(5, 1, RSP, (i32)o.imm);
+        break;
     case OP_TAIL:
         if (o.cc) get_a(RAX, 8, false);
-        leave_frame(e, fr.funcs[o.b]);
+        if (w) {
+            // The new arguments may overlap this frame, so they move starting with the last. The return
+            // address moves too. Free registers: r10, r11, and a vector register without an argument.
+            const Func& f = fr.funcs[o.b];
+            const i32 size = (i32)o.imm, up = (i32)(o.imm >> 32) - size;
+            const u32 x = f.win ? 5 : 8;
+            for (u32 i = 0; i < f.regs; i++) e.ld(saved_reg(f.win, i), 8, false, RBP, -8 * (i32)(i + 1));
+            e.ld(R10, 8, false, RBP, 8);
+            e.ld(R11, 8, false, RBP, 0);
+            for (i32 at = size - 8; at >= 0; at -= 8) { e.sse(8, 0x0F10, x, RSP, at); e.sse(8, 0x0F11, x, RBP, 16 + up + at); }
+            e.st(R10, 8, RBP, 8 + up);
+            e.rm(0, 1, 0x8D, RSP, RBP, 8 + up);
+            e.rr(0, 1, 0x89, R11, RBP);
+        } else leave_frame(e, fr.funcs[o.b]);
         if (o.cc) { e.b(0xFF); e.b(0xE0); } else { e.b(0xE9); e.rel(REL_CALL, o.c, 0); }
         break;
     case OP_CALLP: {
         const u32 in = fa ? (u32)RAX : slot_reg(fr, o, o.a);
         if (fa || in) e.rr(0, 0, 0xFF, 2, in); else e.rm(0, 0, 0xFF, 2, SB, SLOT(o.a, o.aoff));
+        if (o.imm) e.alui(5, 1, RSP, (i32)o.imm);
         break;
     }
     case OP_RETGET:
@@ -1028,6 +1053,10 @@ HD void rebase(Op& o, const Base& at) {
     case OP_JMP: o.c += at.op; return;
     case OP_BRZ: case OP_BRNZ: case OP_BREQ: o.c += at.op; o.a += at.slot; return;
     case OP_TAIL: o.a += at.slot; o.b += at.func; return;
+    case OP_LEA:
+        if (!(o.f & F_STACK) || o.cc != 2) break;
+        o.dst += at.slot; o.b += at.func;
+        return;
     case OP_OVF: case OP_SELECT: case OP_CAS: o.c += at.slot; break;
     case OP_VEC: if (((u64)o.imm >> V_HASC | (u64)o.imm >> V_LENS) & 1) o.c += at.slot; break;
     }

@@ -36,7 +36,7 @@ pub const F_TARGET: u8 = 64;
 pub const F_MEM: u8 = 128;
 /// How `SYMADDR` reaches its symbol.
 pub mod access {
-    consts!(u8; DIRECT GOT TLS SECREL);
+    consts!(u8; DIRECT GOT TLS SECREL GUARD);
 }
 /// Bit positions in the `imm` of `VEC`.
 pub mod vec {

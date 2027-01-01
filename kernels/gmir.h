@@ -22,13 +22,15 @@ enum OpCode : u8 {
     OP_NOP = 0,
     OP_FUNC,      // c = function index. Emits the prologue. Large frames call symbol a (__chkstk),
                   // or touch their pages inline if cc == 1
-    OP_RET,       // epilogue + ret
+                  // imm = size of an area for huge variables below the other slots
+    OP_RET,       // epilogue + ret ; imm = bytes of arguments to remove from the stack
     OP_CONST,     // dst:w = imm
     OP_COPY,      // dst = a, c bytes
     // Copies, loads and stores with w = 16 are of vectors.
     OP_LOAD,      // dst = *(ptr in a + imm), c bytes ; cc = 1: volatile, like for OP_STORE
     OP_STORE,     // *(ptr in a + imm) = b, c bytes ; F_BIMM: the number b, sign-extended
-    OP_LEA,       // dst = &a ; F_STACK: dst = rbp + c, or rsp + c if cc == 1
+    OP_LEA,       // dst = &a ; F_STACK: dst = rbp + c, or rsp + c if cc == 1,
+                  // or the start of the frame of function b without the huge area, + imm if cc == 2
     OP_SYMADDR,   // dst = &symbol c + imm ; cc = SymAccess ; S_SECREL: a = _tls_index
     OP_BIN,       // dst:w = a <cc> b ; F_SIGNED, F_BIMM
     OP_OVF,       // same, plus overflow flag byte in slot c, offset 0
@@ -42,7 +44,7 @@ enum OpCode : u8 {
     OP_BREQ,      // if a:w == imm goto c
     OP_ARG,       // register cc = a:w ; F_FLOAT for xmm ; F_STACK: [rsp + c] = a:w, or [rbp + c] if cc == 1
                   // F_BIMM: imm instead of a
-    OP_CALL,      // call symbol c
+    OP_CALL,      // call symbol c ; imm = bytes of arguments that the callee removes, also for OP_CALLP
     OP_CALLP,     // call *(ptr in a)
     OP_RETGET,    // dst:w = return register cc ; F_FLOAT
     OP_RETSET,    // return register cc = a:w ; F_FLOAT
@@ -64,6 +66,7 @@ enum OpCode : u8 {
     OP_VEC,       // dst:w = vector instruction with opcode cc on a, b and (c, 0) ; imm = VecBits
     OP_SAVE,      // dst = registers that Win64 functions preserve and System V ones do not; cc = 1: restore
     OP_TAIL,      // leaves the frame and jumps to symbol c, or to the pointer in a if cc == 1
+                  // w = 1: imm & 0xffffffff bytes of arguments at rsp replace the imm >> 32 that this function got
     // Cleanup code on Windows: a function of its own that uses the frame of the one it belongs to.
     OP_FUNCLET,   // c = function index. Prologue: gets the frame in rdx, continues at the address in rax
     OP_FUNCRET,   // c = function index. Epilogue of the above, and ret
@@ -80,7 +83,7 @@ enum OpFlags : u8 { F_SIGNED = 1, F_BIMM = 2, F_FLOAT = 4, F_STACK = 8,
                    F_RSP = 16, F_RBX = 32 /* what slots are relative to, instead of rbp */,
                    F_TARGET = 64 /* control may arrive here from elsewhere */,
                    F_MEM = 128 /* Windows cleanup code: registers do not hold variables here */ };
-enum SymAccess : u8 { S_DIRECT, S_GOT, S_TLS, S_SECREL };
+enum SymAccess : u8 { S_DIRECT, S_GOT, S_TLS, S_SECREL, S_GUARD }; // S_GUARD: dst = the stack protector's secret, c unused
 enum RelKind : u8 { REL_PC, REL_CALL, REL_GOT, REL_TPOFF, REL_SECREL };
 
 // Fields of OP_VEC's imm. Operands: a in xmm1 or rax, b in xmm2 or rcx, c in xmm0.

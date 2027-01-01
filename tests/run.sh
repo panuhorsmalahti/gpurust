@@ -8,6 +8,7 @@ mkdir -p "$OUT"
 one() {
     n=$1; src=tests/run/$n.rs; o=$OUT/$n; mkdir -p "$o"
     if [[ "$FLAGS" == *panic=abort* ]] && grep -q "^// needs-unwind" "$src"; then echo "skip $n: needs unwinding"; return 0; fi
+    if [[ "$(uname)" != Linux ]] && grep -q "^// only-linux" "$src"; then echo "skip $n: LLVM supports this only on Linux"; return 0; fi
     flags="--edition 2024 -Ccodegen-units=1 -Cdebuginfo=0 $FLAGS"
     rustc $flags "$src" -o "$o/llvm.exe" 2>"$o/llvm.log" || { echo "SKIP $n: LLVM build failed, see $o/llvm.log"; return 1; }
     rm -f "$o/gpu.exe"

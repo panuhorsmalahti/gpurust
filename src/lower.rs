@@ -21,7 +21,7 @@ use rustc_hir::def_id::DefId;
 use rustc_session::config::DebugInfo;
 use rustc_span::{Span, Spanned};
 use rustc_target::callconv::{ArgAbi, CastTarget, FnAbi, IndirectMode, PassMode};
-use rustc_target::spec::{HasTargetSpec, Os, PanicStrategy, Target};
+use rustc_target::spec::{HasTargetSpec, Os, PanicStrategy, StackProtector, Target};
 
 use crate::abi::{Assign, Conv, Loc, SYSV, WIN64};
 use crate::asm::{AsmOperand, RegOperand, symbol_ref};
@@ -482,6 +482,12 @@ pub struct Raw<'a, 'tcx> {
     callee_conv: Conv,
     /// Set for a tail call: the size of the argument area it can use. Cleared if that is too small.
     tail_area: Option<u32>,
+    /// Size of the stack arguments that this function removes, if it does.
+    pops: Option<u32>,
+    /// The next call is to a function that does.
+    callee_pops: bool,
+    /// Bytes used by variables that are too large for the normal part of the frame.
+    huge: u64,
     /// The statement that new slots belong to, or 0 for those that outlive statements.
     scope: u32,
     /// Where the records and slots of this statement start.
@@ -510,7 +516,7 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
         cx.m.funclets.push(u32::MAX);
         let first_call = cx.m.calls.len();
         let conv = if cx.m.linux { Conv::SysV } else { Conv::Win64 };
-        let mut r = Raw { cx, fidx, labels: vec![], first_call, pad: None, conv, callee_conv: conv, tail_area: None, scope: 0, statement: (0, 0), label_at: 0, consts: vec![], retired: rustc_data_structures::fx::FxHashSet::default() };
+        let mut r = Raw { cx, fidx, labels: vec![], first_call, pad: None, conv, callee_conv: conv, tail_area: None, pops: None, callee_pops: false, huge: 0, scope: 0, statement: (0, 0), label_at: 0, consts: vec![], retired: rustc_data_structures::fx::FxHashSet::default() };
         r.op(Op { op: op::FUNC, c: fidx as u32, a: u32::MAX, ..Default::default() });
         r
     }
@@ -548,6 +554,7 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
             match o.op {
                 op::RET => o.c = f,
                 op::TAIL => o.b = f,
+                op::FUNC => o.imm = self.huge as i64,
                 op::SAVE => foreign = true,
                 _ => {}
             }
@@ -574,13 +581,13 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
         // symbol unconditionally would leave an unused undefined symbol for no_std programs.
         let bytes: u64 = m.locals[m.funcs[self.fidx].local_start as usize..]
             .iter().map(|l| l.size as u64 + (1u64 << l.log_align)).sum::<u64>() + m.funcs[self.fidx].out_area as u64;
-        if bytes > i32::MAX as u64 {
-            self.cx.tcx.dcx().fatal("rustc_codegen_gpu does not support stack frames larger than 2 GiB yet");
+        if bytes > i32::MAX as u64 || aligned && self.huge > 0 {
+            self.cx.tcx.dcx().fatal("rustc_codegen_gpu does not support stack frames with several GiB of smaller or specially aligned variables");
         }
         if self.cx.m.linux {
             self.cx.m.ops[start].cc = 1;
         } else {
-            let probe = if bytes >= 4000 { self.cx.sym("__chkstk") } else { 0 };
+            let probe = if bytes + self.huge >= 4000 { self.cx.sym("__chkstk") } else { 0 };
             self.cx.m.ops[start].a = probe;
         }
     }
@@ -838,7 +845,9 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
         let usual = self.default_conv();
         let conv = std::mem::replace(&mut self.callee_conv, usual);
         let mut abi = Assign::new(conv);
-        let tail = self.tail_area;
+        let pops = std::mem::take(&mut self.callee_pops);
+        // Functions that remove their arguments can be given another size of them.
+        let tail = self.tail_area.filter(|_| !pops);
         let (mut regs, mut stack) = (vec![], vec![]);
         for &a in args {
             let mut put = |s: S, w: u64, f: u8, l: Loc| {
@@ -906,6 +915,15 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
         }
         let f = &mut self.cx.m.funcs[self.fidx];
         f.out_area = f.out_area.max(abi.area());
+        let size = abi.area().next_multiple_of(16);
+        if self.tail_area.is_some() {
+            let o = Op { op: op::TAIL, w: 1, imm: size as i64 | (self.pops.unwrap() as i64) << 32, ..Default::default() };
+            return self.op(match callee {
+                Callee::Sym(c) => Op { c, ..o },
+                Callee::Ptr(p) => Op { cc: 1, a: p.0, aoff: p.1, ..o },
+            });
+        }
+        let imm = if pops { size as i64 } else { 0 };
         if self.cx.unwinds {
             let (pad, action) = self.pad.unwrap_or((u32::MAX, PadAction::Cleanup));
             let op = self.cx.m.ops.len() as u32;
@@ -915,8 +933,8 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
             }
         }
         self.op(match callee {
-            Callee::Sym(c) => Op { op: op::CALL, c, ..Default::default() },
-            Callee::Ptr(p) => Op { op: op::CALLP, a: p.0, aoff: p.1, ..Default::default() },
+            Callee::Sym(c) => Op { op: op::CALL, c, imm, ..Default::default() },
+            Callee::Ptr(p) => Op { op: op::CALLP, a: p.0, aoff: p.1, imm, ..Default::default() },
         });
     }
     fn retget(&mut self, d: S, w: u64, reg: u8, f: u8) {
@@ -941,7 +959,12 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
 // ---------------------------------------------------------------------------------------------
 // MIR function lowering
 
+/// Variables of this size have their own part of the frame: the distance to them may not fit into 32 bits.
+const HUGE: u64 = 1 << 30;
+
 pub struct Fx<'a, 'tcx> {
+    /// Whether the frame contains the stack protector's value.
+    guard: bool,
     r: Raw<'a, 'tcx>,
     tcx: TyCtxt<'tcx>,
     instance: Instance<'tcx>,
@@ -1010,11 +1033,12 @@ pub fn lower_fn<'tcx>(cx: &mut ModCx<'tcx>, instance: Instance<'tcx>, linkage: L
     let mut r = Raw::begin(cx, sym);
     let blocks = mir.basic_blocks.iter().map(|_| r.label()).collect();
     let mut fx = Fx {
-        r, tcx, instance, mir, abi, blocks, locals: vec![], ret_ptr: None, exc: None, pads: vec![], saved: None, arg_ptrs: vec![], arg_area: 0, tail: false, moved: vec![], in_cleanup: false, caller_loc: None, span: mir.span, inline_sites: Default::default(),
+        guard: false, r, tcx, instance, mir, abi, blocks, locals: vec![], ret_ptr: None, exc: None, pads: vec![], saved: None, arg_ptrs: vec![], arg_area: 0, tail: false, moved: vec![], in_cleanup: false, caller_loc: None, span: mir.span, inline_sites: Default::default(),
     };
     let info = SourceInfo::outermost(mir.span);
     fx.mark_line(info);
     if fx.prologue() {
+        fx.place_guard();
         fx.body();
     }
     fx.r.end();
@@ -1058,6 +1082,12 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
     }
     fn stack(&mut self, layout: TyAndLayout<'tcx>) -> Place<'tcx> {
         let (size, align) = (layout.size.bytes(), layout.align.bytes());
+        if size >= HUGE && align <= 16 {
+            self.r.huge += size.next_multiple_of(16);
+            let (p, b, at) = (self.tmp(8), self.r.fidx as u32, self.r.huge);
+            self.op(Op { op: op::LEA, f: F_STACK, cc: 2, dst: p.0, b, imm: -(at as i64), ..Default::default() });
+            return Place { base: Base::Ptr(p), off: 0, meta: None, layout };
+        }
         let s = match self.halves(layout) {
             Some([(_, a), (at, b)]) if align <= 16 && a <= 8 && b <= 8 && at == a.next_multiple_of(b) && align >= b => {
                 self.pair_slot(size, align, a, b, at)
@@ -1575,6 +1605,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             self.copy(d, s, size);
         }
         self.arg_area = n.area();
+        self.r.pops = (abi.conv == CanonAbi::RustTail).then(|| n.area().next_multiple_of(16));
         if let Some(area) = varargs {
             let list = self.layout(self.mono(mir.local_decls[mir.args_iter().last().unwrap()].ty));
             incoming.push(self.va_list(list, area, &n));
@@ -1749,11 +1780,67 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         }
     }
 
+    /// Puts a secret value next to the saved rbp and the return address.
+    fn place_guard(&mut self) {
+        let wanted = match self.tcx.sess.stack_protector() {
+            StackProtector::None => false,
+            StackProtector::All => true,
+            StackProtector::Strong => {
+                let mut array = self.mir.local_decls.iter().any(|d| self.mono(d.ty).is_array());
+                for s in self.mir.basic_blocks.iter().flat_map(|b| &b.statements) {
+                    if let StatementKind::Assign(a) = &s.kind && let Rvalue::Ref(_, _, p) | Rvalue::RawPtr(_, p) = &a.1 {
+                        array |= !p.is_indirect();
+                    }
+                }
+                array
+            }
+        };
+        if !wanted {
+            return;
+        }
+        if !self.r.cx.m.linux {
+            self.tcx.dcx().warn("rustc_codegen_gpu supports -Zstack-protector only on Linux, so functions are not protected");
+            return;
+        }
+        let f = self.r.fidx;
+        self.r.cx.m.funcs[f].reserved = 16;
+        let p = self.tmp(8);
+        self.op(Op { op: op::LEA, f: F_STACK, c: -8i32 as u32, dst: p.0, ..Default::default() });
+        let v = self.secret();
+        self.op(Op { op: op::STORE, cc: 1, a: p.0, b: v.0, c: 8, ..Default::default() });
+        self.guard = true;
+    }
+
+    fn secret(&mut self) -> S {
+        let v = self.tmp(8);
+        self.op(Op { op: op::SYMADDR, cc: access::GUARD, dst: v.0, ..Default::default() });
+        v
+    }
+
+    /// Stops the program if something overwrote that value. To be used before leaving the frame.
+    fn check_guard(&mut self) {
+        if !self.guard {
+            return;
+        }
+        // A new address: the slot with the old one may have been overwritten too.
+        let (p, v) = (self.tmp(8), self.tmp(8));
+        self.op(Op { op: op::LEA, f: F_STACK, c: -8i32 as u32, dst: p.0, ..Default::default() });
+        self.op(Op { op: op::LOAD, cc: 1, a: p.0, dst: v.0, c: 8, ..Default::default() });
+        let good = self.secret();
+        let same = self.cmp(cmp::EQ, 8, false, v, Rhs::S(good));
+        let fine = self.r.label();
+        self.br(op::BRNZ, same, 1, fine);
+        self.call_lib("__stack_chk_fail", &[], false);
+        self.trap();
+        self.place_label(fine);
+    }
+
     fn leave(&mut self) {
         if let Some(s) = self.saved {
             self.op(Op { op: op::SAVE, dst: s, cc: 1, ..Default::default() });
         }
-        self.op(Op { op: op::RET, ..Default::default() });
+        let imm = self.r.pops.unwrap_or(0) as i64;
+        self.op(Op { op: op::RET, imm, ..Default::default() });
     }
 
     fn receive_parts(&mut self, n: &mut Assign, t: u32, parts: &[Part]) {
@@ -1816,6 +1903,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
     }
 
     fn ret(&mut self) {
+        self.check_guard();
         let v = self.read(self.locals[0]);
         if let Some(parts) = self.slot_parts(&self.abi.ret) {
             let t = self.cast_slot(v.layout, &parts);
@@ -1857,7 +1945,10 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         // A tail call cannot pass pointers into this frame: such arguments replace the ones that this
         // function got, which are of the same type, once all of them have been computed.
         let mut replace = vec![];
-        let reuse = |fx: &Self, i: usize| if fx.tail { fx.arg_ptrs.get(i).copied().flatten() } else { None };
+        let reuse = |fx: &Self, i: usize| {
+            let same = fx.tail && i < args.len() && fx.abi.args.get(i).is_some_and(|a| a.layout.size == args[i].layout.size);
+            if same { fx.arg_ptrs.get(i).copied().flatten() } else { None }
+        };
         let ptr = |s| Arg::Val(s, 8, 0);
         if matches!(abi.ret.mode, PassMode::Indirect { .. }) {
             out.push(ptr(self.addr(dest)));
@@ -1917,6 +2008,9 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                     } else if *mode == IndirectMode::OnStack {
                         Arg::ByVal(p, size, attrs.pointee_align.unwrap_or(a.layout.align).bytes())
                     } else {
+                        if self.tail {
+                            self.unsup("tail calls that pass a variable of this function by reference");
+                        }
                         ptr(p)
                     });
                 }
@@ -1931,11 +2025,13 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             self.write(Place { base: Base::Ptr(p), off: 0, meta: None, layout: v.layout }, v);
         }
         if self.tail {
-            if conv != self.r.conv || self.saved.is_some() {
+            if conv != self.r.conv || self.saved.is_some() || self.r.pops.is_some() != (abi.conv == CanonAbi::RustTail) {
                 return self.unsup("tail calls between calling conventions");
             }
             self.r.tail_area = Some(self.arg_area);
             self.r.callee_conv = conv;
+            self.r.callee_pops = abi.conv == CanonAbi::RustTail;
+            self.check_guard();
             self.call_with(callee, &out, abi.c_variadic);
             if self.r.tail_area.take().is_none() {
                 self.unsup("tail calls to functions that need more space for arguments than the caller has");
@@ -1948,6 +2044,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             self.op(Op { op: op::SAVE, dst: s, ..Default::default() });
         }
         self.r.callee_conv = conv;
+        self.r.callee_pops = abi.conv == CanonAbi::RustTail;
         self.call_with(callee, &out, abi.c_variadic);
         if let Some(s) = save {
             self.op(Op { op: op::SAVE, dst: s, cc: 1, ..Default::default() });
