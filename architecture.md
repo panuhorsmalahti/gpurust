@@ -360,7 +360,7 @@ About 200 more on each are skipped with a reason. Some cannot be judged because 
 
 The measurements in section 8 fail a gate for debug builds, but show that release builds gain the most. The order of what follows:
 
-1. **Better release builds** (section 5.2): inlined functions in debug info, loads of values that do not change, and then moving the passes to the GPU.
+1. **Better release builds** (section 5.2): loads of values that do not change, and then moving the passes to the GPU.
 2. **Monomorphization on the GPU** (M2).
 3. **Parsing and name resolution** (M4), and **type checking** (M5), which is where most of the time goes. High risk.
 4. **Linux support** (section 16): test on a Linux machine with an NVIDIA GPU. This needs hardware.
@@ -400,7 +400,7 @@ Threads exchange records within a block before encoding, so that neighbouring la
 
 **LLVM's remaining roles.** The installed `rustc` assembles inline assembly, and compiles calls to LLVM intrinsics that `src/x86.rs` has no instruction for.
 
-**Not supported yet:** debug info for variables and types, 128-bit atomics, LTO (ignored with a warning), stack protectors, sanitizers, and the calling conventions of interrupts and of other languages' runtimes.
+**Not supported yet:** debug info for variables and types, 128-bit atomics, LTO (ignored with a warning), stack protectors on Windows (ignored with a warning), sanitizers, and the calling conventions of interrupts and of other languages' runtimes.
 
 **Usage:** see [README.md](README.md). `gpurust` and `cargo gpurust` wrap `rustc` and `cargo` with the backend flags. `GPURUST_BACKEND` selects `gpu` (default), `cpu`, or `verify`, which runs both and requires identical output. `tests/run.sh` compares program behaviour with LLVM builds.
 

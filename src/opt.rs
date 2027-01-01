@@ -2,6 +2,7 @@
 //! calls through traits are resolved. Each pass looks at one function, and inlining also at finished
 //! callees, so that this can move to the GPU.
 use rustc_data_structures::fx::{FxHashMap, FxHashSet};
+use smallvec::{SmallVec, smallvec};
 
 use crate::{debug::Debug, gmir::*, module::*};
 
@@ -443,8 +444,11 @@ fn expand(b: &mut Body, old: &[Rec], k: usize, c: &Body, out: &mut Vec<Rec>) -> 
 
 fn optimize(b: &mut Body, copies: &FxHashSet<u32>) {
     join_pairs(b);
+    // Whether lifetimes can be tracked
+    let mut small = false;
     for round in 0..10 {
         drop_markers(b, false);
+        drop_slots(b);
         let mut changed = known_values(b);
         changed |= name_copies(b, copies);
         changed |= open_copies(b, copies);
@@ -454,19 +458,46 @@ fn optimize(b: &mut Body, copies: &FxHashSet<u32>) {
         changed |= remove_dead(b);
         shorten_jumps(b);
         changed |= select_values(b);
-        if let Some(life) = lifetimes(b) {
-            changed |= remove_unread(b, &life);
-            split_values(b, &life);
-            if let Some(life) = lifetimes(b) { changed |= merge_copies(b, life) }
+        let mut life = lifetimes(b);
+        if let Some(l) = &life {
+            let removed = remove_unread(b, l);
+            changed |= removed;
+            if split_values(b, l) || removed { life = lifetimes(b) }
         }
+        small = life.is_some();
+        if let Some(life) = life { changed |= merge_copies(b, life) }
         if !changed || round > 0 && b.recs.len() > LARGE { break }
     }
-    if lifetimes(b).is_some() {
+    if small {
         arrange(b);
         // Repeated conditions get variables of their own.
-        if let Some(life) = lifetimes(b) { split_values(b, &life) }
+        if let Some(life) = lifetimes(b) { split_values(b, &life); }
     }
     mark_vectors(b);
+}
+
+/// Removes slots that nothing refers to, as the time of many passes depends on their number.
+fn drop_slots(b: &mut Body) {
+    let n = b.slots.len();
+    let mut used = vec![false; n];
+    for r in &b.recs {
+        let (fields, k) = refs(&r.o);
+        for &(f, ..) in &fields[..k] { used[get(&r.o, f).0 as usize] = true }
+    }
+    for s in 1..n { if b.slots[s].glued != 0 { (used[s - 1], used[s]) = (used[s - 1] | used[s], used[s - 1] | used[s]) } }
+    let mut at = vec![0u32; n];
+    let mut count = 0;
+    for s in 0..n { at[s] = count; count += used[s] as u32 }
+    if count as usize == n { return }
+    let mut s = 0;
+    b.slots.retain(|_| { s += 1; used[s - 1] });
+    for r in &mut b.recs {
+        let (fields, k) = refs(&r.o);
+        for &(f, ..) in &fields[..k] {
+            let (s, off) = get(&r.o, f);
+            set(&mut r.o, f, (at[s as usize], off));
+        }
+    }
 }
 
 /// Removes marks where variables end, from all or from those whose uses are known without.
@@ -1021,14 +1052,25 @@ fn fold(o: &Op, x: i64, y: i64) -> Option<i64> {
     })
 }
 
+/// Small sets of numbers, in order
+fn insert(set: &mut Few, x: u32) -> bool {
+    set.binary_search(&x).map_err(|at| set.insert(at, x)).is_err()
+}
+fn has(set: &Few, x: u32) -> bool { set.binary_search(&x).is_ok() }
+
 /// Gives the parts of structs slots of their own, where no record needs them together.
 fn split_slots(b: &mut Body) -> bool {
     let c = count(b);
     let n = b.slots.len();
     let glued = |s: usize| b.slots[s].glued != 0 || b.slots.get(s + 1).is_some_and(|l| l.glued != 0);
     let free: Vec<bool> = (0..n).map(|s| c[s].opaque == 0 && b.slots[s].size > 1 && b.slots[s].size <= 4096 && !glued(s)).collect();
+    // Often there is nothing to do.
+    if !b.recs.iter().any(|r| {
+        let (fields, k) = refs(&r.o);
+        fields[..k].iter().any(|&(f, w, _)| { let s = get(&r.o, f); free[s.0 as usize] && (s.1 > 0 || w < b.slots[s.0 as usize].size) })
+    }) { return false }
     // Places where a slot may be cut, and ranges that must stay whole.
-    let mut cuts: Vec<FxHashSet<u32>> = vec![Default::default(); n];
+    let mut cuts: Vec<Few> = vec![smallvec![]; n];
     let mut whole: Vec<Vec<(u32, u32)>> = vec![vec![]; n];
     // Copies that can be done in parts: destination or none, source or none, size.
     let mut soft: Vec<(S, S, u32)> = vec![];
@@ -1047,7 +1089,8 @@ fn split_slots(b: &mut Body) -> bool {
         for &(f, w, how) in &fields[..k] {
             let s = get(o, f);
             if how == How::Opaque || !free[s.0 as usize] { continue }
-            cuts[s.0 as usize].extend([s.1, s.1 + w]);
+            insert(&mut cuts[s.0 as usize], s.1);
+            insert(&mut cuts[s.0 as usize], s.1 + w);
             if !(is_soft && (s == dst || s == src)) { whole[s.0 as usize].push((s.1, s.1 + w)) }
         }
     }
@@ -1059,12 +1102,12 @@ fn split_slots(b: &mut Body) -> bool {
             for (x, y) in [(d, s), (s, d)] {
                 if !free_at(x.0) || !free_at(y.0) { continue }
                 let add: Vec<u32> = cuts[x.0 as usize].iter().filter(|c| **c > x.1 && **c < x.1 + len).map(|c| c - x.1 + y.1).collect();
-                for a in add { more |= cuts[y.0 as usize].insert(a) }
+                for a in add { more |= insert(&mut cuts[y.0 as usize], a) }
             }
         }
         if !more { break }
     }
-    let mut bad: Vec<FxHashSet<u32>> = (0..n).map(|s| cuts[s].iter().copied().filter(|c| whole[s].iter().any(|r| r.0 < *c && *c < r.1)).collect()).collect();
+    let mut bad: Vec<Few> = (0..n).map(|s| cuts[s].iter().copied().filter(|c| whole[s].iter().any(|r| r.0 < *c && *c < r.1)).collect()).collect();
     loop {
         let mut more = false;
         for &(d, s, len) in &soft {
@@ -1073,9 +1116,9 @@ fn split_slots(b: &mut Body) -> bool {
                 // Also where the limit above left the sides different.
                 let add: Vec<u32> = cuts[y.0 as usize].iter().copied().filter(|c| *c > y.1 && *c < y.1 + len).filter(|c| {
                     let other = c - y.1 + x.1;
-                    !cuts[x.0 as usize].contains(&other) || bad[x.0 as usize].contains(&other)
+                    !has(&cuts[x.0 as usize], other) || has(&bad[x.0 as usize], other)
                 }).collect();
-                for a in add { more |= bad[y.0 as usize].insert(a) }
+                for a in add { more |= insert(&mut bad[y.0 as usize], a) }
             }
         }
         if !more { break }
@@ -1086,7 +1129,7 @@ fn split_slots(b: &mut Body) -> bool {
     for s in 0..n {
         if !free[s] || c[s].reads + c[s].writes == 0 { continue }
         let l = b.slots[s];
-        let mut at: Vec<u32> = cuts[s].iter().copied().filter(|c| !bad[s].contains(c) && *c < l.size).collect();
+        let mut at: Vec<u32> = cuts[s].iter().copied().filter(|c| !has(&bad[s], *c) && *c < l.size).collect();
         at.push(0);
         at.sort_unstable();
         at.dedup();
@@ -1353,11 +1396,14 @@ struct Life {
     /// Whether the rest is known for a slot: it is always written as a whole.
     tracked: Vec<bool>,
     /// Inclusive stretches of time, in order.
-    spans: Vec<Vec<(u32, u32)>>,
-    defs: Vec<Vec<u32>>,
+    spans: Vec<Spans>,
+    defs: Vec<Few>,
     /// Times and slots of writes that nothing reads.
-    unread: FxHashSet<(u32, u32)>,
+    unread: Vec<(u32, u32)>,
 }
+
+type Spans = SmallVec<[(u32, u32); 2]>;
+type Few = SmallVec<[u32; 4]>;
 
 /// None if the function is too large.
 fn lifetimes(b: &Body) -> Option<Life> {
@@ -1411,8 +1457,8 @@ fn lifetimes(b: &Body) -> Option<Life> {
             }
         }
     }
-    let mut next: Vec<Vec<u32>> = vec![vec![]; count];
-    let mut before: Vec<Vec<u32>> = vec![vec![]; count];
+    let mut next: Vec<Few> = vec![smallvec![]; count];
+    let mut before: Vec<Few> = vec![smallvec![]; count];
     for k in 0..count {
         successors(&b.recs[from[k + 1] as usize - 1], from[k + 1], |t| if (t as usize) < b.recs.len() {
             let t = block_of(t) as u32;
@@ -1440,11 +1486,11 @@ fn lifetimes(b: &Body) -> Option<Life> {
     }
 
     // Walking backwards gives the spans in reverse.
-    let mut spans: Vec<Vec<(u32, u32)>> = vec![vec![]; n];
-    let mut defs: Vec<Vec<u32>> = vec![vec![]; n];
+    let mut spans: Vec<Spans> = vec![smallvec![]; n];
+    let mut defs: Vec<Few> = vec![smallvec![]; n];
     let mut until = vec![u32::MAX; n];
     let mut open = vec![];
-    let mut unread = FxHashSet::default();
+    let mut unread = vec![];
     for k in (0..count).rev() {
         let (start, end) = (2 * from[k], 2 * from[k + 1] - 1);
         for (w, bits) in live_out[k * words..(k + 1) * words].iter().enumerate() {
@@ -1463,7 +1509,7 @@ fn lifetimes(b: &Body) -> Option<Life> {
                 let s = get(&r.o, f).0 as usize;
                 if how == How::Write && tracked[s] {
                     let to = std::mem::replace(&mut until[s], u32::MAX);
-                    if to == u32::MAX { unread.insert((2 * i + 1, s as u32)); }
+                    if to == u32::MAX { unread.push((2 * i + 1, s as u32)); }
                     spans[s].push((2 * i + 1, if to == u32::MAX { 2 * i + 1 } else { to }));
                     defs[s].push(2 * i + 1);
                 }
@@ -1479,6 +1525,7 @@ fn lifetimes(b: &Body) -> Option<Life> {
         }
     }
     for s in 0..n { spans[s].reverse(); defs[s].reverse() }
+    unread.sort_unstable();
     Some(Life { tracked, spans, defs, unread })
 }
 
@@ -1499,7 +1546,7 @@ fn remove_unread(b: &mut Body, life: &Life) -> bool {
         let (fields, n) = refs(&o);
         let dead = fields[..n].iter().all(|&(f, _, how)| {
             let s = get(&o, f).0;
-            how != How::Write || life.unread.contains(&(2 * i as u32 + 1, s))
+            how != How::Write || life.unread.binary_search(&(2 * i as u32 + 1, s)).is_ok()
         });
         if dead {
             b.recs[i].o = Op { f: o.f & F_TARGET, ..Default::default() };
@@ -1510,7 +1557,8 @@ fn remove_unread(b: &mut Body, life: &Life) -> bool {
 }
 
 /// Gives values that live within one block variables of their own.
-fn split_values(b: &mut Body, life: &Life) {
+fn split_values(b: &mut Body, life: &Life) -> bool {
+    let before = b.slots.len();
     let from = blocks(b, true);
     let mut left: Vec<u32> = life.defs.iter().map(|d| d.len() as u32).collect();
     let mut now: FxHashMap<u32, u32> = Default::default();
@@ -1540,6 +1588,7 @@ fn split_values(b: &mut Body, life: &Life) {
             b.recs[i as usize].o = o;
         }
     }
+    b.slots.len() != before
 }
 
 /// Makes one variable of the two sides of a copy, unless one is written while the other is needed.
@@ -1572,9 +1621,10 @@ fn merge_copies(b: &mut Body, mut life: Life) -> bool {
         }));
         if clash { continue }
         let (sx, sy) = (std::mem::take(&mut life.spans[x as usize]), std::mem::take(&mut life.spans[y as usize]));
-        let mut all = [sx, sy].concat();
+        let mut all = sx;
+        all.extend(sy);
         all.sort_unstable();
-        let mut merged: Vec<(u32, u32)> = vec![];
+        let mut merged = Spans::new();
         for s in all {
             match merged.last_mut() {
                 Some(p) if s.0 <= p.1 => p.1 = p.1.max(s.1),

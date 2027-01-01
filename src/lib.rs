@@ -16,6 +16,7 @@ extern crate rustc_span;
 extern crate rustc_structures;
 extern crate rustc_symbol_mangling;
 extern crate rustc_target;
+extern crate smallvec;
 // Prevents duplicating statics that already live in the host rustc process.
 #[allow(unused_extern_crates)]
 extern crate rustc_driver;
