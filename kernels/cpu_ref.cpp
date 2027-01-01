@@ -1,24 +1,24 @@
 // CPU reference build of the GPU pipeline, for differential testing.
 #include "codegen.h"
 
-// depth has room for n + 1 values; uses and weight, which start as zeros, for one per local.
+// depth, run and spans have room for n + 1 values, and uses for one per local. All start as zeros.
 extern "C" void cpu_layout_and_size(const Op* ops, u32 n, Func* funcs, u32 nf, const Local* locals, u32 nl,
-                                    u32* depth, u32* uses, u32* weight,
+                                    u32* depth, u32* run, Span* spans, Use* uses,
                                     u32* off, u32* op_off, u32* rel_idx, u32* code_len, u32* rel_len) {
     for (u32 i = 0; i < n; i++)
         if (back_edge(ops[i], i)) { depth[ops[i].c]++; depth[i + 1]--; }
-    u32 d = 0;
-    for (u32 i = 0; i < n; i++) {
-        d += depth[i];
-        Ref r;
-        for (u32 k = 0; slot_ref(ops[i], k, r); k++) {
-            if (r.slot >= nl) continue;
-            uses[r.slot]++;
-            weight[r.slot] += loop_weight(d);
-            if (!fits(ops[i], r, locals[r.slot])) uses[r.slot] |= NOT_PLAIN;
-        }
+    for (u32 i = 1; i < n; i++) depth[i] += depth[i - 1];
+    for (u32 i = 0, runs = 0; i < n; i++) {
+        if (depth[i] && (i == 0 || !depth[i - 1])) { spans[runs].not_first = ~i; runs++; }
+        run[i] = runs ? runs - 1 : 0;
+        if (depth[i]) spans[run[i]].last = i;
     }
-    for (u32 i = 0; i < nf; i++) layout_frame(funcs[i], locals, uses, weight, off);
+    for (u32 i = 0; i < n; i++) {
+        Ref r;
+        for (u32 k = 0; slot_ref(ops[i], k, r); k++)
+            if (r.slot < nl) note_use(ops[i], i, r, locals, nl, depth[i], spans[run[i]], uses);
+    }
+    for (u32 i = 0; i < nf; i++) layout_frame(funcs[i], locals, uses, off);
     u32 c = 0, r = 0;
     for (u32 i = 0; i < n; i++) {
         Enc e = {nullptr, 0, 0, 0, 0, 0};
@@ -30,7 +30,7 @@ extern "C" void cpu_layout_and_size(const Op* ops, u32 n, Func* funcs, u32 nf, c
     *code_len = c; *rel_len = r;
 }
 
-extern "C" void cpu_emit(const Op* ops, u32 n, const Func* funcs, const u32* uses, const u32* off, const u32* op_off,
+extern "C" void cpu_emit(const Op* ops, u32 n, const Func* funcs, const Use* uses, const u32* off, const u32* op_off,
                          const u32* rel_idx, u8* code, Reloc* relocs) {
     for (u32 i = 0; i < n; i++) {
         Enc e = {code + op_off[i], 0, 0, 0, 0, 0};

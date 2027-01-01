@@ -484,6 +484,14 @@ pub struct Raw<'a, 'tcx> {
     tail_area: Option<u32>,
     /// The statement that new slots belong to, or 0 for those that outlive statements.
     scope: u32,
+    /// Where the records and slots of this statement start.
+    statement: (usize, usize),
+    /// The record after the last label.
+    label_at: usize,
+    /// Temporaries whose value went elsewhere, see `retarget`.
+    /// Temporaries that hold a constant.
+    consts: Vec<(u32, u128)>,
+    retired: rustc_data_structures::fx::FxHashSet<u32>,
 }
 
 impl<'a, 'tcx> Raw<'a, 'tcx> {
@@ -500,7 +508,7 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
         cx.m.funclets.push(u32::MAX);
         let first_call = cx.m.calls.len();
         let conv = if cx.m.linux { Conv::SysV } else { Conv::Win64 };
-        let mut r = Raw { cx, fidx, labels: vec![], first_call, pad: None, conv, callee_conv: conv, tail_area: None, scope: 0 };
+        let mut r = Raw { cx, fidx, labels: vec![], first_call, pad: None, conv, callee_conv: conv, tail_area: None, scope: 0, statement: (0, 0), label_at: 0, consts: vec![], retired: rustc_data_structures::fx::FxHashSet::default() };
         r.op(Op { op: op::FUNC, c: fidx as u32, a: u32::MAX, ..Default::default() });
         r
     }
@@ -575,14 +583,81 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
         }
     }
 
-    pub fn op(&mut self, o: Op) {
+    /// A slot for two scalars of `a` and `b` bytes, the second of which is at offset `at`.
+    fn pair_slot(&mut self, size: u64, align: u64, a: u64, b: u64, at: u64) -> u32 {
+        let s = self.slot(at, align);
+        self.cx.m.locals[s as usize].width = a as u16;
+        let t = self.slot(size - at, b);
+        let l = &mut self.cx.m.locals[t as usize];
+        (l.width, l.glued) = (b as u16, 1);
+        s
+    }
+    /// Where the second part of a slot starts, if it has one.
+    fn split(&self, s: u32) -> Option<u32> {
+        let l = &self.cx.m.locals;
+        l.get(s as usize + 1).filter(|n| n.glued != 0).map(|_| l[s as usize].size)
+    }
+    pub fn op(&mut self, mut o: Op) {
+        for (slot, off) in [(&mut o.dst, &mut o.doff), (&mut o.a, &mut o.aoff), (&mut o.b, &mut o.boff)] {
+            if *off > 0 && let Some(at) = self.split(*slot) && *off >= at {
+                (*slot, *off) = (*slot + 1, *off - at);
+            }
+        }
+        // Registers are not for slots of statements that contain loops, as these are not followed.
+        if matches!(o.op, op::JMP | op::BRZ | op::BRNZ | op::BREQ) && self.scope != 0
+            && let at = self.labels[o.c as usize] && at != u32::MAX && at as usize >= self.statement.0
+        {
+            for l in &mut self.cx.m.locals[self.statement.1..] {
+                l.width *= (l.scope == 0) as u16;
+            }
+        }
+        debug_assert!(![o.dst, o.a, o.b].iter().any(|s| *s != 0 && self.retired.contains(s)) || matches!(o.op, op::STORE | op::THUNK), "use of a retired slot: {o:?}");
         self.cx.m.ops.push(o);
+    }
+    /// Starts a statement: slots from here on only live until the next one.
+    fn next_statement(&mut self) {
+        self.scope += 1;
+        self.statement = (self.cx.m.ops.len(), self.cx.m.locals.len());
+        self.consts.clear();
+    }
+    /// Makes the last record write its result to `d` instead of the temporary `s`, which must not be
+    /// used afterwards. Returns whether that was possible.
+    fn retarget(&mut self, d: S, s: S, size: u64) -> bool {
+        let m = &mut self.cx.m;
+        let last = m.ops.len() - 1;
+        let o = m.ops[last];
+        let width = match o.op {
+            op::BIN | op::SELECT | op::FBIN | op::FSQRT | op::RETGET => o.w,
+            op::UN if matches!(o.cc, un::CLZ | un::CTZ | un::POPCNT) => 4,
+            op::UN => o.w,
+            op::CMP | op::FCMP => 1,
+            op::EXT | op::F2I | op::I2F | op::F2F => o.cc,
+            op::SYMADDR | op::LEA => 8,
+            _ => return false,
+        } as u64;
+        if self.label_at > last || (o.dst, o.doff) != s || o.w > 8 && o.op != op::CMP || width != size
+            || !matches!(size, 1 | 2 | 4 | 8) || m.locals[s.0 as usize].scope == 0 || d.0 == s.0
+        {
+            return false;
+        }
+        m.ops.pop();
+        self.op(Op { dst: d.0, doff: d.1, ..o });
+        if cfg!(debug_assertions) {
+            self.retired.insert(s.0);
+        }
+        true
     }
     fn slot(&mut self, size: u64, align: u64) -> u32 {
         let Ok(size) = u32::try_from(size) else {
             self.cx.tcx.dcx().fatal("rustc_codegen_gpu: stack slot larger than 4 GiB")
         };
-        self.cx.m.locals.push(gmir::Local { size, align: align as u32, scope: self.scope });
+        self.cx.m.locals.push(gmir::Local {
+            size,
+            align: align as u32,
+            scope: self.scope,
+            width: if matches!(size, 1 | 2 | 4 | 8) { size as u16 } else { 0 },
+            glued: 0,
+        });
         self.cx.m.locals.len() as u32 - 1
     }
     fn tmp(&mut self, size: u64) -> S {
@@ -594,6 +669,7 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
     }
     fn place_label(&mut self, l: u32) {
         self.labels[l as usize] = self.cx.m.ops.len() as u32;
+        self.label_at = self.cx.m.ops.len();
     }
     fn jmp(&mut self, l: u32) {
         self.op(Op { op: op::JMP, c: l, ..Default::default() });
@@ -620,6 +696,9 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
     fn konst(&mut self, v: u128, size: u64) -> S {
         let d = self.tmp(size);
         self.konst_to(d, v, size);
+        if self.scope != 0 {
+            self.consts.push((d.0, v));
+        }
         d
     }
     fn symaddr(&mut self, sym: u32, add: i64) -> S {
@@ -644,6 +723,10 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
         self.op(r);
     }
     fn bin(&mut self, k: u8, w: u64, sg: bool, a: S, b: Rhs) -> S {
+        if let (bin::MUL, 1..=8, Rhs::I(i @ 1..)) = (k, w, &b) && i.count_ones() == 1 {
+            let by = i.trailing_zeros() as i64;
+            return if by == 0 { a } else { self.bin(bin::SHL, w, sg, a, Rhs::I(by)) };
+        }
         let d = self.tmp(w);
         self.bin_to(d, op::BIN, k, w, sg, a, b, 0);
         d
@@ -711,7 +794,10 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
         self.op(Op { op: op::STORE, a: p.0, aoff: p.1, b: v.0, boff: v.1, imm: off, c: size as u32, ..Default::default() });
     }
     fn copy(&mut self, d: S, s: S, size: u64) {
-        if d != s && size > 0 {
+        if size == 16 && d != s && d.0 != s.0 && [d, s].iter().any(|x| x.1 == 0 && self.split(x.0) == Some(8)) {
+            self.copy(d, s, 8);
+            self.copy((d.0, d.1 + 8), (s.0, s.1 + 8), 8);
+        } else if d != s && size > 0 {
             self.op(Op { op: op::COPY, dst: d.0, doff: d.1, a: s.0, aoff: s.1, c: size as u32, ..Default::default() });
         }
     }
@@ -752,7 +838,13 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
         let (mut regs, mut stack) = (vec![], vec![]);
         for &a in args {
             let mut put = |s: S, w: u64, f: u8, l: Loc| {
-                let o = Op { op: op::ARG, w: w as u8, f: f & F_SIGNED, a: s.0, aoff: s.1, ..Default::default() };
+                let mut o = Op { op: op::ARG, w: w as u8, f: f & F_SIGNED, a: s.0, aoff: s.1, ..Default::default() };
+                if !matches!(l, Loc::Xmm(_)) && w <= 8 && s.1 == 0
+                    && let Some(&(_, v)) = self.consts.iter().rev().take(8).find(|c| c.0 == s.0)
+                {
+                    let imm = if f & F_SIGNED != 0 { sext(v, w) } else { (v & (u128::MAX >> (128 - 8 * w))) as i64 };
+                    (o.a, o.aoff, o.f, o.imm) = (0, 0, o.f | F_BIMM, imm);
+                }
                 match l {
                     Loc::Gpr(r) => regs.push(Op { cc: r, ..o }),
                     Loc::Xmm(r) => regs.push(Op { cc: r, f: F_FLOAT, ..o }),
@@ -953,8 +1045,19 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
 
     // --- places and values ---
 
+    /// Offsets and sizes of the scalars in a pair.
+    fn halves(&self, l: TyAndLayout<'tcx>) -> Option<[(u64, u64); 2]> {
+        let BackendRepr::ScalarPair { a, b, b_offset } = l.backend_repr else { return None };
+        Some([(0, a.size(&*self.r.cx).bytes()), (b_offset.bytes(), b.size(&*self.r.cx).bytes())])
+    }
     fn stack(&mut self, layout: TyAndLayout<'tcx>) -> Place<'tcx> {
-        let s = self.slot(layout.size.bytes(), layout.align.bytes());
+        let (size, align) = (layout.size.bytes(), layout.align.bytes());
+        let s = match self.halves(layout) {
+            Some([(_, a), (at, b)]) if align <= 16 && a <= 8 && b <= 8 && at == a.next_multiple_of(b) && align >= b => {
+                self.pair_slot(size, align, a, b, at)
+            }
+            _ => self.slot(size, align),
+        };
         Place { base: Base::Slot(s), off: 0, meta: None, layout }
     }
     fn at(&self, s: S, layout: TyAndLayout<'tcx>) -> Place<'tcx> {
@@ -1013,9 +1116,50 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         if n == 0 {
             return;
         }
+        // Pairs are copied by scalar, so that each can be in a register.
+        if let Kind::Mem(m) = v.k
+            && let Some(halves) = self.halves(v.layout)
+            && v.layout.size == d.layout.size
+        {
+            let whole = |p: Place<'tcx>| if let Base::Slot(s) = p.base { s } else { u32::MAX };
+            // Loads that would overwrite their own pointer, and moves within a slot, take a detour.
+            let detour = match (d.base, m.base) {
+                (Base::Slot(a), Base::Ptr((p, _))) => p == a || p == a + 1,
+                _ => whole(d) == whole(m),
+            };
+            let parts = halves.map(|(off, size)| {
+                if !detour {
+                    return None;
+                }
+                let t = self.tmp(size);
+                let s = self.part(v, off, size);
+                self.copy(t, s, size);
+                Some(t)
+            });
+            for ((off, size), t) in halves.into_iter().zip(parts) {
+                let s = match (t, d.base, m.base) {
+                    (Some(t), ..) => t,
+                    (_, Base::Slot(a), Base::Ptr(p)) => {
+                        self.load_to((a, (d.off + off as i64) as u32), p, m.off + off as i64, size);
+                        continue;
+                    }
+                    _ => self.part(v, off, size),
+                };
+                match d.base {
+                    Base::Slot(a) => self.copy((a, (d.off + off as i64) as u32), s, size),
+                    Base::Ptr(p) => self.store(p, d.off + off as i64, s, size),
+                }
+            }
+            return;
+        }
         match (d.base, v.k) {
             (Base::Slot(s), Kind::Imm(i)) => self.konst_to((s, d.off as u32), i, n),
             (Base::Ptr(p), Kind::Imm(i)) => {
+                let v = sext(i, n.min(8));
+                if matches!(n, 1 | 2 | 4 | 8) && v == v as i32 as i64 {
+                    let (a, aoff) = p;
+                    return self.op(Op { op: op::STORE, f: F_BIMM, a, aoff, b: v as u32, imm: d.off, c: n as u32, ..Default::default() });
+                }
                 let t = self.konst(i, n);
                 self.store(p, d.off, t, n);
             }
@@ -1037,19 +1181,26 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             }
         }
     }
+    /// Writes the result of an operation, in a temporary that is not needed anymore.
     fn write_s(&mut self, d: Place<'tcx>, s: S) {
+        if let Base::Slot(x) = d.base && self.retarget((x, d.off as u32), s, d.layout.size.bytes()) {
+            return;
+        }
         let v = self.val(s, d.layout);
         self.write(d, v);
     }
     fn write_pair(&mut self, d: Place<'tcx>, a: S, b: S) {
-        let t = self.stack(d.layout);
-        let Base::Slot(ts) = t.base else { unreachable!() };
-        let BackendRepr::ScalarPair { a: sa, b: sb, b_offset } = d.layout.backend_repr else {
+        let Some([(_, na), (at, nb)]) = self.halves(d.layout) else {
             rustc_span::bug!("write_pair to {:?}", d.layout)
         };
-        let (na, nb) = (sa.size(&*self.r.cx).bytes(), sb.size(&*self.r.cx).bytes());
+        if let Base::Slot(s) = d.base && ![s, s + 1].contains(&b.0) {
+            self.copy((s, d.off as u32), a, na);
+            return self.copy((s, (d.off + at as i64) as u32), b, nb);
+        }
+        let t = self.stack(d.layout);
+        let Base::Slot(ts) = t.base else { unreachable!() };
         self.copy((ts, 0), a, na);
-        self.copy((ts, b_offset.bytes() as u32), b, nb);
+        self.copy((ts, at as u32), b, nb);
         let v = self.read(t);
         self.write(d, v);
     }
@@ -2064,13 +2215,13 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         let l = self.block(bb);
         self.place_label(l);
         for s in &data.statements {
-            self.r.scope += 1;
+            self.r.next_statement();
             self.span = s.source_info.span;
             self.mark_line(s.source_info);
             self.statement(s);
         }
         let t = &data.terminator;
-        self.r.scope += 1;
+        self.r.next_statement();
         self.span = t.source_info.span;
         self.mark_line(t.source_info);
         self.r.pad = t.unwind().and_then(|u| self.pad_for(*u));
@@ -2082,7 +2233,7 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
     fn landing_pads(&mut self, funclet: u32) {
         for (u, _, l) in std::mem::take(&mut self.pads) {
             self.place_label(l);
-            self.r.scope += 1;
+            self.r.next_statement();
             match u {
                 UnwindAction::Cleanup(bb) => {
                     let l = self.block(bb);
@@ -2576,6 +2727,13 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                     BinOp::SubWithOverflow => bin::SUB,
                     _ => bin::MUL,
                 };
+                if let Base::Slot(s) = d.base
+                    && (d.off, w <= 8) == (0, true)
+                    && self.r.split(s) == Some(w as u32)
+                {
+                    let y = self.rhs(b, sg);
+                    return self.bin_to((s, 0), op::OVF, k, w, sg, x, y, s + 1);
+                }
                 let (r, f) = self.overflowing(k, w, sg, x, b);
                 self.write_pair(d, r, f);
             }
@@ -2627,10 +2785,9 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             return (r, self.cmp(cmp::NE, 4, false, o, Rhs::I(0)));
         }
         let y = self.rhs(b, sg);
-        // Result and flag share a slot because the record addresses both from one base.
-        let d = (self.slot(w + 8, w), 0);
-        self.bin_to(d, op::OVF, k, w, sg, x, y, w as u32);
-        (d, (d.0, w as u32))
+        let (d, f) = (self.tmp(w), self.tmp(1));
+        self.bin_to(d, op::OVF, k, w, sg, x, y, f.0);
+        (d, f)
     }
 
     /// 128-bit runtime call. Win64 takes operands by pointer and returns in xmm0.
@@ -2798,6 +2955,12 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                     return self.write_s(d, p);
                 }
                 let (ff, tf) = (float_size(from), float_size(ty));
+                if let (None, None, Kind::Imm(i), 1..) = (ff, tf, v.k, fw) {
+                    let (up, bits) = (128 - 8 * fw as u32, 8 * tw as u32);
+                    let i = if is_signed(from) { ((i << up) as i128 >> up) as u128 } else { i };
+                    let r = self.imm(i & (u128::MAX >> (128 - bits)), d.layout);
+                    return self.write(d, r);
+                }
                 if [ff, tf].iter().any(|f| matches!(f, Some(2 | 16))) || (ff.is_some() || tf.is_some()) && fw.max(tw) == 16 {
                     return self.soft_cast(d, v);
                 }

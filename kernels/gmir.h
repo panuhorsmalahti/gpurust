@@ -26,11 +26,11 @@ enum OpCode : u8 {
     OP_CONST,     // dst:w = imm
     OP_COPY,      // dst = a, c bytes
     OP_LOAD,      // dst = *(ptr in a + imm), c bytes
-    OP_STORE,     // *(ptr in a + imm) = b, c bytes
+    OP_STORE,     // *(ptr in a + imm) = b, c bytes ; F_BIMM: the number b, sign-extended
     OP_LEA,       // dst = &a ; F_STACK: dst = rbp + c, or rsp + c if cc == 1
     OP_SYMADDR,   // dst = &symbol c + imm ; cc = SymAccess ; S_SECREL: a = _tls_index
     OP_BIN,       // dst:w = a <cc> b ; F_SIGNED, F_BIMM
-    OP_OVF,       // same, plus overflow flag byte at dst slot + c
+    OP_OVF,       // same, plus overflow flag byte in slot c, offset 0
     OP_CMP,       // dst:1 = a <cc> b ; F_SIGNED, F_BIMM
     OP_UN,        // dst:w = <cc> a
     OP_EXT,       // dst:cc = extend/truncate a:w ; F_SIGNED
@@ -40,6 +40,7 @@ enum OpCode : u8 {
     OP_BRNZ,      // if a:w != 0 goto c
     OP_BREQ,      // if a:w == imm goto c
     OP_ARG,       // register cc = a:w ; F_FLOAT for xmm ; F_STACK: [rsp + c] = a:w, or [rbp + c] if cc == 1
+                  // F_BIMM: imm instead of a
     OP_CALL,      // call symbol c
     OP_CALLP,     // call *(ptr in a)
     OP_RETGET,    // dst:w = return register cc ; F_FLOAT
@@ -103,7 +104,9 @@ struct Op {
 
 // A stack slot. Slots with scope 0 last for the whole function. Others belong to one statement, and
 // share memory with those of other scopes. Scopes of a function are numbered in increasing order.
-struct Local { u32 size, align, scope; };
+// Slots for pairs of scalars come in two parts, where the second one is `glued`: in memory, it directly
+// follows the first. `width` is the size of the scalar in a slot, which is all that a register keeps.
+struct Local { u32 size, align, scope; u16 width, glued; };
 
 struct Func {
     u32 op_start, op_count;

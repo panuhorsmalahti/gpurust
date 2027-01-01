@@ -82,6 +82,8 @@ pub struct Local {
     pub size: u32,
     pub align: u32,
     pub scope: u32,
+    pub width: u16,
+    pub glued: u16,
 }
 
 #[repr(C)]
@@ -114,7 +116,7 @@ impl Func {
     }
 }
 
-const _: () = assert!(size_of::<Op>() == 40 && size_of::<Func>() == 40 && size_of::<Local>() == 12);
+const _: () = assert!(size_of::<Op>() == 40 && size_of::<Func>() == 40 && size_of::<Local>() == 16);
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum Linkage {

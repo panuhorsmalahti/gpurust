@@ -218,12 +218,12 @@ fn kernel_binary(arch: &str) -> R<Vec<u8>> {
 struct Gpu {
     cu: Cuda,
     ctx: *mut c_void,
-    f: [*mut c_void; 9],
+    f: [*mut c_void; 11],
 }
 // All use goes through the mutex below, and the context is made current on each use.
 unsafe impl Send for Gpu {}
 
-const NAMES: [&str; 9] = ["k_frame", "k_size", "k_scan_reduce", "k_scan_totals", "k_scan_apply", "k_emit", "k_zero", "k_loops", "k_uses"];
+const NAMES: [&str; 11] = ["k_frame", "k_size", "k_scan_reduce", "k_scan_totals", "k_scan_apply", "k_emit", "k_zero", "k_loops", "k_uses", "k_runs", "k_spans"];
 
 struct Buf<'a>(&'a Gpu, DevPtr);
 impl Drop for Buf<'_> {
@@ -246,7 +246,7 @@ impl Gpu {
             chk("cuCtxCreate", (cu.ctx_create)(&mut ctx, 0, dev))?;
             let mut m = null_mut();
             chk("cuModuleLoadData", (cu.module_load)(&mut m, bin.as_ptr().cast()))?;
-            let mut f = [null_mut(); 9];
+            let mut f = [null_mut(); 11];
             for (f, n) in f.iter_mut().zip(NAMES) {
                 let n = CString::new(n).unwrap();
                 chk("cuModuleGetFunction", (cu.get_function)(f, m, n.as_ptr()))?;
@@ -310,14 +310,18 @@ impl Gpu {
         let size = self.buf(n * 4)?;
         let rels = self.buf(n * 4)?;
         let nl = m.locals.len();
-        let (depth, uses, weight) = (self.buf((n + 1) * 4)?, self.buf(nl * 4)?, self.buf(nl * 4)?);
-        for (b, n) in [(&depth, n + 1), (&uses, nl), (&weight, nl)] {
+        let (depth, run) = (self.buf((n + 1) * 4)?, self.buf((n + 1) * 4)?);
+        let (spans, uses) = (self.buf((n + 1) * 8)?, self.buf(nl * 16)?);
+        for (b, n) in [(&depth, n + 1), (&run, n + 1), (&spans, 2 * (n + 1)), (&uses, 4 * nl)] {
             self.run(6, n, 128, &[b.1, n as u64])?;
         }
         self.run(7, n, 128, &[ops.1, n as u64, depth.1])?;
         self.scan(depth.1, n + 1)?;
-        self.run(8, n, 128, &[ops.1, n as u64, locals.1, nl as u64, depth.1, uses.1, weight.1])?;
-        self.run(0, m.funcs.len(), 128, &[funcs.1, locals.1, uses.1, weight.1, off.1, m.funcs.len() as u64])?;
+        self.run(9, n, 128, &[depth.1, n as u64, run.1])?;
+        self.scan(run.1, n + 1)?;
+        self.run(10, n, 128, &[depth.1, run.1, n as u64, spans.1])?;
+        self.run(8, n, 128, &[ops.1, n as u64, locals.1, nl as u64, depth.1, run.1, spans.1, uses.1])?;
+        self.run(0, m.funcs.len(), 128, &[funcs.1, locals.1, uses.1, off.1, m.funcs.len() as u64])?;
         self.run(1, n, 128, &[ops.1, funcs.1, uses.1, off.1, n as u64, size.1, rels.1])?;
         let code_len = self.scan(size.1, n)? as usize;
         let rel_len = self.scan(rels.1, n)? as usize;
@@ -338,8 +342,8 @@ impl Gpu {
 
 unsafe extern "C" {
     fn cpu_layout_and_size(ops: *const Op, n: u32, funcs: *mut Func, nf: u32, locals: *const Local, nl: u32,
-        depth: *mut u32, uses: *mut u32, weight: *mut u32, off: *mut u32, op_off: *mut u32, rel_idx: *mut u32, code_len: *mut u32, rel_len: *mut u32);
-    fn cpu_emit(ops: *const Op, n: u32, funcs: *const Func, uses: *const u32, off: *const u32, op_off: *const u32,
+        depth: *mut u32, run: *mut u32, spans: *mut [u32; 2], uses: *mut [u32; 4], off: *mut u32, op_off: *mut u32, rel_idx: *mut u32, code_len: *mut u32, rel_len: *mut u32);
+    fn cpu_emit(ops: *const Op, n: u32, funcs: *const Func, uses: *const [u32; 4], off: *const u32, op_off: *const u32,
         rel_idx: *const u32, code: *mut u8, relocs: *mut Reloc);
 }
 
@@ -347,12 +351,13 @@ fn compile_cpu(m: &Module) -> Code {
     let n = m.ops.len();
     let mut funcs = m.funcs.clone();
     let nl = m.locals.len();
-    let (mut off, mut uses, mut weight, mut depth) = (vec![0u32; nl], vec![0u32; nl], vec![0u32; nl], vec![0u32; n + 1]);
+    let (mut off, mut uses) = (vec![0u32; nl], vec![[0u32; 4]; nl]);
+    let (mut depth, mut run, mut spans) = (vec![0u32; n + 1], vec![0u32; n + 1], vec![[0u32; 2]; n + 1]);
     let (mut op_off, mut rel_idx) = (vec![0u32; n], vec![0u32; n]);
     let (mut cl, mut rl) = (0, 0);
     unsafe {
         cpu_layout_and_size(m.ops.as_ptr(), n as u32, funcs.as_mut_ptr(), funcs.len() as u32,
-            m.locals.as_ptr(), nl as u32, depth.as_mut_ptr(), uses.as_mut_ptr(), weight.as_mut_ptr(), off.as_mut_ptr(), op_off.as_mut_ptr(), rel_idx.as_mut_ptr(), &mut cl, &mut rl);
+            m.locals.as_ptr(), nl as u32, depth.as_mut_ptr(), run.as_mut_ptr(), spans.as_mut_ptr(), uses.as_mut_ptr(), off.as_mut_ptr(), op_off.as_mut_ptr(), rel_idx.as_mut_ptr(), &mut cl, &mut rl);
         let mut bytes = vec![0u8; cl as usize];
         let mut relocs = vec![Reloc::default(); rl as usize];
         cpu_emit(m.ops.as_ptr(), n as u32, funcs.as_ptr(), uses.as_ptr(), off.as_ptr(), op_off.as_ptr(),

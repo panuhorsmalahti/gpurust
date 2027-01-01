@@ -20,26 +20,35 @@ extern "C" __global__ void k_loops(const Op* ops, u32 n, u32* depth) {
     }
 }
 
-extern "C" __global__ void k_uses(const Op* ops, u32 n, const Local* locals, u32 nl, const u32* depth, u32* uses, u32* weight) {
+// Stretches of loops: run gets a 1 where one starts, whose prefix sum then numbers them.
+extern "C" __global__ void k_runs(const u32* depth, u32 n, u32* run) {
+    u32 i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) run[i] = depth[i + 1] && !depth[i];
+}
+
+extern "C" __global__ void k_spans(const u32* depth, const u32* run, u32 n, Span* spans) {
+    u32 i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n || !depth[i + 1]) return;
+    Span& s = spans[run[i + 1] - 1];
+    if (!depth[i]) s.not_first = ~i;
+    if (i + 1 == n || !depth[i + 2]) s.last = i;
+}
+
+extern "C" __global__ void k_uses(const Op* ops, u32 n, const Local* locals, u32 nl, const u32* depth, const u32* run,
+                                  const Span* spans, Use* uses) {
     u32 i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    const u32 v = loop_weight(depth[i + 1]);
     Ref r;
-    for (u32 k = 0; slot_ref(ops[i], k, r); k++) {
-        if (r.slot >= nl) continue;
-        // Counts stay far below the flag, which is a separate step so that it cannot be added twice.
-        atomicAdd(uses + r.slot, 1u);
-        atomicAdd(weight + r.slot, v);
-        if (!fits(ops[i], r, locals[r.slot])) atomicOr(uses + r.slot, NOT_PLAIN);
-    }
+    for (u32 k = 0; slot_ref(ops[i], k, r); k++)
+        if (r.slot < nl) note_use(ops[i], i, r, locals, nl, depth[i + 1], spans[run[i + 1] ? run[i + 1] - 1 : 0], uses);
 }
 
-extern "C" __global__ void k_frame(Func* funcs, const Local* locals, const u32* uses, const u32* weight, u32* off, u32 nfuncs) {
+extern "C" __global__ void k_frame(Func* funcs, const Local* locals, const Use* uses, u32* off, u32 nfuncs) {
     u32 i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < nfuncs) layout_frame(funcs[i], locals, uses, weight, off);
+    if (i < nfuncs) layout_frame(funcs[i], locals, uses, off);
 }
 
-extern "C" __global__ void k_size(const Op* ops, const Func* funcs, const u32* uses, const u32* off, u32 n,
+extern "C" __global__ void k_size(const Op* ops, const Func* funcs, const Use* uses, const u32* off, u32 n,
                                   u32* size, u32* rels) {
     u32 i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -83,7 +92,7 @@ extern "C" __global__ void k_scan_apply(u32* v, u32 n, const u32* totals) {
     if (i < n) v[i] = s[cur][t] + totals[blockIdx.x];
 }
 
-extern "C" __global__ void k_emit(const Op* ops, const Func* funcs, const u32* uses, const u32* off, u32 n,
+extern "C" __global__ void k_emit(const Op* ops, const Func* funcs, const Use* uses, const u32* off, u32 n,
                                   const u32* op_off, const u32* rel_idx, u8* code, Reloc* relocs) {
     u32 i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
