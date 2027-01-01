@@ -145,8 +145,8 @@ flowchart LR
 - [x] `gpurust` and `cargo gpurust` commands
 - [x] Linux code generation, tested in CI
 - [ ] Linux on a real NVIDIA GPU ([plan](architecture.md#16-platforms)), the current top priority
-- [x] Rust's own `tests/ui` suite: all tests that run a program pass on Windows, and all but one on Linux ([details](architecture.md#11-testing))
-- [ ] The other suites of `rust-lang/rust/tests` that reach code generation
+- [x] Rust's own [test suites](architecture.md#11-testing): every test that reaches code generation and does not need LLVM passes on Windows and Linux
+- [x] Code coverage with `-Cinstrument-coverage` and LLVM's tools
 - [x] Unwinding, thread-locals, SIMD and inline assembly
 - [x] Popular crates such as `serde`, `tokio`, `regex` and `rayon`
 - [x] Line numbers in backtraces, and variables and types in debuggers (GDB, and CDB on Windows)
@@ -159,7 +159,7 @@ flowchart LR
 - [ ] Type checking and borrow checking on the GPU
 - [ ] macOS on Apple Silicon, using Metal
 
-The final goal is to pass the [`rust-lang/rust` test suite](https://github.com/rust-lang/rust/tree/main/tests), except for tests that cannot apply to a non-LLVM backend.
+The [`rust-lang/rust` test suite](https://github.com/rust-lang/rust/tree/main/tests) must keep passing, except for tests that cannot apply to a non-LLVM backend.
 
 ---
 

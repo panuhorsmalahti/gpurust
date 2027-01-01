@@ -322,11 +322,11 @@ Each milestone ends in a gate. If a gate fails, stop and reconsider rather than 
 ## 11. Testing
 
 **Final acceptance gate:** pass the tests in [`rust-lang/rust/tests`](https://github.com/rust-lang/rust/tree/main/tests). Suites that inspect another backend's internals, such as `codegen-llvm`, cannot apply to any non-LLVM backend. Every exclusion must be listed with a reason, and nothing may be skipped silently. 
-**Status on 2027-01-01**, for the executable tests in `tests/ui`:
+**Status on 2027-01-01:** met, in CPU mode on Linux and Windows. All tests that apply pass. For the executable tests in `tests/ui`:
 
 | | Debug | With `--optimize` (`-Copt-level=2`) |
 |---|---:|---:|
-| Linux, CPU mode | 4,169 of 4,170 | 4,168 of 4,169 |
+| Linux, CPU mode | 4,170 of 4,170 | 4,169 of 4,169 |
 | Windows | 4,131 of 4,131 | 4,130 of 4,130 |
 
 About 200 more on each are skipped with a reason. Some cannot be judged because they also fail with LLVM under `tests/ui.py`: 10 on Windows, and 12 or 13 on Linux. Tests that only check compiler errors are not counted: they never reach code generation.
@@ -337,7 +337,7 @@ About 200 more on each are skipped with a reason. Some cannot be judged because 
 
 `tests/run-make` uses the compiler like a build system does, and checks the files it makes. `tests/run_make.py` runs it: on Windows, 331 of 331 pass. Another 49 do not apply: 31 ask for LLVM IR or bitcode, 13 for code for another target, and 5 for LLVM's profiling or its list of passes. For 73 there is no baseline, mostly because rustc's distribution lacks what they need, such as Enzyme, clang and FileCheck. The rest are for other platforms.
 
-`tests/run-make-cargo` and `tests/build-std` run Cargo, mostly to build the standard library from source. `tests/run_make.py --cargo` runs them: on Windows, 6 of 6 pass, among them building `std` with each panic strategy. The test that builds `core` for all tier 1 targets is limited to the two that gpurust generates code for. Of the others, 8 need another target or LLVM, and 2 cannot be judged because they need more of the Rust repository.
+`tests/run-make-cargo` and `tests/build-std` run Cargo, mostly to build the standard library from source. `tests/run_make.py --cargo` runs them: 6 of 6 pass on both platforms, among them building `std` with each panic strategy. The test that builds `core` for all tier 1 targets is limited to the two that gpurust generates code for. Of the others, 8 need another target or LLVM, and 2 cannot be judged because they need more of the Rust repository.
 
 `tests/ui-fulldeps` has programs that use the compiler as a library. `tests/ui.py --suite ui-fulldeps` runs it: on Windows, 49 of 49 pass, also with `--optimize`.
 
@@ -347,7 +347,7 @@ On Linux, `tests/incremental` passes 174 of 174, `tests/ui-fulldeps` 50 of 50, a
 
 `tests/codegen-units` checks which functions the compiler generates code for, and how it divides them. `tests/codegen_units.py` runs it: 47 of 47 pass on Linux and 46 of 46 on Windows, as one is only for Linux.
 
-`tests/coverage` builds programs with `-Cinstrument-coverage` and checks the report of LLVM's `llvm-cov`. `tests/coverage.py` runs it, together with `coverage-run-rustdoc`: on Windows, 119 of 119 pass. Two tests are not for Windows, and two do not run.
+`tests/coverage` builds programs with `-Cinstrument-coverage` and checks the report of LLVM's `llvm-cov`. `tests/coverage.py` runs it, together with `coverage-run-rustdoc`: 121 of 121 pass on Linux and 119 of 119 on Windows, as two are not for Windows. Two more have nothing to run.
 
 The other suites do not apply:
 
@@ -388,10 +388,9 @@ The other suites do not apply:
 
 The measurements in section 8 fail the gate for debug builds: the stages planned next (M2, M4) cover 5% and 0.2% of the time. Release builds gain the most. The order of what follows:
 
-1. **The last failures in `rust-lang/rust/tests`** on Linux (section 11).
-2. **Better release builds** (section 5.2): loads of values that do not change, and a data-parallel design for the passes.
-3. **Type checking** (M5), which is where most of the time goes. High risk.
-4. **Linux support** (section 16): test on a Linux machine with an NVIDIA GPU. This needs hardware.
+1. **Better release builds** (section 5.2): loads of values that do not change, and a data-parallel design for the passes.
+2. **Type checking** (M5), which is where most of the time goes. High risk.
+3. **Linux support** (section 16): test on a Linux machine with an NVIDIA GPU. This needs hardware.
 
 ## 15. Current implementation
 
