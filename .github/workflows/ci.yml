@@ -40,6 +40,9 @@ jobs:
       - name: Macros, compared with rustc
         if: always()
         run: bash tests/macros.sh
+      - name: Names and imports, compared with rustc
+        if: always()
+        run: bash tests/names.sh
       - name: gpurust and cargo gpurust commands
         if: always()
         run: bash tests/cli.sh

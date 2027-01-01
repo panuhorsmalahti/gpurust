@@ -482,17 +482,19 @@ struct Rounds : Outline {
         while (p < w[k].end && *t && s[p] == *t) { p++; t++; }
         return p == w[k].end && !*t;
     }
-    // Whether one of the attributes before word i has this name
-    LX bool attribute(u32 i, const char* t) const {
+    // Where the name of an attribute before word i is, or NONE
+    LX u32 attribute_at(u32 i, const char* t) const {
+        while (i && at(i - 1) == G_ITEM) i--; // #[a] $item
         while (i > 2 && at(i - 1) == ']' && w[i - 1].partner != NONE) {
             const u32 open = w[i - 1].partner;
-            if (open < 1 || at(open - 1) != '#') return false;
+            if (open < 1 || at(open - 1) != '#') return NONE;
             // cfg_attr can leave several in the same brackets.
-            for (u32 k = open; k < i - 1; k = after(k + (k == open))) if ((k == open || at(k) == ',') && text(k + 1, t)) return true;
+            for (u32 k = open; k < i - 1; k = after(k + (k == open))) if ((k == open || at(k) == ',') && text(k + 1, t)) return k + 1;
             i = open - 1;
         }
-        return false;
+        return NONE;
     }
+    LX bool attribute(u32 i, const char* t) const { return attribute_at(i, t) != NONE; }
     // Where the scope around word k ends
     LX u32 scope(u32 k) const {
         for (;;) {
@@ -683,6 +685,10 @@ struct Conditions : Rounds {
     }
     // If word i starts a cfg that is false: what it removes. Tests are removed in the same way. Of a cfg_attr, either the
     // attribute is removed, or only what is around its contents: then last is the bracket at the end, which also goes.
+    LX u32 first_attribute(u32 i) const {
+        while (i && at(i - 1) == ']' && w[i - 1].partner != NONE && w[i - 1].partner && at(w[i - 1].partner - 1) == '#') i = w[i - 1].partner - 1;
+        return i;
+    }
     LX bool removes(u32 i, u32& from, u32& to, u32& last) {
         left = false;
         last = NONE;
@@ -704,9 +710,22 @@ struct Conditions : Rounds {
         const bool test = !inner && at(k + 1) == ']' && text(k, "test");
         if (test ? is_set(k, NONE) : !text(k, "cfg") || at(k + 1) != '(' || w[k + 1].partner == NONE) return false;
         if ((!test && holds(k + 2, w[k + 1].partner)) || left) return false;
-        if (inner) { to = scope(i); return true; }
+        if (inner) {
+            to = i;
+            while (at(to) != T_END && !closes(at(to))) to = after(to);
+            const u32 open = at(to) == '}' ? w[to].partner : NONE;
+            if (open == NONE || open < 2 || at(open - 2) != K_MOD) return true;
+            // Without the module itself too
+            to++;
+            from = open - 2;
+            if (from && at(from - 1) == K_UNSAFE) from--;
+            if (from && closes(at(from - 1)) && at(from - 1) != '}' && at(from - 1) != ']' && w[from - 1].partner != NONE && (at(from - 1) == G_VIS + 1 || (w[from - 1].partner && at(w[from - 1].partner - 1) == K_PUB))) from = w[from - 1].partner;
+            if (from && at(from - 1) == K_PUB) from--;
+            from = first_attribute(from);
+            return true;
+        }
         // The attributes before it belong to the same.
-        while (from && at(from - 1) == ']' && w[from - 1].partner != NONE && w[from - 1].partner && at(w[from - 1].partner - 1) == '#') from = w[from - 1].partner - 1;
+        from = first_attribute(from);
         to = end_of(attributes(i));
         left = to == NONE;
         return !left;

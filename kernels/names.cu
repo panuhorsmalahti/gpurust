@@ -1,0 +1,146 @@
+// Resolves the imports of a crate on the GPU. The code is in resolve.h, which the CPU uses as well.
+#include "resolve.h"
+#include "chain.h"
+#define FAN 16u
+
+struct Query { u64 name; u32 module, pad; };
+struct Input { const u8* s; const Word* w; const Crate* crates; const u32* crate_root; const Macro* macros; Names t; u32 n, crate_count, macro_count, pad; };
+
+// Items are in order, and each is completely inside of another one or after it. So the one around an item is the last one
+// before it that ends later. A tree with the largest end of 16, 256 and so on finds it.
+extern "C" __global__ void n_ends(const Item* items, u32 n, u32* end) {
+    const u32 i = self();
+    if (i < n) end[i] = items[i].body != NONE && items[i].kind != I_FN ? items[i].last + 1 : 0;
+}
+extern "C" __global__ void n_largest(const u32* below, u32 n, u32* level) {
+    const u32 i = self();
+    if (i * FAN >= n) return;
+    u32 m = 0;
+    for (u32 k = i * FAN; k < n && k < (i + 1) * FAN; k++) if (below[k] > m) m = below[k];
+    level[i] = m;
+}
+extern "C" __global__ void n_around(const Item* items, u32 n, const u32* level, const u32* tree, u32 levels, u32* around) {
+    const u32 i = self();
+    if (i >= n) return;
+    around[i] = NONE;
+    u32 l = 0, k = i; // looks at those before k
+    while (!(k % FAN) || tree[level[l] + k - 1] <= items[i].start) {
+        if (k % FAN) { k--; continue; }
+        k /= FAN;
+        if (!k || ++l == levels) return;
+    }
+    k--;
+    while (l) {
+        l--;
+        k = k * FAN + FAN - 1; // this group is complete, as item i comes after it
+        while (tree[level[l] + k] <= items[i].start) k--;
+    }
+    around[i] = k;
+}
+
+static __device__ bool is_scope(u32 kind) { return kind == I_MOD || kind == I_ENUM || kind == I_TRAIT; }
+// The closest item around i that is a module, enum or trait. NONE if there is none, and then the names are in the root, or inside of an impl
+static __device__ u32 scope_around(const Item* items, const u32* around, u32 i, bool& in_impl) {
+    in_impl = false;
+    for (u32 k = around[i]; k != NONE; k = around[k]) {
+        if (is_scope(items[k].kind)) return k;
+        if (items[k].kind == I_IMPL) { in_impl = true; return NONE; }
+    }
+    return NONE;
+}
+extern "C" __global__ void n_is_scope(const Item* items, u32 n, const u32* around, u32* is) {
+    const u32 i = self();
+    if (i >= n || !is_scope(items[i].kind)) return;
+    bool in_impl;
+    scope_around(items, around, i, in_impl);
+    is[i] = !in_impl;
+}
+// at: the prefix sum of `is`
+extern "C" __global__ void n_scopes(const Item* items, u32 n, const u32* around, const u32* at, u32 foreign, u32 root,
+                                    Scope* scopes, u32* module_of, u32* item_scope, u32* own_scope) {
+    const u32 i = self();
+    if (i >= n) return;
+    bool in_impl;
+    const u32 k = scope_around(items, around, i, in_impl), m = in_impl ? NONE : k == NONE ? root : root + 1 + at[k];
+    item_scope[i] = m;
+    own_scope[i] = NONE;
+    if (at[i] == at[i + 1]) return;
+    const u32 own = own_scope[i] = root + 1 + at[i];
+    scopes[own] = {m, items[i].kind == I_MOD ? own : m, foreign + 2 * items[i].name, PUBLIC};
+    module_of[foreign + items[i].name] = own;
+}
+
+static __device__ Collector collector(const u8* s, const Word* w, u32 n, const Crate* crates, u32 crate_count, const Scope* scopes, u32 root, u32 foreign) {
+    Collector c;
+    c.w = w; c.n = n; c.s = s; c.crates = crates; c.crate_count = crate_count;
+    c.scopes = scopes; c.root = root; c.foreign = foreign; c.entries = nullptr; c.before = nullptr; c.left = false; c.count = 0;
+    return c;
+}
+extern "C" __global__ void n_visible(const u8* s, const Word* w, u32 n, const Crate* crates, u32 crate_count, Scope* scopes, u32 root, u32 foreign,
+                                     const Item* items, u32 count, const u32* item_scope, const u32* own_scope) {
+    const u32 i = self();
+    if (i >= count || own_scope[i] == NONE) return;
+    u32 k = items[i].start;
+    scopes[own_scope[i]].vis = collector(s, w, n, crates, crate_count, scopes, root, foreign).visibility(k, item_scope[i], item_scope[i]);
+}
+// Runs twice: to count, where entries is null, and to write.
+extern "C" __global__ void n_collect(const u8* s, const Word* w, u32 n, const Crate* crates, u32 crate_count, const Scope* scopes, u32 root, u32 foreign,
+                                     const Item* items, u32 count, const u32* item_scope, const u32* own_scope, u32* at, Entry* entries, u32* before, u32* left) {
+    const u32 i = self();
+    if (i >= count || item_scope[i] == NONE) return;
+    Collector c = collector(s, w, n, crates, crate_count, scopes, root, foreign);
+    if (entries) { if (at[i] == at[i + 1]) return; c.entries = entries + at[i]; c.before = before; }
+    c.collect(items[i], item_scope[i], own_scope[i]);
+    if (!entries) at[i] = c.count;
+    if (c.left) *left = 1;
+}
+extern "C" __global__ void n_lists(const Input* in, u32* head, u32* next, u32* globs) {
+    const u32 e = self();
+    const Names& t = in->t;
+    if (e >= t.count) return;
+    const Entry& x = t.entries[e];
+    next[e] = atomicExch(x.kind == E_GLOB ? &globs[x.module] : &head[bucket(x.module, x.name, t.buckets)], e);
+}
+extern "C" __global__ void n_definitions(const u8* s, const Word* w, u32 n, u32* is) {
+    const u32 i = self();
+    if (i >= n) return;
+    Rounds r; r.w = w; r.n = n; r.s = s;
+    is[i] = r.definition(i);
+}
+extern "C" __global__ void n_macros(const u8* s, const Word* w, u32 n, const u32* at, Macro* out) {
+    const u32 i = self();
+    if (i >= n || at[i] == at[i + 1]) return;
+    Rounds r; r.w = w; r.n = n; r.s = s;
+    out[at[i]] = r.macro(i);
+}
+
+static __device__ Resolver resolver(const Input& in, const Meaning* known) {
+    Resolver r;
+    r.w = in.w; r.n = in.n; r.s = in.s; r.crates = in.crates; r.crate_count = in.crate_count; r.t = in.t; r.crate_root = in.crate_root;
+    r.macros = in.macros; r.macro_count = in.macro_count; r.known = known; r.left = false;
+    return r;
+}
+// changed: whether any import is different now, and whether this is for rustc
+extern "C" __global__ void n_resolve(const Input* in, const u32* before, const Meaning* known, Meaning* now, u32* changed) {
+    const u32 e = self();
+    if (e >= in->t.count) return;
+    if (in->t.entries[e].kind == E_DEFINED) { now[e] = known[e]; return; }
+    Resolver r = resolver(*in, known);
+    const Meaning m = now[e] = r.resolve(e, before);
+    for (u32 k = 0; k < SPACES; k++) if (m.res[k] != known[e].res[k] || m.vis[k] != known[e].vis[k]) changed[0] = 1;
+    if (r.left) changed[1] = 1;
+}
+extern "C" __global__ void n_answer(const Input* in, const Meaning* known, const Query* queries, u32 count, Meaning* answers, u32* several, u32* left) {
+    const u32 q = self();
+    if (q >= count) return;
+    Resolver r = resolver(*in, known);
+    u32 all = 0;
+    for (u32 k = 0; k < SPACES; k++) {
+        bool two = false;
+        const Hit h = r.within(queries[q].module, queries[q].name, k, NONE, queries[q].module, two);
+        answers[q].res[k] = h.res; answers[q].vis[k] = h.vis;
+        all |= two << k;
+    }
+    several[q] = all;
+    if (r.left) *left = 1;
+}

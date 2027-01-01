@@ -278,6 +278,25 @@ pub const END: u32 = 255;
 /// The code of the invisible bracket before what a macro became (`G_RESULT`)
 const RESULT: u32 = 424;
 
+/// The value of a string, or of concat! and env! with strings
+fn string_of(words: &[&str]) -> Option<String> {
+    match words {
+        [s] => s.strip_prefix('"')?.strip_suffix('"').map(String::from),
+        ["env", "!", _, name, _] => std::env::var(name.trim_matches('"')).ok(),
+        ["concat", "!", _, inside @ .., _] => {
+            let (mut all, mut from, mut depth) = (String::new(), 0, 0);
+            for (i, w) in inside.iter().chain([&","]).enumerate() {
+                match *w { "(" | "[" | "{" => depth += 1, ")" | "]" | "}" => depth -= 1, _ => () }
+                if *w != "," || depth > 0 { continue }
+                if from < i { all += &string_of(&inside[from..i])? }
+                from = i + 1;
+            }
+            Some(all)
+        }
+        _ => None,
+    }
+}
+
 /// The files of a program: `mod name;` becomes the contents of its file, in brackets.
 pub struct Modules {
     /// For brackets around files, which have the start of their text: where their modules are, and the file itself
@@ -301,19 +320,33 @@ impl Modules {
         let opens = |c: u32| [b'(', b'[', b'{'].contains(&(c as u8)) && c < 128;
         let mut around = vec![(words.len(), self.files[&u32::MAX].clone())]; // where it ends, and as in `files`
         let mut new: Vec<(std::ops::Range<usize>, Vec<Word>)> = vec![]; // what replaces these words
+        // #[path = ".."] of the module whose `mod` is at k, before pub or pub(..)
+        let path_of = |text: &Text, mut k: usize| {
+            let mut path = None;
+            if k > 0 && code(k - 1) == ')' as u32 { k = words[k - 1].partner as usize }
+            if k > 0 && source(text, k - 1) == "pub" { k -= 1 }
+            while k > 0 && code(k - 1) == ']' as u32 {
+                let open = words[k - 1].partner as usize;
+                if source(text, open + 1) == "path" && code(open + 2) == '=' as u32 { path = Some(source(text, open + 3).trim_matches('"').to_string()) }
+                k = open - 1;
+            }
+            path
+        };
         let mut i = from;
         while i < words.len() {
             while around.len() > 1 && around.last().unwrap().0 <= i { around.pop(); }
             let w = words[i];
             // The arguments of calls and the rules of macros are not part of the program yet.
-            let include = i >= 2 && code(i - 1) == '!' as u32 && source(text, i - 2) == "include" && opens(w.code) && w.partner as usize == i + 2;
-            if include && source(text, i + 1).starts_with('"') {
-                let p = around.last().unwrap().1.1.join(source(text, i + 1).trim_matches('"'));
+            let include = i >= 2 && code(i - 1) == '!' as u32 && source(text, i - 2) == "include" && opens(w.code) && w.partner != u32::MAX;
+            let parts: Vec<String> = if include { (i + 1..w.partner as usize).map(|k| source(text, k)).collect() } else { vec![] };
+            if let Some(p) = string_of(&parts.iter().map(|p| &p[..]).collect::<Vec<_>>()) {
+                let p = around.last().unwrap().1.1.join(p);
                 match std::fs::read_to_string(&p) {
                     Ok(t) => {
                         let parent = p.parent().unwrap().to_path_buf();
                         let all = self.splice(text, &t, (parent.clone(), parent), [RESULT, RESULT + 1], &read);
-                        new.push((i - 2..i + 3 + (code(i + 3) == ';' as u32) as usize, all));
+                        let end = w.partner as usize + 1;
+                        new.push((i - 2..end + (code(end) == ';' as u32) as usize, all));
                     }
                     Err(_) if !self.missing.contains(&p) => self.missing.push(p),
                     Err(_) => (),
@@ -326,25 +359,22 @@ impl Modules {
             if (w.code == '{' as u32 || w.code == RESULT) && w.partner != u32::MAX {
                 if let Some(f) = self.files.get(&w.start).filter(|_| w.start == w.end) { around.push((w.partner as usize, f.clone())) }
                 else if w.code != RESULT && i >= 2 && source(text, i - 2) == "mod" {
-                    let (dir, file) = around.last().unwrap().1.clone();
-                    around.push((w.partner as usize, (dir.join(source(text, i - 1).trim_start_matches("r#")), file)));
+                    let here = around.last().unwrap();
+                    let (dir, file) = here.1.clone();
+                    let inside = match path_of(text, i - 2) {
+                        Some(p) => { let d = if self.in_file(here) { file.join(p) } else { dir.join(p) }; (d.clone(), d) }
+                        None => (dir.join(source(text, i - 1).trim_start_matches("r#")), file),
+                    };
+                    around.push((w.partner as usize, inside));
                 }
             }
             if w.code == ';' as u32 && i >= 2 && source(text, i - 2) == "mod" {
                 let name = source(text, i - 1).trim_start_matches("r#").to_string();
                 let (dir, file) = &around.last().unwrap().1;
-                // #[path = ".."], before pub or pub(..)
-                let (mut k, mut path) = (i - 2, None);
-                if k > 0 && code(k - 1) == ')' as u32 { k = words[k - 1].partner as usize }
-                if k > 0 && source(text, k - 1) == "pub" { k -= 1 }
-                while k > 0 && code(k - 1) == ']' as u32 {
-                    let open = words[k - 1].partner as usize;
-                    if source(text, open + 1) == "path" && code(open + 2) == '=' as u32 { path = Some(source(text, open + 3).trim_matches('"').to_string()) }
-                    k = open - 1;
-                }
+                let path = path_of(text, i - 2);
                 let tries = match &path {
                     // In a module that is not a file, it is relative to the directory of that one.
-                    Some(p) => vec![if around.len() > 1 && !self.files.values().any(|f| f.0 == *dir) { dir.join(p) } else { file.join(p) }],
+                    Some(p) => vec![if self.in_file(around.last().unwrap()) { file.join(p) } else { dir.join(p) }],
                     None => vec![dir.join(format!("{name}.rs")), dir.join(&name).join("mod.rs")],
                 };
                 let Some((found, t)) = tries.iter().find_map(|p| Some((p.clone(), std::fs::read_to_string(p).ok()?))) else {
@@ -377,6 +407,8 @@ impl Modules {
         new.len()
     }
 
+    /// Whether this place (as in `load`) is directly in a file, and not in a module inside of it
+    fn in_file(&self, place: &(usize, (PathBuf, PathBuf))) -> bool { self.files.values().any(|f| f.0 == place.1.0) }
     /// The words of a file, in brackets. dirs: as in `files`
     fn splice(&mut self, text: &mut Text, t: &str, dirs: (PathBuf, PathBuf), brackets: [u32; 2], read: impl Fn(&str) -> Vec<Word>) -> Vec<Word> {
         let t = t.trim_start_matches('\u{feff}').replace("\r\n", "\n");

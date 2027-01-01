@@ -100,6 +100,7 @@ bash tests/interop.sh    # checks calls between LLVM and gpurust code
 bash tests/cli.sh    # checks the gpurust and cargo gpurust commands
 bash tests/lexer.sh    # compares tokens and syntax found on the GPU with rustc's
 bash tests/macros.sh    # compares macros expanded on the GPU with rustc's
+bash tests/names.sh    # compares imports resolved on the GPU with rustc's
 
 # Rust's own tests (a few thousand programs; add --shard 1/40 for a quick sample)
 bash scripts/fetch-rust-tests.sh && python tests/ui.py
@@ -161,7 +162,8 @@ flowchart LR
 - [x] [Finding all items](architecture.md#62-parsing) of a file on the GPU: functions, types, modules and so on
 - [x] [Parsing](architecture.md#62-parsing) what is inside of items on the GPU, into the same syntax tree as rustc's
 - [x] [Expanding `macro_rules!` calls](architecture.md#63-macro-expansion-and-name-resolution) on the GPU, with the macros of other crates and `panic!`, `assert!` and others that are built into rustc
-- [ ] Finding all syntax errors, name resolution, and proc macros in the same rounds
+- [x] [Resolving imports](architecture.md#63-macro-expansion-and-name-resolution) on the GPU: what every name in every module is, with the same results as rustc for 96 crates
+- [ ] Finding all syntax errors, names in function bodies, and proc macros on the GPU
 - [ ] Type checking and borrow checking on the GPU
 - [ ] macOS on Apple Silicon, using Metal
 

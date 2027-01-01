@@ -1,0 +1,240 @@
+//! Resolves the imports of a crate (`kernels/resolve.h`).
+use crate::cuda::{Gpu, Program, R, SCAN};
+use crate::{lexer::*, macros::*};
+
+
+pub const NONE: u32 = u32::MAX;
+pub const PUBLIC: u32 = NONE;
+
+/// A module, enum or trait
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct Scope { pub parent: u32, pub normal: u32, pub thing: u32, pub vis: u32 }
+/// A name in a module, or an import. what: for definitions, the thing in each space
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct Entry { pub name: u64, pub module: u32, pub kind: u32, pub vis: u32, pub what: [u32; 3] }
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct Meaning { pub res: [u32; 3], pub vis: [u32; 3] }
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct Query { pub name: u64, pub module: u32, pub pad: u32 }
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct Names {
+    scopes: *const Scope, scope_count: u32,
+    entries: *const Entry, count: u32,
+    head: *const u32, next: *const u32, buckets: u32,
+    globs: *const u32,
+    module_of: *const u32,
+    foreign: u32,
+    places: Places,
+}
+/// The modules that have a meaning of their own, see `Names` in `kernels/resolve.h`
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct Places { pub root: u32, pub all_crates: u32, pub extern_prelude: u32, pub prelude: u32, pub primitives: u32 }
+
+unsafe extern "C" {
+    fn cpu_items(words: *const Word, n: u32, items: *mut Item) -> u32;
+    fn cpu_scopes(s: *const u8, words: *const Word, n: u32, items: *const Item, count: u32, crates: *const Crate, crate_count: u32, foreign: u32, root: u32,
+        scopes: *mut Scope, module_of: *mut u32, item_scope: *mut u32, own_scope: *mut u32, entries: *mut Entry, before: *mut u32, room: u32) -> u32;
+    fn cpu_lists(t: *const Names, head: *mut u32, next: *mut u32, globs: *mut u32);
+    fn cpu_resolve(s: *const u8, words: *const Word, n: u32, crates: *const Crate, crate_count: u32, crate_root: *const u32, t: *const Names, before: *const u32,
+        meanings: *mut Meaning, queries: *const Query, query_count: u32, answers: *mut Meaning, several: *mut u32) -> u32;
+}
+
+/// As in `kernels/resolve.h`
+pub fn name_hash(name: &str) -> u64 {
+    let h = name.strip_prefix("r#").unwrap_or(name).bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    h ^ h >> 32
+}
+
+/// What other crates have: modules, their names, and which module each thing is, or NONE. The last thing is the root of this crate.
+#[derive(Default)]
+pub struct Foreign { pub scopes: Vec<Scope>, pub entries: Vec<Entry>, pub module_of: Vec<u32>, pub crate_root: Vec<u32>, pub places: Places }
+
+#[derive(PartialEq)]
+/// The names of a crate. The entries of other crates come first, like their scopes.
+pub struct Resolved {
+    pub items: Vec<Item>, pub item_scope: Vec<u32>, pub own_scope: Vec<u32>,
+    pub scopes: Vec<Scope>, modules: std::collections::HashMap<u32, u32>, pub entries: Vec<Entry>, pub meanings: Vec<Meaning>,
+    pub answers: Vec<(Meaning, u32)>, pub rounds: u32,
+}
+
+impl Resolved {
+    /// The module that a thing is, or NONE
+    pub fn module_of(&self, thing: u32, foreign: &Foreign) -> u32 {
+        let things = foreign.module_of.len() as u32;
+        if thing + 1 == things { return foreign.scopes.len() as u32 }
+        if thing < things { return foreign.module_of[thing as usize] }
+        self.modules.get(&thing).copied().unwrap_or(NONE)
+    }
+}
+
+/// Resolves all imports of the crate that starts at word `from`, and then answers queries. None if this is for rustc
+pub fn resolve_cpu(text: &Text, words: &[Word], from: usize, crates: &[Crate], foreign: &Foreign, queries: &mut dyn FnMut(&Resolved) -> Vec<Query>) -> Option<Resolved> {
+    let n = words.len() as u32;
+    let mut items = vec![Item::default(); words.len() + 1];
+    let count = unsafe { cpu_items(words.as_ptr(), n, items.as_mut_ptr()) } as usize;
+    items.truncate(count);
+    items.retain(|i| i.start as usize >= from);
+    let (mut scopes, mut module_of) = (foreign.scopes.clone(), foreign.module_of.clone());
+    let (things, root) = (module_of.len() as u32, scopes.len() as u32);
+    module_of[things as usize - 1] = root;
+    module_of.resize(module_of.len() + words.len(), NONE);
+    scopes.push(Scope { parent: NONE, normal: root, thing: things - 1, vis: PUBLIC });
+    scopes.resize(scopes.len() + items.len(), Scope { parent: NONE, normal: NONE, thing: NONE, vis: PUBLIC });
+    let (mut item_scope, mut own_scope) = (vec![NONE; items.len()], vec![NONE; items.len()]);
+    let (mut entries, mut before) = (vec![], vec![NONE; words.len()]);
+    loop {
+        let (c, k) = (crates.as_ptr(), crates.len() as u32);
+        let count = unsafe {
+            cpu_scopes(text.bytes.as_ptr(), words.as_ptr(), n, items.as_ptr(), items.len() as u32, c, k, things, root, scopes.as_mut_ptr(), module_of.as_mut_ptr(),
+                item_scope.as_mut_ptr(), own_scope.as_mut_ptr(), entries.as_mut_ptr(), before.as_mut_ptr(), entries.len() as u32)
+        };
+        if count == NONE { return None }
+        if count as usize <= entries.len() { entries.truncate(count as usize); break }
+        entries = vec![Entry::default(); count as usize];
+    }
+    scopes.truncate(root as usize + 1 + own_scope.iter().filter(|s| **s != NONE).count());
+    let entries = [&foreign.entries[..], &entries].concat();
+    let buckets = (2 * entries.len()).next_power_of_two() as u32;
+    let (mut head, mut next, mut globs) = (vec![NONE; buckets as usize], vec![NONE; entries.len()], vec![NONE; scopes.len()]);
+    let names = Names { scopes: scopes.as_ptr(), scope_count: scopes.len() as u32, entries: entries.as_ptr(), count: entries.len() as u32, head: head.as_ptr(), next: next.as_ptr(), buckets,
+        globs: globs.as_ptr(), module_of: module_of.as_ptr(), foreign: things, places: Places { root, ..foreign.places } };
+    unsafe { cpu_lists(&names, head.as_mut_ptr(), next.as_mut_ptr(), globs.as_mut_ptr()) }
+    let none = Meaning { res: [NONE; 3], vis: [NONE; 3] };
+    let modules = scopes.iter().enumerate().skip(root as usize).map(|(i, s)| (s.thing, i as u32)).collect();
+    let mut out = Resolved { modules, items, item_scope, own_scope, scopes, meanings: vec![none; entries.len()], entries, answers: vec![], rounds: 0 };
+    let run = |queries: &[Query], meanings: &mut [Meaning]| {
+        let (mut answers, mut several) = (vec![none; queries.len()], vec![0; queries.len()]);
+        let mut roots = foreign.crate_root.clone();
+        roots.push(root);
+        let rounds = unsafe {
+            cpu_resolve(text.bytes.as_ptr(), words.as_ptr(), n, crates.as_ptr(), crates.len() as u32, roots.as_ptr(), &names, before.as_ptr(), meanings.as_mut_ptr(),
+                queries.as_ptr(), queries.len() as u32, answers.as_mut_ptr(), several.as_mut_ptr())
+        };
+        (rounds, answers.into_iter().zip(several).collect())
+    };
+    let mut meanings = std::mem::take(&mut out.meanings);
+    run(&[], &mut meanings);
+    out.meanings = meanings.clone();
+    (out.rounds, out.answers) = run(&queries(&out), &mut meanings);
+    (out.rounds > 0).then_some(out)
+}
+
+static NAMES: Program = Program {
+    name: "names",
+    source: include_str!("../kernels/names.cu"),
+    headers: &[("lexer.h", include_str!("../kernels/lexer.h")), ("items.h", include_str!("../kernels/items.h")), ("syntax.h", include_str!("../kernels/syntax.h")),
+        ("macros.h", include_str!("../kernels/macros.h")), ("resolve.h", include_str!("../kernels/resolve.h")), ("chain.h", include_str!("../kernels/chain.h")), SCAN],
+    kernels: &["l_exits", "l_files", "l_roots", "l_places", "l_follow", "l_entries", "l_starts", "l_list", "i_next", "i_real", "i_items",
+        "n_ends", "n_largest", "n_around", "n_is_scope", "n_scopes", "n_visible", "n_collect", "n_lists", "n_definitions", "n_macros", "n_resolve", "n_answer",
+        "k_scan_reduce", "k_scan_totals", "k_scan_apply"],
+};
+
+pub struct GpuNames(Gpu);
+
+/// `Input` in `kernels/names.cu`
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct Input { s: u64, w: u64, crates: u64, crate_root: u64, macros: u64, names: Names, n: u32, crate_count: u32, macro_count: u32, pad: u32 }
+
+impl GpuNames {
+    pub fn new() -> R<GpuNames> { Ok(GpuNames(Gpu::new(&NAMES)?)) }
+
+    /// Same as `resolve_cpu`
+    pub fn resolve(&self, text: &Text, words: &[Word], from: usize, crates: &[Crate], foreign: &Foreign, queries: &[Query]) -> R<Option<Resolved>> {
+        let g = &self.0;
+        g.start()?;
+        fn put<T: Copy>(g: &Gpu, v: &[T]) -> R<u64> { let p = g.alloc(size_of_val(v).max(1))?; g.upload(p, v)?; Ok(p) }
+        let n = words.len();
+        let (len, sum, crate_count) = (n as u64, g.alloc(4)?, crates.len() as u64);
+        let total = |v, n: usize| -> R<usize> { g.scan(v, n + 1, sum)?; Ok(g.download::<u32>(sum, 1)?[0] as usize) };
+        let (s, w, c) = (put(g, &text.bytes)?, put(g, words)?, put(g, crates)?);
+
+        // Items, and which ones are around others
+        let (next, starts) = (g.alloc(4 * n)?, put(g, &[from as u32])?);
+        g.run("i_next", n, &[w, len, next])?;
+        let (list, count) = chain(g, next, n, starts, 1, n, |start| g.run("i_real", n, &[w, len, start]))?;
+        let (items, k) = (g.alloc(size_of::<Item>() * count.max(1))?, count as u64);
+        g.run("i_items", count, &[w, len, list, k, items])?;
+        let (mut level, mut size) = (vec![0u32, count as u32], count as u32);
+        while size > 16 { size = size.div_ceil(16); level.push(level.last().unwrap() + size) }
+        let (tree, levels) = (g.alloc(4 * (*level.last().unwrap()).max(1) as usize)?, put(g, &level)?);
+        g.run("n_ends", count, &[items, k, tree])?;
+        for l in level.windows(3) { g.run("n_largest", (l[2] - l[1]) as usize, &[tree + 4 * l[0] as u64, (l[1] - l[0]) as u64, tree + 4 * l[1] as u64])? }
+        let around = g.alloc(4 * count.max(1))?;
+        g.run("n_around", count, &[items, k, levels, tree, level.len() as u64 - 1, around])?;
+
+        // Modules
+        let is = g.zeros(count + 1)?;
+        g.run("n_is_scope", count, &[items, k, around, is])?;
+        let (things, root) = (foreign.module_of.len(), foreign.scopes.len());
+        let scope_count = root + 1 + total(is, count)?;
+        let scopes = g.alloc(size_of::<Scope>() * scope_count)?;
+        g.upload(scopes, &foreign.scopes)?;
+        g.upload(scopes + (root * size_of::<Scope>()) as u64, &[Scope { parent: NONE, normal: root as u32, thing: things as u32 - 1, vis: PUBLIC }])?;
+        let module_of = g.alloc(4 * (things + n))?;
+        g.fill(module_of, NONE, things + n)?;
+        g.upload(module_of, &foreign.module_of)?;
+        g.upload(module_of + 4 * (things as u64 - 1), &[root as u32])?;
+        let (item_scope, own_scope) = (g.alloc(4 * count.max(1))?, g.alloc(4 * count.max(1))?);
+        g.run("n_scopes", count, &[items, k, around, is, things as u64, root as u64, scopes, module_of, item_scope, own_scope])?;
+        g.run("n_visible", count, &[s, w, len, c, crate_count, scopes, root as u64, things as u64, items, k, item_scope, own_scope])?;
+
+        // Names and imports
+        let (at, before, left) = (g.zeros(count + 1)?, g.alloc(4 * n)?, g.zeros(1)?);
+        g.fill(before, NONE, n)?;
+        let collect = |entries| g.run("n_collect", count, &[s, w, len, c, crate_count, scopes, root as u64, things as u64, items, k, item_scope, own_scope, at, entries, before, left]);
+        collect(0)?;
+        let new = total(at, count)?;
+        if g.download::<u32>(left, 1)?[0] != 0 { return Ok(None) }
+        let all = foreign.entries.len() + new;
+        let entries = g.alloc(size_of::<Entry>() * all.max(1))?;
+        g.upload(entries, &foreign.entries)?;
+        if new > 0 { collect(entries + size_of_val(&foreign.entries[..]) as u64)? }
+        let buckets = (2 * all).next_power_of_two();
+        let (head, next, globs) = (g.alloc(4 * buckets)?, g.alloc(4 * all.max(1))?, g.alloc(4 * scope_count)?);
+        g.fill(head, NONE, buckets)?;
+        g.fill(globs, NONE, scope_count)?;
+        let names = Names { scopes: scopes as _, scope_count: scope_count as u32, entries: entries as _, count: all as u32, head: head as _, next: next as _, buckets: buckets as u32,
+            globs: globs as _, module_of: module_of as _, foreign: things as u32, places: Places { root: root as u32, ..foreign.places } };
+        let is = g.zeros(n + 1)?;
+        g.run("n_definitions", n, &[s, w, len, is])?;
+        let macro_count = total(is, n)?;
+        let macros = g.alloc(24 * macro_count.max(1))?;
+        g.run("n_macros", n, &[s, w, len, is, macros])?;
+        let crate_root = put(g, &[&foreign.crate_root[..], &[root as u32]].concat())?;
+        let input = put(g, &[Input { s, w, crates: c, crate_root, macros, names, n: n as u32, crate_count: crate_count as u32, macro_count: macro_count as u32, pad: 0 }])?;
+        g.run("n_lists", all, &[input, head, next, globs])?;
+
+        // Until nothing changes
+        let (mut known, mut now) = (g.alloc(size_of::<Meaning>() * all)?, g.alloc(size_of::<Meaning>() * all)?);
+        g.fill(known, NONE, 6 * all)?;
+        let mut rounds = 0;
+        loop {
+            if rounds == 100 { return Ok(None) }
+            let changed = g.zeros(2)?;
+            g.run("n_resolve", all, &[input, before, known, now, changed])?;
+            (known, now) = (now, known);
+            rounds += 1;
+            let c = g.download::<u32>(changed, 2)?;
+            if c[1] != 0 { return Ok(None) }
+            if c[0] == 0 { break }
+        }
+        let asked = queries.len();
+        let (answers, several) = (g.alloc(size_of::<Meaning>() * asked.max(1))?, g.alloc(4 * asked.max(1))?);
+        g.run("n_answer", asked, &[input, known, put(g, queries)?, asked as u64, answers, several, left])?;
+        if g.download::<u32>(left, 1)?[0] != 0 { return Ok(None) }
+        let scopes: Vec<Scope> = g.download(scopes, scope_count)?;
+        Ok(Some(Resolved {
+            items: g.download(items, count)?, item_scope: g.download(item_scope, count)?, own_scope: g.download(own_scope, count)?,
+            modules: scopes.iter().enumerate().skip(root).map(|(i, s)| (s.thing, i as u32)).collect(), scopes,
+            entries: g.download(entries, all)?, meanings: g.download(known, all)?,
+            answers: g.download::<Meaning>(answers, asked)?.into_iter().zip(g.download::<u32>(several, asked)?).collect(), rounds,
+        }))
+    }
+}

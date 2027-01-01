@@ -48,6 +48,8 @@ mod opt;
 mod server;
 mod timer;
 mod types;
+pub mod names;
+pub mod world;
 mod x86;
 
 use std::any::Any;

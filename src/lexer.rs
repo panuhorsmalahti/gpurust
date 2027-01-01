@@ -5,7 +5,7 @@ use crate::cuda::{DevPtr, Gpu, Program, R, SCAN};
 static LEXER: Program = Program {
     name: "lexer",
     source: include_str!("../kernels/lexer.cu"),
-    headers: &[("lexer.h", include_str!("../kernels/lexer.h")), ("items.h", include_str!("../kernels/items.h")), ("syntax.h", include_str!("../kernels/syntax.h")), SCAN],
+    headers: &[("lexer.h", include_str!("../kernels/lexer.h")), ("items.h", include_str!("../kernels/items.h")), ("syntax.h", include_str!("../kernels/syntax.h")), ("chain.h", include_str!("../kernels/chain.h")), SCAN],
     kernels: &["l_masks", "l_next", "l_ends", "l_exits", "l_files", "l_roots", "l_places", "l_follow", "l_entries", "l_starts", "l_list", "l_tokens",
         "b_steps", "b_smallest", "b_partners", "b_closing",
         "i_keep", "i_words", "i_next", "i_real", "i_items", "p_items", "p_parse", "k_scan_reduce", "k_scan_totals", "k_scan_apply"],
@@ -134,34 +134,6 @@ pub struct GpuLexer { gpu: Gpu, tables: Tables }
 impl GpuLexer {
     pub fn new(tables: Tables) -> R<GpuLexer> { Ok(GpuLexer { gpu: Gpu::new(&LEXER)?, tables }) }
 
-    /// Every one of `n` places has a later one in `next`, up to `n`. Gives the places on the ways from `starts`,
-    /// except for those that `only` removes.
-    fn chain(&self, next: DevPtr, n: usize, starts: DevPtr, files: usize, longest: usize, only: impl FnOnce(DevPtr) -> R<()>) -> R<(DevPtr, usize)> {
-        let g = &self.gpu;
-        let len = n as u64;
-        let (exit, at, sum) = (g.alloc(4 * n)?, g.zeros(n + 1)?, g.alloc(4)?);
-        g.run("l_exits", n, &[next, len, exit, at])?;
-        g.run("l_files", files, &[starts, files as u64, at])?;
-        g.scan(at, n + 1, sum)?;
-        let places = g.download::<u32>(sum, 1)?[0] as usize;
-        let (place, mut to, mut further, real) = (g.alloc(4 * places)?, g.alloc(4 * places)?, g.alloc(4 * places)?, g.zeros(places)?);
-        g.run("l_places", n + 1, &[at, exit, len, place, to])?;
-        g.run("l_roots", files, &[starts, files as u64, at, real])?;
-        for _ in 0..(longest / 256 + 2).ilog2() + 1 {
-            g.run("l_follow", places, &[to, places as u64, real, further])?;
-            (to, further) = (further, to);
-        }
-        let start = g.zeros(n + 1)?;
-        g.run("l_entries", places, &[place, real, places as u64, len, start])?;
-        g.run("l_starts", n, &[next, len, start])?;
-        only(start)?;
-        g.scan(start, n + 1, sum)?;
-        let found = g.download::<u32>(sum, 1)?[0] as usize;
-        let list = g.alloc(4 * found)?;
-        g.run("l_list", n, &[start, len, list])?;
-        Ok((list, found))
-    }
-
     /// Same as the functions for the CPU.
     pub fn parse(&self, text: &Text) -> R<Parsed> {
         let g = &self.gpu;
@@ -191,7 +163,7 @@ impl GpuLexer {
         g.run("l_ends", n, &[s, len, page, flags, next, mask, skip, groups as u64])?;
         // No file has more blocks between its start and its end.
         let longest = text.starts.windows(2).map(|w| w[1] - w[0]).chain([n as u32 - text.starts.last().unwrap()]).max().unwrap() as usize;
-        let (list, tokens) = self.chain(next, n, starts, text.starts.len(), longest, |_| Ok(()))?;
+        let (list, tokens) = chain(g, next, n, starts, text.starts.len(), longest, |_| Ok(()))?;
         let out = g.alloc(size_of::<Token>() * tokens)?;
         g.run("l_tokens", tokens, &[s, page, flags, list, tokens as u64, out, mask, skip, groups as u64])?;
 
@@ -224,7 +196,7 @@ impl GpuLexer {
         g.run("i_words", tokens, &[s, out, partner, keep, file, tokens as u64, word, first])?;
         let next = g.alloc(4 * words)?;
         g.run("i_next", words, &[word, words as u64, next])?;
-        let (list, items) = self.chain(next, words, first, text.starts.len(), longest.min(words), |start| g.run("i_real", words, &[word, words as u64, start]))?;
+        let (list, items) = chain(g, next, words, first, text.starts.len(), longest.min(words), |start| g.run("i_real", words, &[word, words as u64, start]))?;
         let item = g.alloc(size_of::<Item>() * items)?;
         g.run("i_items", items, &[word, words as u64, list, items as u64, item])?;
 
@@ -262,4 +234,31 @@ impl GpuLexer {
             syntax,
         })
     }
+}
+
+/// Every one of `n` places has a later one in `next`, up to `n`. Gives the places on the ways from `starts`,
+/// except for those that `only` removes.
+pub(crate) fn chain(g: &Gpu, next: DevPtr, n: usize, starts: DevPtr, files: usize, longest: usize, only: impl FnOnce(DevPtr) -> R<()>) -> R<(DevPtr, usize)> {
+    let len = n as u64;
+    let (exit, at, sum) = (g.alloc(4 * n)?, g.zeros(n + 1)?, g.alloc(4)?);
+    g.run("l_exits", n, &[next, len, exit, at])?;
+    g.run("l_files", files, &[starts, files as u64, at])?;
+    g.scan(at, n + 1, sum)?;
+    let places = g.download::<u32>(sum, 1)?[0] as usize;
+    let (place, mut to, mut further, real) = (g.alloc(4 * places)?, g.alloc(4 * places)?, g.alloc(4 * places)?, g.zeros(places)?);
+    g.run("l_places", n + 1, &[at, exit, len, place, to])?;
+    g.run("l_roots", files, &[starts, files as u64, at, real])?;
+    for _ in 0..(longest / 256 + 2).ilog2() + 1 {
+        g.run("l_follow", places, &[to, places as u64, real, further])?;
+        (to, further) = (further, to);
+    }
+    let start = g.zeros(n + 1)?;
+    g.run("l_entries", places, &[place, real, places as u64, len, start])?;
+    g.run("l_starts", n, &[next, len, start])?;
+    only(start)?;
+    g.scan(start, n + 1, sum)?;
+    let found = g.download::<u32>(sum, 1)?[0] as usize;
+    let list = g.alloc(4 * found)?;
+    g.run("l_list", n, &[start, len, list])?;
+    Ok((list, found))
 }

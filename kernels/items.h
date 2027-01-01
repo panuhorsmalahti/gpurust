@@ -100,15 +100,15 @@ struct Outline {
         const u32 before = i;
         i = attributes(i);
         out.start = i; out.last = i; out.name = NONE; out.body = NONE;
-        if (at(i) == T_END || at(i) == '}' || at(i) == G_ITEM + 1) {
+        if (at(i) == T_END || at(i) == '}' || at(i) == G_ITEM + 1 || at(i) == G_RESULT + 1) {
             // Attributes that belong to nothing are an error.
             out.kind = I_NONE;
             for (u32 k = before; k < i; k = after(k)) if (at(k) == W_DOC || (at(k) == '#' && at(k + 1) == '[')) out.kind = I_UNKNOWN;
-            return i + 1;
+            return i + 1 + (at(i) == G_RESULT + 1 && at(i + 1) == ';'); // after m!(..);
         }
         const u32 start = i;
         out.kind = I_UNKNOWN;
-        if (at(i) == G_ITEM && w[i].partner != NONE) { out.kind = I_GROUP; out.last = w[i].partner; out.body = i; return i + 1; }
+        if ((at(i) == G_ITEM || at(i) == G_RESULT) && w[i].partner != NONE) { out.kind = I_GROUP; out.last = w[i].partner; out.body = i; return i + 1; }
         if (at(i) == G_VIS) i = after(i);
         else if (at(i) == K_PUB) { i++; if (at(i) == '(') i = after(i); }
         if (at(i) == K_DEFAULT || at(i) == K_FINAL) {

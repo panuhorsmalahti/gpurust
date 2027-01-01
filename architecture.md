@@ -220,7 +220,7 @@ What a variable stands for gets invisible brackets, like in rustc. So `$a * 2` s
 
 Also implemented: **the rounds**. A round finds the macros and the calls, looks up the macro of each call, expands all of them, and puts the results in their places. Calls in the arguments of other calls wait for a later round, which a prefix sum over their brackets tells. All words stay in the order of the source, so the scope of a macro is a range of words, also if another macro defined it. The last one before a call that is in scope counts.
 
-**Macros of other crates** come before the words of the program, as rustc has them in its metadata: each crate is expanded first, and the macros that it exports are kept. So `$crate` knows which crate it means, and the rules of a macro follow the edition of its own crate. There are no imports yet. A call takes the macro with its name from the crate that its path starts with, or else from the crate itself, the standard library, or the only other crate that has one. That can be the wrong one, and then builds would need step 1.
+**Macros of other crates** come before the words of the program, as rustc has them in its metadata: each crate is expanded first, and the macros that it exports are kept. So `$crate` knows which crate it means, and the rules of a macro follow the edition of its own crate. Calls do not follow imports yet. A call takes the macro with its name from the crate that its path starts with, or else from the crate itself, the standard library, or the only other crate that has one. That can be the wrong one, and then builds would need step 1.
 
 **Macros that are built into rustc** have rules as well, in `kernels/builtin.rs`. `panic!`, `unreachable!` and `assert!` become what rustc's code makes of them, depending on the edition. Others, like `format_args!(..)`, become `builtin # format_args(..)`, syntax that rustc's parser has for some of them. As these are not calls any more, calls in their arguments are expanded in the next round. Those without calls in their arguments, such as `stringify!`, `line!` and `cfg!`, are left as they are.
 
@@ -250,7 +250,26 @@ The crates are expanded together with everything that they depend on, except for
 
 Speed: the GPU is slower so far, with about 390 ms to match and count the 25,736 expansions of the first row, where one core of the CPU needs 200 ms for everything.
 
-Not done yet: following paths and imports of macros (step 1), evaluating macros that are built into rustc, proc macros (step 3), parsing the results (step 4), and hygiene.
+**Modules and imports** are resolved as well, in `kernels/resolve.h`, but so far only after all macros are expanded:
+
+1. The items of the program are found as in section 6.2, now in the expanded words. A tree with the largest ends of 16, 256 and so on items finds the module around each one.
+2. Every item adds its names to its module, for types, values and macros, with what can see them. Names are 64-bit hashes of their text, which are assumed to differ.
+3. Every import is looked up by its own thread, with what the last round found for the others, until nothing changes. This takes 6 rounds at most in the crates below. Each round starts from scratch, so there are no wrong results to take back when a name turns out to hide one of a glob import.
+
+A lookup follows the glob imports of a module, instead of copying all names into every module that has one. What other crates export comes from rustc's metadata.
+
+`tests/names.sh` compares all names in all modules with rustc's: what each one is, from which crate, and who can see it. With more code, checked by hand:
+
+| Programs | Same as rustc | Names | Imports | Only found here | Only by rustc |
+|---|---|---|---|---|---|
+| The crates of `tests/crates`, and what they need | 96 of 96 | 151,228 | 11,557 | 0 | 0 |
+| 23 folders of Rust's UI tests | 1,171 of 1,206 | 10,720 | | | |
+
+- Most of the 35 tests need experimental syntax, above all `reuse` (17), or hygiene. Others use macros that an import renames, or do not get to this step in rustc either. Two are about names that rustc itself warns about.
+- Only items in modules, enums and traits are compared, not those in function bodies.
+- Resolving the imports of `tokio` takes 21 ms on the GPU and 36 ms on one core of the CPU. For `windows-sys`, it is 9 ms and 28 ms.
+
+Not done yet: using the imports to find macros (step 1 in the same rounds as step 2), names in function bodies and types, evaluating macros that are built into rustc, proc macros (step 3), and hygiene.
 
 Hygiene information is a small integer per token. Crates that rely heavily on proc macros pay one CPU-GPU round trip per round, so batching matters.
 
@@ -505,7 +524,8 @@ The measurements in section 8 fail the gate for debug builds: the stages planned
 | `kernels/items.h` | Finds the items of a file (section 6.2) |
 | `kernels/syntax.h` | Parses what is inside of items (section 6.2) |
 | `kernels/macros.h`, `kernels/macros.cu`, `src/macros.rs` | Expands macro calls (section 6.3) |
-| `src/bin/gpurust-expand.rs` | Compares expanded macros with those of rustc |
+| `src/world.rs`, `src/bin/gpurust-expand.rs` | Expand crates with what they need, and compare the macros with those of rustc |
+| `src/names.rs`, `src/bin/gpurust-resolve.rs` | Resolve imports, and compare the names in all modules with those of rustc |
 | `src/lexer_check.rs`, `src/bin/gpurust-lex.rs` | Compare tokens, items and syntax with those of rustc |
 
 **What runs on the GPU:** register allocation, stack frame layout, instruction selection, encoding, branch resolution and relocation generation. **What does not yet:** everything up to and including MIR lowering, and object file writing.

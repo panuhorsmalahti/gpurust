@@ -1,5 +1,6 @@
+#include <cstring>
 // The lexer for the CPU, for differential testing.
-#include "macros.h"
+#include "resolve.h"
 #include <vector>
 
 // Reads n bytes, the last of which ends a file. out has room for a token per byte.
@@ -181,4 +182,76 @@ extern "C" u32 cpu_cfg(const u8* s, const Word* words, u32 n, u32 from, const u8
     for (u32 i = 0, k = 0; i < n; i++) { k += covered[i]; at[i] = total; total += !k; covered[i] = k; }
     for (u32 i = 0; i < n; i++) if (!covered[i]) { Word x = words[i]; if (x.partner != NONE) x.partner = at[x.partner]; out[at[i]] = x; }
     return total;
+}
+
+// --- names ---
+// items: of this crate, in order. scopes: those of other crates, the root of this one, and room for each item that is one.
+// module_of: for things of other crates, and then room for each word. Returns how many entries there are.
+extern "C" u32 cpu_scopes(const u8* s, const Word* words, u32 n, const Item* items, u32 count, const Crate* crates, u32 crate_count, u32 foreign, u32 root,
+                          Scope* scopes, u32* module_of, u32* item_scope, u32* own_scope, Entry* entries, u32* before, u32 room) {
+    std::vector<u32> open; // items around this one
+    u32 next = root + 1;
+    for (u32 i = 0; i < count; i++) {
+        while (!open.empty() && items[open.back()].last < items[i].start) open.pop_back();
+        const u32 outer = open.empty() ? NONE : open.back(), kind = items[i].kind;
+        u32 m = outer == NONE ? root : own_scope[outer] != NONE ? own_scope[outer] : items[outer].kind == I_IMPL ? NONE : item_scope[outer];
+        item_scope[i] = m;
+        own_scope[i] = NONE;
+        if (m != NONE && (kind == I_MOD || kind == I_ENUM || kind == I_TRAIT)) {
+            scopes[next] = {m, kind == I_MOD ? next : m, foreign + 2 * items[i].name, PUBLIC};
+            module_of[foreign + items[i].name] = next;
+            own_scope[i] = next++;
+        }
+        if (items[i].body != NONE && kind != I_FN) open.push_back(i);
+    }
+    Collector c;
+    c.w = words; c.n = n; c.s = s; c.crates = crates; c.crate_count = crate_count;
+    c.scopes = scopes; c.root = root; c.foreign = foreign; c.entries = nullptr; c.before = nullptr; c.left = false; c.count = 0;
+    for (u32 i = 0; i < count; i++) if (own_scope[i] != NONE) { u32 k = items[i].start; scopes[own_scope[i]].vis = c.visibility(k, item_scope[i], item_scope[i]); }
+    for (u32 i = 0; i < count; i++) if (item_scope[i] != NONE) c.collect(items[i], item_scope[i], own_scope[i]);
+    if (c.left) return NONE;
+    if (c.count > room) return c.count;
+    c.entries = entries; c.before = before; c.count = 0;
+    for (u32 i = 0; i < count; i++) if (item_scope[i] != NONE) c.collect(items[i], item_scope[i], own_scope[i]);
+    return c.count;
+}
+extern "C" void cpu_lists(Names* t, u32* head, u32* next, u32* globs) {
+    for (u32 i = 0; i < t->buckets; i++) head[i] = NONE;
+    for (u32 i = 0; i < t->scope_count; i++) globs[i] = NONE;
+    for (u32 e = 0; e < t->count; e++) {
+        const Entry& x = t->entries[e];
+        u32& list = x.kind == E_GLOB ? globs[x.module] : head[bucket(x.module, x.name, t->buckets)];
+        next[e] = list; list = e;
+    }
+}
+struct Query { u64 name; u32 module, pad; };
+// Returns the number of rounds, or 0 if this is for rustc. meanings: of each entry. Then answers the questions.
+extern "C" u32 cpu_resolve(const u8* s, const Word* words, u32 n, const Crate* crates, u32 crate_count, const u32* crate_root, const Names* t, const u32* before,
+                           Meaning* meanings, const Query* queries, u32 query_count, Meaning* answers, u32* several) {
+    Resolver r;
+    r.w = words; r.n = n; r.s = s; r.crates = crates; r.crate_count = crate_count; r.t = *t; r.crate_root = crate_root; r.left = false;
+    std::vector<Macro> macros;
+    for (u32 i = 0; i < n; i++) if (r.definition(i)) macros.push_back(r.macro(i));
+    r.macros = macros.data(); r.macro_count = (u32)macros.size();
+    std::vector<Meaning> now(t->count, Meaning{{NONE, NONE, NONE}, {NONE, NONE, NONE}}), then = now;
+    u32 rounds = 0;
+    for (bool changed = true; changed; rounds++) {
+        if (rounds == 100) return 0;
+        r.known = now.data();
+        for (u32 e = 0; e < t->count; e++) if (t->entries[e].kind != E_DEFINED) then[e] = r.resolve(e, before);
+        changed = memcmp(now.data(), then.data(), now.size() * sizeof(Meaning)) != 0;
+        now.swap(then);
+    }
+    r.known = now.data();
+    memcpy(meanings, now.data(), now.size() * sizeof(Meaning));
+    for (u32 q = 0; q < query_count; q++) {
+        several[q] = 0;
+        for (u32 k = 0; k < SPACES; k++) {
+            bool two = false;
+            const Hit h = r.within(queries[q].module, queries[q].name, k, NONE, queries[q].module, two);
+            answers[q].res[k] = h.res; answers[q].vis[k] = h.vis;
+            several[q] |= two << k;
+        }
+    }
+    return r.left ? 0 : rounds;
 }
