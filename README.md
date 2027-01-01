@@ -125,7 +125,7 @@ flowchart LR
 
 - **Only code generation runs on the GPU.** `rustc` still does the rest of the work on the CPU.
 - **Slow generated code.** There is no register allocation yet, so every value goes through the stack.
-- **No debug info.** Backtraces have function names but no line numbers for generated code.
+- **Debug info has line numbers only.** Backtraces and breakpoints work, but debuggers cannot show variables.
 - **No optimization across crates.** Builds that ask for LTO work, but get a warning and no LTO.
 - **Some work still goes to LLVM.** Inline assembly is assembled by the installed `rustc`, and so are rare CPU instructions such as AVX-512.
 - **Large stack frames.** Values do not share stack space yet, so deeply recursive programs can run out of stack.
@@ -142,7 +142,7 @@ flowchart LR
 - [ ] Rust's own `tests/ui` suite: 99.8% of the tests that run a program pass, on Linux and on Windows ([details](architecture.md#11-testing))
 - [x] Unwinding, thread-locals, SIMD and inline assembly
 - [x] Popular crates such as `serde`, `tokio`, `regex` and `rayon`
-- [ ] Debug info
+- [x] Line numbers in backtraces and debuggers
 - [ ] Register allocation
 - [ ] Monomorphization on the GPU, and the first benchmarks against Cranelift
 - [ ] Lexing, parsing, macro expansion and name resolution on the GPU

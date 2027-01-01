@@ -1,8 +1,8 @@
 //! Minimal x86-64 ELF object writer.
 use std::collections::BTreeMap;
 
-use crate::eh;
 use crate::gmir::*;
+use crate::{debug, eh};
 
 const PROGBITS: u32 = 1;
 const SYMTAB: u32 = 2;
@@ -19,6 +19,7 @@ const SECTION: u32 = 1 << 31;
 const R_64: u64 = 1;
 const R_PC32: u64 = 2;
 const R_PLT32: u64 = 4;
+const R_32: u64 = 10;
 const R_GOTTPOFF: u64 = 22;
 const R_REX_GOTPCRELX: u64 = 42;
 
@@ -139,6 +140,18 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
 
     for &(a, s) in &m.aliases {
         defs[a as usize] = defs[s as usize];
+    }
+
+    if m.debug.as_ref().is_some_and(|d| !d.lines.is_empty()) {
+        let places: Vec<_> = text.iter().map(|t| debug::Place { section: t.0, offset: t.1 }).collect();
+        let first = secs.len() as u32;
+        for t in debug::dwarf(m, code, &places) {
+            let relocs = t.relocs.iter().map(|&(at, to)| match to {
+                debug::Target::Code(p) => (at as u64, SECTION | p.section, R_64, p.offset as i64),
+                debug::Target::Table(i) => (at as u64, SECTION | (first + i as u32), R_32, 0),
+            });
+            secs.push(Section { name: t.name.into(), ty: PROGBITS, align: 1, relocs: relocs.collect(), bytes: t.bytes, ..Default::default() });
+        }
     }
 
     // Local symbols must come first in the table.

@@ -1,7 +1,7 @@
 //! Minimal x86-64 COFF object writer.
 use std::collections::BTreeMap;
 
-use crate::gmir::*;
+use crate::{debug, gmir::*};
 
 const TEXT: u32 = 0x6050_0020; // code, execute, read, align 16
 const RDATA: u32 = 0x4000_0040;
@@ -12,12 +12,14 @@ const REL32: u16 = 4;
 const ADDR64: u16 = 1;
 const ADDR32NB: u16 = 3; // relative to the start of the program in memory
 const SECREL: u16 = 11;
+const SECTION: u16 = 10;
+const DEBUG: u32 = 0x4200_0040;
 
 #[derive(Copy, Clone)]
 enum Target {
     Symbol(u32),
     /// The start of a section, by index.
-    Section(usize),
+    Start(usize),
 }
 use Target::*;
 
@@ -63,6 +65,26 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
     }
     debug_assert!(relocs.next().is_none());
     unwind_tables(m, code, &text, split, &mut secs);
+    if m.debug.as_ref().is_some_and(|d| !d.lines.is_empty()) {
+        let (shared, functions) = debug::codeview(m, code);
+        let mut last = secs.len();
+        secs.push(Section { name: ".debug$S".into(), flags: DEBUG, align: 1, bytes: shared, ..Default::default() });
+        for (i, bytes, places) in functions {
+            let (sec, at) = text[i];
+            if split {
+                last = secs.len();
+                secs.push(Section { name: ".debug$S".into(), flags: DEBUG | COMDAT, owner: Some(sec), align: 1, bytes: vec![4, 0, 0, 0], ..Default::default() });
+            }
+            let s = &mut secs[last];
+            let start = s.bytes.len() as u32;
+            s.bytes.extend(bytes);
+            for p in places {
+                let p = start + p;
+                s.bytes[p as usize..p as usize + 4].copy_from_slice(&at.to_le_bytes());
+                s.relocs.extend([(p, Start(sec), SECREL), (p + 4, Start(sec), SECTION)]);
+            }
+        }
+    }
     let mut by_name: BTreeMap<(String, bool, Option<u32>), usize> = BTreeMap::new();
     for d in &m.data {
         let name = d.section.clone().unwrap_or(if m.syms[d.sym as usize].tls { ".tls$" } else if d.writable { ".data" } else { ".rdata" }.into());
@@ -153,7 +175,7 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
             out.extend_from_slice(&o.to_le_bytes());
             let at = match sym {
                 Symbol(s) => index[s as usize],
-                Section(i) => 2 * i as u32,
+                Start(i) => 2 * i as u32,
             };
             out.extend_from_slice(&at.to_le_bytes());
             out.extend_from_slice(&ty.to_le_bytes());
@@ -270,25 +292,25 @@ fn unwind_tables(m: &Module, code: &Code, text: &[(usize, u32)], split: bool, se
                     x.bytes.extend_from_slice(&(scopes.len() as u32).to_le_bytes());
                 }
                 for (begin, end, c) in scopes {
-                    address(x, Section(sec), begin);
-                    address(x, Section(sec), end);
+                    address(x, Start(sec), begin);
+                    address(x, Start(sec), end);
                     let pad = local(offset(c.pad));
                     let (catch, terminate) = m.filters.unwrap();
                     match c.action {
                         PadAction::Cleanup => {
-                            address(x, Section(sec), pad);
+                            address(x, Start(sec), pad);
                             x.bytes.extend_from_slice(&[0; 4]);
                         }
                         PadAction::Catch | PadAction::Terminate => {
                             address(x, Symbol(if c.action == PadAction::Catch { catch } else { terminate }), 0);
-                            address(x, Section(sec), pad);
+                            address(x, Start(sec), pad);
                         }
                     }
                 }
                 (xdata, at)
             };
             let p = &mut secs[pdata];
-            for (t, v) in [(Section(sec), local(offset(from))), (Section(sec), local(offset(to))), (Section(info), info_at)] {
+            for (t, v) in [(Start(sec), local(offset(from))), (Start(sec), local(offset(to))), (Start(info), info_at)] {
                 p.relocs.push((p.bytes.len() as u32, t, ADDR32NB));
                 p.bytes.extend_from_slice(&v.to_le_bytes());
             }

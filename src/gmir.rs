@@ -187,6 +187,8 @@ pub struct Module {
     /// (new symbol, symbol it is another name of)
     pub aliases: Vec<(u32, u32)>,
     pub data: Vec<Data>,
+    /// Where the code comes from, if debug info was requested.
+    pub debug: Option<crate::debug::Debug>,
     /// Assembly that goes into an object file of its own.
     pub asm: String,
     /// Rust source that goes into the same object file: calls to rare LLVM intrinsics.

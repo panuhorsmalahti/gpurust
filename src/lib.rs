@@ -23,6 +23,7 @@ extern crate rustc_driver;
 mod abi;
 mod asm;
 mod coff;
+mod debug;
 mod driver;
 mod eh;
 mod elf;

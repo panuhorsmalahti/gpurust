@@ -18,6 +18,7 @@ use rustc_middle::ty::{
     self, ExistentialTraitRef, FloatTy, Instance, InstanceKind, ShimKind, Ty, TyCtxt, TypeFoldable,
 };
 use rustc_hir::def_id::DefId;
+use rustc_session::config::DebugInfo;
 use rustc_span::{Span, Spanned};
 use rustc_target::callconv::{ArgAbi, CastTarget, FnAbi, IndirectMode, PassMode};
 use rustc_target::spec::{HasTargetSpec, Os, PanicStrategy, Target};
@@ -142,7 +143,11 @@ fn env<'tcx>() -> ty::TypingEnv<'tcx> {
 
 impl<'tcx> ModCx<'tcx> {
     pub fn new(tcx: TyCtxt<'tcx>) -> Self {
-        let m = Module { linux: tcx.sess.target.os == Os::Linux, ..Default::default() };
+        let debug = match tcx.sess.opts.debuginfo {
+            DebugInfo::None | DebugInfo::LineDirectivesOnly => None,
+            _ => Some(crate::debug::Debug::new(tcx)),
+        };
+        let m = Module { linux: tcx.sess.target.os == Os::Linux, debug, ..Default::default() };
         let unwinds = tcx.sess.panic_strategy() == PanicStrategy::Unwind;
         ModCx { tcx, m, unwinds, names: Default::default(), allocs: Default::default(), todo: vec![], asm_count: 0, private_naked: vec![] }
     }
@@ -880,10 +885,17 @@ pub fn lower_fn<'tcx>(cx: &mut ModCx<'tcx>, instance: Instance<'tcx>, linkage: L
     let mut fx = Fx {
         r, tcx, instance, mir, abi, blocks, locals: vec![], ret_ptr: None, exc: None, pads: vec![], saved: None, arg_ptrs: vec![], arg_area: 0, tail: false, moved: vec![], in_cleanup: false, caller_loc: None, span: mir.span,
     };
+    let info = SourceInfo::outermost(mir.span);
+    fx.mark_line(info);
     if fx.prologue() {
         fx.body();
     }
     fx.r.end();
+    if cx.m.debug.is_some() {
+        let name = crate::debug::function_name(tcx, instance);
+        let f = cx.m.funcs.len() as u32 - 1;
+        cx.m.debug.as_mut().unwrap().names.insert(f, name);
+    }
 }
 
 impl<'a, 'tcx> Fx<'a, 'tcx> {
@@ -1993,15 +2005,40 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
         }
     }
 
+    /// Notes where the following code comes from. Code of inlined functions counts as the call.
+    fn mark_line(&mut self, info: SourceInfo) {
+        if self.r.cx.m.debug.is_none() {
+            return;
+        }
+        let SourceInfo { mut span, mut scope } = info;
+        loop {
+            let data = &self.mir.source_scopes[scope];
+            let parent = match data.inlined {
+                Some((_, call)) => {
+                    span = call;
+                    data.parent_scope
+                }
+                None => data.inlined_parent_scope,
+            };
+            let Some(parent) = parent else { break };
+            scope = parent;
+        }
+        let span = rustc_span::hygiene::walk_chain_collapsed(span, self.mir.span);
+        let (tcx, op) = (self.tcx, self.r.cx.m.ops.len() as u32);
+        self.r.cx.m.debug.as_mut().unwrap().mark(tcx, op, span);
+    }
+
     fn lower_block(&mut self, bb: BasicBlock, data: &'tcx mir::BasicBlockData<'tcx>) {
         let l = self.block(bb);
         self.place_label(l);
         for s in &data.statements {
             self.span = s.source_info.span;
+            self.mark_line(s.source_info);
             self.statement(s);
         }
         let t = &data.terminator;
         self.span = t.source_info.span;
+        self.mark_line(t.source_info);
         self.r.pad = t.unwind().and_then(|u| self.pad_for(*u));
         self.terminator(t);
         self.r.pad = None;

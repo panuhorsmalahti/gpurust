@@ -255,7 +255,6 @@ Each milestone ends in a gate. If a gate fails, stop and reconsider rather than 
 
 | Blocked by | Tests affected |
 |---|---:|
-| No debug info, so backtraces lack line numbers | 3 |
 | Stack frames that are too large, causing overflow | 3 |
 | Stack frames larger than 2 GiB | 2 |
 | Stack protectors (`-Zstack-protector`) | 1 |
@@ -293,10 +292,9 @@ Each milestone ends in a gate. If a gate fails, stop and reconsider rather than 
 Implementation comes before profiling and benchmarks, by decision. The M0 measurements move to before the M2 gate.
 
 0. **Top priority: Linux support** (section 16). Next: test on a Linux machine with an NVIDIA GPU.
-1. Debug info, and the other `tests/ui` failures listed in section 11.
-2. Share stack space between values that are not in use at the same time.
-3. Register allocation, so values stop round-tripping through the stack.
-4. Move monomorphization to the GPU (M2).
+1. Share stack space between values that are not in use at the same time.
+2. Register allocation, so values stop round-tripping through the stack.
+3. Move monomorphization to the GPU (M2).
 
 ## 15. Current implementation
 
@@ -307,6 +305,7 @@ Implementation comes before profiling and benchmarks, by decision. The M0 measur
 | `src/abi.rs` | CPU: assigns arguments to registers and stack slots, for Win64 and System V |
 | `src/x86.rs` | CPU: table of vector instructions |
 | `src/asm.rs` | CPU: inline and global assembly, and rare LLVM intrinsics |
+| `src/debug.rs` | CPU: line tables, in DWARF and in CodeView |
 | `src/eh.rs` | CPU: Linux unwind and exception tables, from the record offsets the GPU computes |
 | `src/coff.rs`, `src/elf.rs` | CPU: object file writers; the first also makes the Windows unwind tables |
 | `kernels/codegen.h` | x86-64 encoder, shared by the GPU and the CPU reference |
@@ -320,7 +319,7 @@ Implementation comes before profiling and benchmarks, by decision. The M0 measur
 
 **LLVM's remaining roles.** The installed `rustc` assembles inline assembly, and compiles calls to LLVM intrinsics that `src/x86.rs` has no instruction for.
 
-**Not supported yet:** debug info, 128-bit atomics, LTO (ignored with a warning), stack protectors, sanitizers, and the calling conventions of interrupts and of other languages' runtimes.
+**Not supported yet:** debug info for variables and types, 128-bit atomics, LTO (ignored with a warning), stack protectors, sanitizers, and the calling conventions of interrupts and of other languages' runtimes.
 
 **Usage:** see [README.md](README.md). `gpurust` and `cargo gpurust` wrap `rustc` and `cargo` with the backend flags. `GPURUST_BACKEND` selects `gpu` (default), `cpu`, or `verify`, which runs both and requires identical output. `tests/run.sh` compares program behaviour with LLVM builds.
 
