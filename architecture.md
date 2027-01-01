@@ -214,6 +214,22 @@ Imports can expose macros, and macros can create imports, so these run as rounds
 3. Send proc-macro calls to the CPU as one batch.
 4. Parse the results and repeat until nothing changes.
 
+**Implemented so far:** step 2, in `kernels/macros.h`. Every call is expanded by its own thread: it tries the rules in order like rustc's matcher, where several ways to match can be open at once, and uses the parser of section 6.2 for fragments like `$x:expr`. What the variables matched goes into a list, and a count and a write pass produce the new tokens. Comments with documentation become attributes first, as macros see them. Experimental syntax like `${concat(..)}` and ambiguous calls are left to rustc. Builds do not use any of this yet.
+
+`tests/macros.sh` compares the results with those that `rustc -Ztrace-macros` prints. Checked by hand with more code:
+
+| Calls in | Same as rustc's | Different | Left to rustc | Not compared |
+|---|---|---|---|---|
+| The crates of `tests/crates` | 7,417 | 0 | 0 | 423 |
+| 4 folders of Rust's UI tests | 1,024 | 2 | 67 | 122 |
+
+- The comparison has no name resolution. It tries all macros with the name of the call, and one of them has to give rustc's result. Calls are not compared if the files have no macro of that name.
+- The 2 differences are calls of macros that were written by other macros, whose real definition is not in the files.
+- It compares the text of the tokens. Whether symbols are joined, which tokens form an invisible group, and hygiene are not checked.
+- The GPU is slower so far: about 390 ms to match and count the 25,736 expansions of the first row, where one core of the CPU needs 200 ms for everything.
+
+Not done yet: steps 1, 3 and 4, and hygiene.
+
 Hygiene information is a small integer per token. Crates that rely heavily on proc macros pay one CPU-GPU round trip per round, so batching matters.
 
 ### 6.4 Type checking
@@ -466,6 +482,8 @@ The measurements in section 8 fail the gate for debug builds: the stages planned
 | `kernels/lexer.h`, `kernels/lexer.cu`, `src/lexer.rs` | The lexer, and the matching of brackets (sections 6.1 and 6.2), not used by builds yet |
 | `kernels/items.h` | Finds the items of a file (section 6.2) |
 | `kernels/syntax.h` | Parses what is inside of items (section 6.2) |
+| `kernels/macros.h`, `kernels/macros.cu`, `src/macros.rs` | Expands macro calls (section 6.3) |
+| `src/bin/gpurust-expand.rs` | Compares expanded macros with those of rustc |
 | `src/lexer_check.rs`, `src/bin/gpurust-lex.rs` | Compare tokens, items and syntax with those of rustc |
 
 **What runs on the GPU:** register allocation, stack frame layout, instruction selection, encoding, branch resolution and relocation generation. **What does not yet:** everything up to and including MIR lowering, and object file writing.

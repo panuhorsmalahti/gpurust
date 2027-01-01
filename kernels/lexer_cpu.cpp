@@ -1,5 +1,5 @@
 // The lexer for the CPU, for differential testing.
-#include "syntax.h"
+#include "macros.h"
 #include <vector>
 
 // Reads n bytes, the last of which ends a file. out has room for a token per byte.
@@ -85,4 +85,24 @@ extern "C" u32 cpu_syntax(const u8* s, const Word* words, u32 n, const Item* ite
     }
     *group_total = before;
     return count;
+}
+
+// Replaces comments with documentation. Returns the number of words, which are written if there is room for them.
+extern "C" u32 cpu_desugar(const Word* words, u32 n, Word* out, u32 room) {
+    std::vector<u32> at(n + 1);
+    for (u32 i = 0; i < n; i++) at[i + 1] = at[i] + desugared(words[i].code);
+    if (at[n] <= room) for (u32 i = 0; i < n; i++) desugar(words, at.data(), i, out);
+    return at[n];
+}
+
+// Expands one macro call. Returns the number of words, of which up to `room` are written.
+extern "C" u32 cpu_expand(const u8* s, const Word* words, u32 n, const Call* call, Word* out, u32 room, u32* outcome) {
+    std::vector<Found> found(found_room(words[call->args].partner - call->args));
+    Expander x;
+    x.w = words; x.n = n; x.s = s; x.found = found.data(); x.room = (u32)found.size(); x.out = nullptr;
+    *outcome = x.run(*call);
+    if (*outcome != X_GOOD || x.out_count > room) return x.out_count;
+    x.out = out;
+    x.run(*call);
+    return x.out_count;
 }

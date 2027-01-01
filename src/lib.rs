@@ -41,6 +41,7 @@ mod gmir;
 mod gpu;
 pub mod lexer;
 pub mod lexer_check;
+pub mod macros;
 mod lower;
 mod module;
 mod opt;

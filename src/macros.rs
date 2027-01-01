@@ -1,0 +1,99 @@
+//! Expands macro_rules macros, on the GPU or with the CPU build of the same code (`kernels/macros.h`). Nothing uses the
+//! results yet. `gpurust-expand` checks that they are the same as rustc's.
+use crate::cuda::{Gpu, Program, R, SCAN};
+use crate::lexer::{Text, Word};
+
+static MACROS: Program = Program {
+    name: "macros",
+    source: include_str!("../kernels/macros.cu"),
+    headers: &[("lexer.h", include_str!("../kernels/lexer.h")), ("items.h", include_str!("../kernels/items.h")), ("syntax.h", include_str!("../kernels/syntax.h")),
+        ("macros.h", include_str!("../kernels/macros.h")), SCAN],
+    kernels: &["x_sizes", "x_desugar", "x_expand", "k_scan_reduce", "k_scan_totals", "k_scan_apply"],
+};
+
+unsafe extern "C" {
+    fn cpu_desugar(words: *const Word, n: u32, out: *mut Word, room: u32) -> u32;
+    fn cpu_expand(s: *const u8, words: *const Word, n: u32, call: *const Call, out: *mut Word, room: u32, outcome: *mut u32) -> u32;
+}
+
+/// Same as in `macros.h`: the brackets around the rules of a macro and around the arguments of a call
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
+pub struct Call { pub rules: u32, pub args: u32, pub edition: u32 }
+
+/// The words as macros see them, where comments with documentation are attributes
+pub fn desugar_cpu(words: &[Word]) -> Vec<Word> {
+    let mut out = vec![];
+    // Once for the size
+    for _ in 0..2 {
+        let n = unsafe { cpu_desugar(words.as_ptr(), words.len() as u32, out.as_mut_ptr(), out.len() as u32) };
+        out.resize(n as usize, Word::default());
+    }
+    out
+}
+
+/// What a macro call becomes, or why it is not expanded: 1 if no rule fits, 2 if that is left to rustc
+pub fn expand_cpu(text: &Text, words: &[Word], call: Call) -> Result<Vec<Word>, u32> {
+    let run = |out: &mut Vec<Word>| {
+        let mut outcome = 0;
+        let n = unsafe { cpu_expand(text.bytes.as_ptr(), words.as_ptr(), words.len() as u32, &call, out.as_mut_ptr(), out.len() as u32, &mut outcome) };
+        (n as usize, outcome)
+    };
+    let (n, outcome) = run(&mut vec![]);
+    if outcome != 0 { return Err(outcome) }
+    let mut out = vec![Word::default(); n];
+    run(&mut out);
+    Ok(out)
+}
+
+/// Bytes of `Found` in `macros.h`, and how many a call gets (`found_room`)
+const FOUND: usize = 28;
+fn found_room(words: &[Word], c: &Call) -> usize { 16 * (words[c.args as usize].partner - c.args) as usize + 64 }
+
+pub struct GpuMacros(Gpu);
+
+impl GpuMacros {
+    pub fn new() -> R<GpuMacros> { Ok(GpuMacros(Gpu::new(&MACROS)?)) }
+
+    /// Same as `desugar_cpu`, and then `expand_cpu` for every call, whose words are those after `desugar`.
+    pub fn expand(&self, text: &Text, plain: &[Word], calls: &[Call]) -> R<(Vec<Word>, Vec<Result<Vec<Word>, u32>>)> {
+        let g = &self.0;
+        g.start()?;
+        let (s, from, at, sum) = (g.alloc(text.bytes.len())?, g.alloc(size_of_val(plain))?, g.zeros(plain.len() + 1)?, g.alloc(4)?);
+        g.upload(s, &text.bytes)?;
+        g.upload(from, plain)?;
+        g.run("x_sizes", plain.len(), &[from, plain.len() as u64, at])?;
+        g.scan(at, plain.len() + 1, sum)?;
+        let n = g.download::<u32>(sum, 1)?[0] as usize;
+        let w = g.alloc(n * size_of::<Word>())?;
+        g.run("x_desugar", plain.len(), &[from, plain.len() as u64, at, w])?;
+        let words = g.download::<Word>(w, n)?;
+        let (mut results, mut rest) = (vec![], calls);
+        // As many calls at once as there is memory for
+        let room = calls.iter().map(|c| found_room(&words, c)).max().unwrap_or(0).max(8 << 20);
+        let found = g.alloc(room * FOUND)?;
+        let (call, found_at) = (g.alloc(size_of_val(calls))?, g.alloc(4 * (calls.len() + 1))?);
+        while !rest.is_empty() {
+            let mut starts = vec![0u32];
+            for c in rest {
+                let end = *starts.last().unwrap() as usize + found_room(&words, c);
+                if end > room { break }
+                starts.push(end as u32);
+            }
+            let (now, later) = rest.split_at(starts.len() - 1);
+            rest = later;
+            g.upload(call, now)?;
+            g.upload(found_at, &starts)?;
+            let (out_at, outcome) = (g.zeros(now.len() + 1)?, g.alloc(4 * now.len())?);
+            let run = |out| g.run("x_expand", now.len(), &[s, w, n as u64, call, now.len() as u64, found, found_at, out_at, outcome, out]);
+            run(0)?;
+            g.scan(out_at, now.len() + 1, sum)?;
+            let total = g.download::<u32>(sum, 1)?[0] as usize;
+            let out = g.alloc((total * size_of::<Word>()).max(1))?;
+            run(out)?;
+            let (all, at, outcome) = (g.download::<Word>(out, total)?, g.download::<u32>(out_at, now.len() + 1)?, g.download::<u32>(outcome, now.len())?);
+            results.extend(outcome.iter().zip(at.windows(2)).map(|(o, a)| if *o == 0 { Ok(all[a[0] as usize..a[1] as usize].to_vec()) } else { Err(*o) }));
+        }
+        Ok((words, results))
+    }
+}

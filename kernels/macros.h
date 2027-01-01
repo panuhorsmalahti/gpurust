@@ -1,0 +1,394 @@
+// Expands calls of macro_rules macros: finds the first rule whose matcher fits, and writes its other side with
+// the variables filled in. Works on words (items.h), and has the same results as rustc or none.
+#pragma once
+#include "syntax.h"
+
+// Macros see comments with documentation as attributes: #[doc = ".."] or #![doc = ".."]. All of those words have the
+// place of the comment.
+LX u32 desugared(u32 code) { return code == W_DOC ? 6 : code == W_INNER_DOC ? 7 : 1; }
+// at: for every word, where it goes
+LX void desugar(const Word* w, const u32* at, u32 i, Word* out) {
+    const Word x = w[i];
+    out += at[i];
+    if (x.code != W_DOC && x.code != W_INNER_DOC) { *out = {x.start, x.end, x.code, x.partner == NONE ? NONE : at[x.partner]}; return; }
+    const u32 codes[5] = {'[', T_IDENT, '=', T_RAW_STR, ']'};
+    *out++ = {x.start, x.end, '#', NONE};
+    if (x.code == W_INNER_DOC) *out++ = {x.start, x.end, '!', NONE};
+    const u32 open = at[i + 1] - 5;
+    for (u32 k = 0; k < 5; k++) out[k] = {x.start, x.end, codes[k], k == 0 ? open + 4 : k == 4 ? open : NONE};
+}
+
+// The brackets around the rules of the macro, and around the arguments
+struct Call { u32 rules, args, edition; };
+enum Outcome : u32 { X_GOOD, X_NO_RULE /* an error */, X_LEFT /* not supported here */ };
+// Around what a variable stands for, if it is more than a token. So it stays one thing, whatever is next to it.
+enum { W_OPEN = 400, W_CLOSE };
+
+// What was matched, as a list of these in order
+struct Found {
+    enum : u32 { VAR, LIST, ROUND, LIST_END };
+    u32 kind, word;      // the $ in the matcher
+    u32 from, to;        // VAR: words of the arguments
+    u32 prev, next;      // `next` is only valid for the rule that was chosen. NONE at the ends
+    u32 later;           // LIST, ROUND: the next ROUND or the LIST_END of the same list
+};
+// How much room the list needs, for a call with so many words. What needs more is left to rustc.
+LX u32 found_room(u32 words) { return 16 * words + 64; }
+#define MAX_THREADS 16u  // possibilities that are followed at the same time
+#define MAX_NESTING 8u   // of repetitions
+
+struct Expander {
+    const Word* w; u32 n;
+    const u8* s;
+    Parser p;
+    Call call;
+    Found* found; u32 room, used, head;
+    Word* out; u32 out_count; // only counts if null
+    bool left;
+    struct Thread { u32 at, found; };
+    Thread now[MAX_THREADS], next[MAX_THREADS];
+    u32 now_count, next_count;
+    u32 matcher, body; // opening brackets
+
+    LX u32 at(u32 i) const { return i < n ? w[i].code : (u32)T_END; }
+    LX bool joined(u32 k) const { return k + 1 < n && w[k].end == w[k + 1].start; }
+    LX u32 after(u32 i) const { return opens(at(i)) && w[i].partner != NONE ? w[i].partner + 1 : i + 1; }
+    // How many words are one token of rustc
+    LX u32 glue(u32 k) const {
+        const u32 a = at(k);
+        if (a >= 128 || !joined(k)) return 1;
+        const u32 b = at(k + 1), c = joined(k + 1) ? at(k + 2) : 0;
+        if ((a == '<' || a == '>') && b == a) return c == '=' ? 3 : 2;
+        if (a == '.' && b == '.') return c == '.' || c == '=' ? 3 : 2;
+        if (a == ':' && b == ':') return 2;
+        if ((a == '&' || a == '|') && b == a) return 2;
+        if ((a == '-' || a == '=') && b == '>') return 2;
+        if (a == '<' && b == '-') return 2;
+        return b == '=' && (a == '=' || a == '!' || a == '<' || a == '>' || a == '+' || a == '-' || a == '*' || a == '/' || a == '%' || a == '^' || a == '&' || a == '|') ? 2 : 1;
+    }
+    LX static bool symbol(u32 c) { return c > ' ' && c < 128; } // and not a kind of token
+    LX bool is_doc(u32 k) const { return at(k) == T_IDENT && s[w[k].start] == '/'; } // from a comment
+    LX bool same_word(u32 a, u32 b) const {
+        if (symbol(at(a)) || symbol(at(b))) return at(a) == at(b);
+        if (is_doc(a) || is_doc(b)) return (is_doc(a) || text(a, "doc")) && (is_doc(b) || text(b, "doc"));
+        const u32 n = w[a].end - w[a].start;
+        if (n != w[b].end - w[b].start) return false;
+        for (u32 k = 0; k < n; k++) if (s[w[a].start + k] != s[w[b].start + k]) return false;
+        return true;
+    }
+    LX bool same_token(u32 a, u32 b) const {
+        const u32 k = glue(a);
+        if (at(b) == T_END || k != glue(b)) return false;
+        for (u32 j = 0; j < k; j++) if (!same_word(a + j, b + j)) return false;
+        return true;
+    }
+    LX bool text(u32 k, const char* t) const {
+        u32 p = w[k].start;
+        while (p < w[k].end && *t && s[p] == *t) { p++; t++; }
+        return p == w[k].end && !*t;
+    }
+    LX static bool any_name(u32 c) { return c == T_IDENT || c == T_RAW_IDENT || c >= 256; }
+
+    // --- what is at a place of a matcher or body ---
+    LX bool is_operator(u32 k) const { return (at(k) == '*' || at(k) == '+' || at(k) == '?') && glue(k) == 1; }
+    LX bool is_list(u32 k) const { return at(k) == '$' && at(k + 1) == '('; }
+    // Of the $( at k: the operator, and the separator or NONE
+    LX u32 operation(u32 k, u32& separator) const {
+        const u32 q = w[k + 1].partner + 1;
+        separator = NONE;
+        if (is_operator(q)) return q;
+        separator = q;
+        return q + glue(q);
+    }
+    LX bool ends_list(u32 k) const { return at(k) == ')' && at(w[k].partner - 1) == '$'; }
+
+    // --- matching ---
+    LX u32 add(u32 kind, u32 word, u32 from, u32 to, u32 prev) {
+        if (used == room) { left = true; return NONE; }
+        found[used] = {kind, word, from, to, prev, NONE, NONE};
+        return used++;
+    }
+    LX void go(u32 at, u32 f) { if (now_count == MAX_THREADS) left = true; else now[now_count++] = {at, f}; }
+    LX void wait(u32 at, u32 f) { if (next_count == MAX_THREADS) left = true; else next[next_count++] = {at, f}; }
+
+    LX bool starts_type(u32 i) const {
+        const u32 k = at(i);
+        return Parser::path_name(k) || k == K_UNDERSCORE || k == K_FOR || k == K_IMPL || k == K_FN || k == K_UNSAFE || k == K_EXTERN || k == K_DYN || k == '(' || k == '[' || k == '!'
+            || k == '*' || k == '&' || k == '?' || k == T_LIFETIME || k == '<' || (k == ':' && glue(i) == 2);
+    }
+    LX bool starts_pattern(u32 i) const {
+        const u32 k = at(i);
+        return any_name(k) || Parser::literal(k) || k == '(' || k == '[' || k == '&' || k == '-' || k == '<' || k == '!' || (k == '.' && glue(i) > 1) || (k == ':' && glue(i) == 2);
+    }
+    enum Fragment : u32 { F_BAD, F_EXPR, F_EXPR_2021, F_TY, F_PAT, F_PAT_PARAM, F_STMT, F_BLOCK, F_ITEM, F_PATH, F_TT, F_IDENT, F_LIFETIME, F_LITERAL, F_VIS, F_META };
+    LX u32 fragment(u32 k) const {
+        if (text(k, "expr")) return call.edition < 2024 ? F_EXPR_2021 : F_EXPR;
+        if (text(k, "expr_2021")) return F_EXPR_2021;
+        if (text(k, "ty")) return F_TY;
+        if (text(k, "pat")) return call.edition < 2021 ? F_PAT_PARAM : F_PAT;
+        if (text(k, "pat_param")) return F_PAT_PARAM;
+        if (text(k, "stmt")) return F_STMT;
+        if (text(k, "block")) return F_BLOCK;
+        if (text(k, "item")) return F_ITEM;
+        if (text(k, "path")) return F_PATH;
+        if (text(k, "tt")) return F_TT;
+        if (text(k, "ident")) return F_IDENT;
+        if (text(k, "lifetime")) return F_LIFETIME;
+        if (text(k, "literal")) return F_LITERAL;
+        if (text(k, "vis")) return F_VIS;
+        return text(k, "meta") ? F_META : F_BAD;
+    }
+    LX bool can_start(u32 f, u32 i) {
+        const u32 k = at(i);
+        if (k == T_END || (closes(k) && f != F_VIS)) return false;
+        p.i = i;
+        switch (f) {
+        case F_EXPR: return p.starts_expr(0) && k != K_LET;
+        case F_EXPR_2021: return p.starts_expr(0) && k != K_LET && k != K_CONST && k != K_UNDERSCORE;
+        case F_TY: return starts_type(i);
+        case F_PAT: return starts_pattern(i) || k == '|';
+        case F_PAT_PARAM: return starts_pattern(i);
+        case F_BLOCK: return k == '{' || (k == T_LIFETIME);
+        case F_PATH: case F_META: return any_name(k) || (k == ':' && glue(i) == 2);
+        case F_IDENT: return any_name(k) && k != K_UNDERSCORE;
+        case F_LIFETIME: return k == T_LIFETIME;
+        case F_LITERAL: return Parser::literal(k) || k == '-';
+        case F_VIS: return k == ',' || any_name(k) || starts_type(i);
+        }
+        return true;
+    }
+    // Where the fragment at i ends, or NONE
+    LX u32 parse(u32 f, u32 i, u32 to) {
+        p.begin(i);
+        p.to = to;
+        const u32 k = at(i);
+        switch (f) {
+        case F_TT: return opens(k) ? w[i].partner + 1 : i + glue(i);
+        case F_IDENT: case F_LIFETIME: return i + 1;
+        case F_EXPR: case F_EXPR_2021: p.expr(ANY, 0); break;
+        case F_TY: p.type(true); break;
+        case F_PAT: p.pattern(); break;
+        case F_PAT_PARAM: p.run_routine(Parser::R_ONE_PATTERN, 0); break;
+        case F_PATH: p.run_routine(Parser::R_PATH, 1); break;
+        case F_LITERAL: p.eat('-'); p.literal_expr(); break;
+        case F_BLOCK: if (k == T_LIFETIME) { p.i++; p.expect(':'); } p.block(); break;
+        case F_VIS:
+            if (k != K_PUB) return i;
+            p.i++;
+            if (p.is('(')) { const u32 d = at(i + 2); if (d == K_IN || ((d == K_CRATE || d == K_SELF || d == K_SUPER) && at(i + 3) == ')')) p.skip_group(); }
+            break;
+        case F_META:
+            if (k == K_UNSAFE) return opens(at(i + 1)) ? w[i + 1].partner + 1 : NONE;
+            p.run_routine(Parser::R_PATH, 0);
+            if (opens(p.c())) p.skip_group();
+            else if (p.is('=') && glue(p.i) == 1) { p.i++; p.expr(ANY, 0); }
+            break;
+        case F_ITEM: case F_STMT: {
+            Item it;
+            p.read(i, it);
+            if (it.kind != I_UNKNOWN && it.kind != I_NONE && !(f == F_STMT && (it.kind == I_MACRO_CALL || it.kind == I_CONST_BLOCK))) return it.last + 1;
+            if (f == F_ITEM) return NONE;
+            p.skip_attributes();
+            if (p.is(K_LET)) { p.i++; p.pattern(); if (p.eat(':')) p.type(true); if (p.is('=') && glue(p.i) == 1) { p.i++; p.expr(ANY, 0); if (p.is(K_ELSE)) { p.i++; p.block(); } } break; }
+            p.i = i;
+            p.expr(ANY, STATEMENT);
+            break;
+        }
+        default: return NONE;
+        }
+        return p.bad ? NONE : p.i;
+    }
+
+    // One step of all threads, like `parse_tt_inner` in rustc_expand/src/mbe/macro_parser.rs. They all are before
+    // word i of the arguments. Returns whether the rule can still fit. `ends`: whether it does.
+    LX bool match(u32& i, bool& ends) {
+        const u32 to = w[call.args].partner, end = w[matcher].partner;
+        ends = false;
+        u32 variable = NONE, var_found = NONE;
+        bool complete = false;
+        next_count = 0;
+        while (now_count && !left) {
+            const Thread t = now[--now_count];
+            const u32 k = t.at;
+            if (k == end) { if (i == to) { if (complete || variable != NONE) left = true; complete = true; head = t.found; } continue; }
+            if (is_list(k)) {
+                u32 separator;
+                const u32 op = operation(k, separator), f = add(Found::LIST, k, 0, 0, t.found);
+                if (!is_operator(op)) left = true;
+                if (left) break;
+                if (at(op) != '+') go(op + 1, add(Found::LIST_END, k, 0, 0, f));
+                go(k + 2, add(Found::ROUND, k, 0, 0, f));
+                continue;
+            }
+            if (ends_list(k)) {
+                const u32 list = w[k].partner - 1;
+                u32 separator;
+                const u32 op = operation(list, separator);
+                go(op + 1, add(Found::LIST_END, list, 0, 0, t.found));
+                if (separator != NONE) { if (i < to && same_token(separator, i)) wait(list + 2, add(Found::ROUND, list, 0, 0, t.found)); }
+                else if (at(op) != '?') go(list + 2, add(Found::ROUND, list, 0, 0, t.found));
+                continue;
+            }
+            if (at(k) == '$' && any_name(at(k + 1)) && at(k + 2) == ':') {
+                const u32 f = fragment(k + 3);
+                if (f == F_BAD) { left = true; break; }
+                if (i >= to || !can_start(f, i)) continue;
+                if (variable != NONE || complete) { left = true; break; } // ambiguous
+                variable = k;
+                var_found = t.found;
+                continue;
+            }
+            if (at(k) == '$' && !closes(at(k + 1))) { left = true; break; }
+            // rustc ignores documentation in matchers.
+            if (at(k) == '#' && w[k].end - w[k].start > 1) { go(after(k + 1 + (at(k + 1) == '!')), t.found); continue; }
+            if (i < to && same_token(k, i)) wait(k + glue(k), t.found);
+        }
+        if (left) return false;
+        if (complete) { if (next_count) left = true; ends = true; return true; }
+        if (variable != NONE) {
+            if (next_count) { left = true; return false; }
+            const u32 after = parse(fragment(variable + 3), i, to);
+            // rustc ends with an error, and does not try other rules.
+            if (after == NONE) { left = true; return false; }
+            go(variable + 4, add(Found::VAR, variable, i, after, var_found));
+            i = after;
+            return true;
+        }
+        if (!next_count) return false; // does not fit
+        for (u32 k = 0; k < next_count; k++) now[k] = next[k];
+        now_count = next_count;
+        // All of them stand before the same token.
+        i = opens(at(i)) || closes(at(i)) ? i + 1 : i + glue(i);
+        return true;
+    }
+
+    // --- writing ---
+    LX void word(const Word& x) { if (out) out[out_count] = x; out_count++; }
+    LX void copy(u32 from, u32 to) { for (u32 k = from; k < to; k++) word(w[k]); }
+
+    // Links what was found in the order of the arguments, and the rounds of lists
+    LX void link() {
+        u32 after = NONE, open[MAX_NESTING + 1], depth = 0;
+        for (u32 f = head; f != NONE; f = found[f].prev) {
+            found[f].next = after;
+            after = f;
+            if (found[f].kind == Found::LIST_END) { if (depth > MAX_NESTING) { left = true; return; } open[depth++] = f; }
+            else if (found[f].kind == Found::ROUND) { found[f].later = open[depth - 1]; open[depth - 1] = f; }
+            else if (found[f].kind == Found::LIST) found[f].later = open[--depth];
+        }
+        head = after;
+    }
+    // Whether the matcher has the variable of word k between from and to
+    LX bool declares(u32 from, u32 to, u32 k) const {
+        for (u32 j = from; j < to; j++) if (at(j) == '$' && any_name(at(j + 1)) && at(j + 2) == ':' && same_word(j + 1, k)) return true;
+        return false;
+    }
+    u32 round[MAX_NESTING], rounds; // of the repetitions around this place of the body
+    // The variable of word k: what it stands for here, or the LIST that it repeats in, or NONE
+    LX u32 look_up(u32 k) const {
+        u32 level = 0, f = head;
+        while (f != NONE) {
+            const Found& x = found[f];
+            if (x.kind == Found::VAR) { if (same_word(x.word + 1, k)) return f; f = x.next; }
+            else if (x.kind == Found::LIST) {
+                if (!declares(x.word + 2, w[x.word + 1].partner, k)) { while (found[f].kind != Found::LIST_END) f = found[f].later; f = found[f].next; continue; }
+                if (level == rounds) return f;
+                f = x.later;
+                for (u32 r = 0; r < round[level]; r++) { if (found[f].kind == Found::LIST_END) return NONE; f = found[f].later; }
+                if (found[f].kind == Found::LIST_END) return NONE;
+                level++;
+                f = found[f].next;
+            } else return NONE;
+        }
+        return NONE;
+    }
+    // How often the $( at k repeats, or NONE if that is not clear
+    LX u32 count_rounds(u32 k) const {
+        u32 all = NONE;
+        for (u32 j = k + 2; j < w[k + 1].partner; j++) {
+            if (at(j) != '$' || !any_name(at(j + 1))) continue;
+            u32 f = look_up(j + 1);
+            if (f == NONE || found[f].kind != Found::LIST) continue;
+            u32 count = 0;
+            for (f = found[f].later; found[f].kind != Found::LIST_END; f = found[f].later) count++;
+            if (all != NONE && all != count) return NONE;
+            all = count;
+        }
+        return all;
+    }
+    LX void write() {
+        rounds = 0;
+        u32 total[MAX_NESTING], list[MAX_NESTING];
+        const u32 end = w[body].partner;
+        for (u32 k = body + 1; !left;) {
+            if (rounds && k == w[list[rounds - 1] + 1].partner) {
+                u32 separator;
+                const u32 op = operation(list[rounds - 1], separator);
+                if (++round[rounds - 1] < total[rounds - 1]) {
+                    if (separator != NONE) copy(separator, op);
+                    k = list[rounds - 1] + 2;
+                } else { rounds--; k = op + 1; }
+                continue;
+            }
+            if (k >= end) break;
+            if (is_list(k)) {
+                u32 separator;
+                const u32 op = operation(k, separator), count = count_rounds(k);
+                if (count == NONE || rounds == MAX_NESTING || !is_operator(op) || (at(op) == '+' && !count) || (at(op) == '?' && count > 1)) { left = true; return; }
+                if (!count) { k = op + 1; continue; }
+                list[rounds] = k; total[rounds] = count; round[rounds] = 0;
+                rounds++;
+                k += 2;
+                continue;
+            }
+            if (at(k) == '$' && !closes(at(k + 1))) {
+                if (!any_name(at(k + 1))) { left = true; return; } // ${..} and $$
+                const u32 f = at(k + 1) == K_CRATE ? NONE : look_up(k + 1);
+                if (f != NONE) {
+                    const Found& x = found[f];
+                    if (x.kind != Found::VAR) { left = true; return; } // still repeating
+                    const u32 kind = fragment(x.word + 3);
+                    const bool whole = kind != F_TT && kind != F_IDENT && kind != F_LIFETIME;
+                    if (whole) word({x.from, x.to, W_OPEN, NONE});
+                    copy(x.from, x.to);
+                    if (whole) word({x.from, x.to, W_CLOSE, NONE});
+                    k += 2;
+                    continue;
+                }
+                copy(k, k + 2);
+                k += 2;
+                continue;
+            }
+            word(w[k++]);
+        }
+    }
+
+    LX Outcome run(const Call& c) {
+        call = c;
+        p.w = w; p.n = n; p.s = s; p.nodes = nullptr; p.groups = nullptr;
+        out_count = 0;
+        left = false;
+        const u32 last = w[c.rules].partner;
+        for (u32 k = c.rules + 1; k < last;) {
+            matcher = k;
+            if (!opens(at(k)) || !(at(w[k].partner + 1) == '=' && at(w[k].partner + 2) == '>')) return X_LEFT;
+            body = w[k].partner + 3;
+            if (!opens(at(body))) return X_LEFT;
+            used = 0;
+            now[0] = {matcher + 1, NONE};
+            now_count = 1;
+            u32 i = c.args + 1;
+            bool ends = false;
+            while (match(i, ends) && !ends) {}
+            if (left) return X_LEFT;
+            if (ends) {
+                link();
+                write();
+                return left ? X_LEFT : X_GOOD;
+            }
+            k = w[body].partner + 1;
+            if (at(k) == ';') k++;
+        }
+        return X_NO_RULE;
+    }
+};
