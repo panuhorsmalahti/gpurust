@@ -165,7 +165,7 @@ flowchart LR
 - [x] [Resolving imports](architecture.md#63-macro-expansion-and-name-resolution) on the GPU: what every name in every module is, in every round of the expansion, with the same results as rustc for 96 crates
 - [x] [Resolving paths, variables, labels and lifetimes](architecture.md#63-macro-expansion-and-name-resolution) in code on the GPU, with the hygiene of macros and the same results as rustc for 96 crates
 - [ ] Finding all syntax errors, and proc macros on the GPU
-- [x] [Types in signatures](architecture.md#64-type-checking) of functions, fields, impls and others on the GPU, with the same results as rustc for 96 crates
+- [x] [Types and conditions in signatures](architecture.md#64-type-checking) of functions, fields, impls and others on the GPU, with the same results as rustc for 96 crates
 - [ ] Type checking and borrow checking on the GPU
 - [ ] macOS on Apple Silicon, using Metal
 

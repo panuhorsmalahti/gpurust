@@ -363,10 +363,10 @@ impl GpuNames {
                 if g.download::<u32>(left, 1)?[0] != 0 { return Ok(None) }
                 let at = g.zeros(nodes + 1)?;
                 let list = put(g, &syntax.nodes)?;
-                g.run("t_write", nodes, &[list, nodes as u64, first_node as u64, terms, args, at, 0])?;
+                g.run("t_write", nodes, &[list, nodes as u64, first_node as u64, terms, args, term_at, x.first_extra as u64, at, 0])?;
                 let size = total(at, nodes)?;
                 let out = g.alloc(size_of::<Part>() * size.max(1))?;
-                g.run("t_write", nodes, &[list, nodes as u64, first_node as u64, terms, args, at, out])?;
+                g.run("t_write", nodes, &[list, nodes as u64, first_node as u64, terms, args, term_at, x.first_extra as u64, at, out])?;
                 (signatures, signature_at) = (g.download(out, size)?, g.download(at, nodes + 1)?);
             }
         }

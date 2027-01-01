@@ -306,7 +306,7 @@ First collect all item signatures, then check bodies in parallel, one per warp:
 - Solved goals **without inference variables** go into a shared cache.
 - A body exceeding any limit is sent to rustc.
 
-**Implemented so far:** the signatures, in `kernels/types.h`: the types of fields, constants, functions, aliases and impls, without lifetimes. Builds do not use them yet. A usual compiler converts a type when something asks for it, and then everything that this one needs. Here, that takes two steps in which no thread waits for another:
+**Implemented so far:** the signatures, in `kernels/types.h`: the types of fields, constants, functions, aliases and impls, and the conditions of `where` and other bounds, all without lifetimes. Builds do not use them yet. A usual compiler converts a type when something asks for it, and then everything that this one needs. Here, that takes two steps in which no thread waits for another:
 
 1. Every node of the syntax tree with a type makes its own *terms*. A term can name those of other nodes by their number before they exist. An alias like `io::Result<T>` is the term of its definition and a list of what its parameters are, and nothing is replaced yet. The same goes for defaults of parameters and for `Self`.
 2. Every signature is written out by its own thread, which replaces parameters on the way, with a stack and limits. Two that are the same are then equal word for word.
@@ -315,15 +315,15 @@ First collect all item signatures, then check bodies in parallel, one per warp:
 
 What other crates have, such as defaults, aliases and the traits that a trait needs, comes from rustc's metadata in the same form.
 
-`tests/names.sh` compares all signatures with rustc's `type_of`, `fn_sig` and `impl_trait_ref`. For the 96 crates of section 6.3, all 108,177 are the same, on the GPU as well. In 1,206 UI tests, 7,080 signatures were compared. Apart from tests with syntax or macros that are missing here, the 5 tests that differ use trait aliases or `checked_type_aliases`, which are experimental. The values of large constants and the abstract type behind `impl Trait` are not compared.
+`tests/names.sh` compares all signatures with rustc's `type_of`, `fn_sig` and `impl_trait_ref`, and the conditions with `explicit_clauses_of` and `explicit_item_bounds`. For the 96 crates of section 6.3, all 108,177 signatures and 23,533 conditions are the same, on the GPU as well. In 1,206 UI tests, 7,087 and 1,748 were compared. Apart from tests with syntax or macros that are missing here, the 5 tests that differ use `dyn` with trait aliases or `checked_type_aliases`, which are experimental. Not compared: the values of large constants, the type behind `impl Trait`, and conditions that rustc adds on its own, like `T: Sized`.
 
 | Names, paths, imports and signatures | GPU | One core of the CPU |
 |---|---|---|
-| `tokio` | **37 ms** | 52 ms |
-| `rayon` | **21 ms** | **21 ms** |
-| `zerocopy` | **54 ms** | 71 ms |
+| `tokio` | **38 ms** | 51 ms |
+| `rayon` | **22 ms** | **22 ms** |
+| `zerocopy` | **58 ms** | 74 ms |
 
-Next are the other conditions of `where`, the impls of every trait, and then bodies.
+Next are the impls of every trait, and then bodies.
 
 Known dependencies between bodies: `impl Trait` return types, auto-trait leakage through them, and constants used in types. These need ordering or deferral.
 

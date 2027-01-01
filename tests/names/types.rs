@@ -51,6 +51,13 @@ async fn waits(x: &str) -> u8 { 0 }
 trait Returns { fn give(&self, x: impl Debug) -> impl Iterator<Item = u8>; }
 impl Returns for u8 { fn give(&self, x: impl Debug) -> impl Iterator<Item = u8> { 0..1u8 } }
 
+// Conditions
+trait Needs<T: ?Sized>: Sized where T: Debug, Self::Out: Clone + Into<Box<T>> { type Out: PartialEq<Self::Out> + IntoIterator<Item = Self>; type More<A: Copy>: From<A> + ?Sized where A: Add<Output = Self::Out>; }
+fn inner<T: Iterator<Item: std::clone::Clone + Iterator<Item: Debug + Deref<Target = u8>>>, U>(t: T) where U: Base<Out: for<'a> Add<&'a U, Output: Debug>> {}
+fn outer<T, F>(f: F) -> impl Iterator<Item: Debug> + Clone where for<'a> &'a T: Add<&'a T, Output = T>, F: Fn(&T, Pair<u8>) -> Option<T>, Vec<T>: Into<[T; 3]>, [F]: ToOwned, for<'a> fn(&'a T): Copy { vec![0].into_iter() }
+fn middle<T: Middle<u8, i8, Out = u16>, G: for<'a> Base<Kept<'a, u8> = std::vec::IntoIter<u8>>>(x: impl Base<Out = impl Copy> + Top<Out = u8>) where T: Sized, G: FnOnce() {}
+impl<T, U: Base<T>> Base<(T,)> for Vec<U> where Self: Clone, U::Out: Default { type Out = (); type Kept<'a, X: 'a> = std::vec::IntoIter<X> where Self: 'a; fn base(&self, t: (T,)) {} }
+
 // Functions
 unsafe extern "C" { fn outside(x: *const u8, ...) -> !; safe fn harmless(); static VALUE: u32; }
 extern "C" fn called(f: extern "system" fn(u8), g: unsafe extern "C" fn(*mut u8, ...) -> i32) {}

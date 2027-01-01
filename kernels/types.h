@@ -20,6 +20,8 @@ enum TermKind : u32 {
     TY_PROJECTION,                 // value: the associated type. args: TY_BOUND, and the parameters of its own
     TY_IMPL,                       // args: the type, and the trait
     TY_VARIADIC,
+    TY_CONDITION,                  // what a bound says. value: whether it is ?Trait. args: TY_BOUND, and TY_EQUAL for its associated types
+    TY_EQUAL,                      // args: TY_PROJECTION, and what it is
     // Not in the results:
     TY_SAME,                       // args: what it is
     TY_WITH,                       // args: a term, and one whose args are its parameters
@@ -93,6 +95,7 @@ struct Types : Bodies {
 
     // --- items and parameters ---
     LX u32 item_kind(u32 j) const { return j == NONE || kind(j) != N_ITEM || which[j] == NONE ? (u32)I_NONE : around.items[which[j]].kind; }
+    LX bool is_trait(u32 j) const { const u32 k = item_kind(j); return k == I_TRAIT || k == I_TRAIT_ALIAS; }
     // The impl or trait directly around an item
     LX u32 outer(u32 j) const { const u32 p = owner[j], k = item_kind(p); return k == I_IMPL || k == I_TRAIT ? p : NONE; }
     LX bool is_param(u32 j) const {
@@ -101,9 +104,9 @@ struct Types : Bodies {
     }
     LX u32 own_params(u32 item) const { return l.rank[item] - l.rank[first(item)]; }
     LX u32 params_before(u32 item) const {
-        if (item_kind(item) == I_TRAIT || item_kind(item) == I_TRAIT_ALIAS) return 1;
+        if (is_trait(item)) return 1;
         const u32 p = outer(item);
-        return p == NONE ? 0 : (item_kind(p) == I_TRAIT) + own_params(p);
+        return p == NONE ? 0 : (is_trait(p)) + own_params(p);
     }
     LX u32 param_number(u32 j) const { const u32 item = parent[j]; return params_before(item) + l.rank[j] - l.rank[first(item)]; }
     // The function for which this `impl Trait` is a parameter, or NONE
@@ -150,7 +153,7 @@ struct Types : Bodies {
         const u32 s = subject(j);
         if (s == NONE) return NONE;
         if (kind(s) == N_GENERIC) return is_param(s) ? s : NONE;
-        if (kind(s) == N_ITEM) return item_kind(s) == I_TRAIT ? s : NONE;
+        if (kind(s) == N_ITEM) return is_trait(s) ? s : NONE;
         const u32 t = is_type(kind(s)) ? peel(s) : NONE;
         return t == NONE || kind(t) != Y_PATH ? NONE : key_of(t);
     }
@@ -173,22 +176,22 @@ struct Types : Bodies {
     LX u32 kind_of(u32 thing) const {
         if (thing < t.foreign) return l.info[thing].kind;
         const u32 j = node_of_thing(thing), k = item_kind(j);
-        if (k == I_TRAIT) return INFO_TRAIT;
+        if (is_trait(j)) return INFO_TRAIT;
         if (k == I_TYPE) return outer(j) != NONE ? INFO_ASSOCIATED : owner[j] != NONE && item_kind(owner[j]) == I_FOREIGN_MOD ? INFO_TYPE : INFO_ALIAS;
         return k == I_STRUCT || k == I_ENUM || k == I_UNION ? INFO_TYPE : INFO_OTHER;
     }
     LX u32 param_count(u32 thing) const {
         if (thing < t.foreign) return l.info[thing].param_count;
         const u32 j = node_of_thing(thing);
-        return j == NONE ? 0 : own_params(j) + (item_kind(j) == I_TRAIT);
+        return j == NONE ? 0 : own_params(j) + (is_trait(j));
     }
     LX u32 body_of(u32 thing) const { const u32 j = thing < t.foreign ? NONE : node_of_thing(thing); return thing < t.foreign ? l.info[thing].body : j == NONE ? NONE : term(j); }
-    LX u32 trait_of(u32 thing) const { if (thing < t.foreign) return l.info[thing].parent; const u32 p = outer(node_of_thing(thing)); return item_kind(p) == I_TRAIT ? thing_of_item(p) : NONE; }
+    LX u32 trait_of(u32 thing) const { if (thing < t.foreign) return l.info[thing].parent; const u32 p = outer(node_of_thing(thing)); return is_trait(p) ? thing_of_item(p) : NONE; }
     // The term for what a parameter is if it is not written, or NONE
     LX u32 default_of(u32 thing, u32 number) const {
         if (thing < t.foreign) return l.defaults[l.info[thing].params + number];
         const u32 j = node_of_thing(thing);
-        if (item_kind(j) == I_TRAIT && !number--) return NONE;
+        if (is_trait(j) && !number--) return NONE;
         const u32 p = l.param_at[l.rank[first(j)] + number];
         for (u32 c = p; c > first(p); c = before(c - 1) + 1) if (at(word_before(c - 1)) == '=') return term(c - 1);
         return NONE;
@@ -238,7 +241,14 @@ struct Types : Bodies {
             }
             if (count > MAX_ARGS) { left = true; return 0; }
         }
-        return count;
+        if (end == NONE) return count;
+        // Not those of Name in `Name<A> = B`, and for<'a>
+        u32 direct = 0, depth = 0, k = open + 1;
+        for (u32 x = 0; x < count; x++) {
+            for (; k < from(out[x]); k = after(k)) { if (at(k) == '<') depth++; else if (angle_ends(k)) depth--; }
+            if (!depth) out[direct++] = out[x];
+        }
+        return direct;
     }
     // Appends what the parameters of a thing are. own: the term that gets them
     LX void fill(u32 j, u32 open, u32 thing, u32 self_term, u32 own, u32* out, u32& count) {
@@ -261,7 +271,7 @@ struct Types : Bodies {
     LX u32 self_term(u32 item) {
         const u32 k = item_kind(item);
         if (k == I_IMPL) { u32 type, trait; impl_parts(item, type, trait); return type == NONE ? make(TY_NONE) : term(type); }
-        if (k == I_TRAIT || k == I_TRAIT_ALIAS) return make(TY_PARAM, 0);
+        if (is_trait(item)) return make(TY_PARAM, 0);
         return item == NONE ? make(TY_NONE) : term(item);
     }
 
@@ -335,7 +345,7 @@ struct Types : Bodies {
             if (p != NONE) found = search(NONE, 0, l.bound_head[p], j, h, chain, depth);
         } else if (a.kind == A_SELF) {
             const u32 item = l.node_of[a.value], k = item_kind(item);
-            if (k == I_TRAIT) found = search(thing_of_item(item), term(item), l.bound_head[item], j, h, chain, depth);
+            if (is_trait(item)) found = search(thing_of_item(item), term(item), l.bound_head[item], j, h, chain, depth);
             else if (k == I_IMPL) {
                 u32 type, trait;
                 impl_parts(item, type, trait);
@@ -414,13 +424,78 @@ struct Types : Bodies {
         return t_bound;
     }
     LX u32 last_open(u32 j) { Segment p[32]; u32 count = 0; segments(from(j), p, count); return count ? p[count - 1].open : NONE; }
+    // The name in front of the : before a bound in `Trait<Name: Bound>`
+    LX u32 constrained(u32 j) const {
+        u32 k = from(j) - 1;
+        for (u32 open = 0; k; k--) {
+            if (closes(at(k)) && w[k].partner != NONE) { k = w[k].partner; continue; }
+            if (angle_ends(k)) open++;
+            else if (at(k) == '<') { if (!open--) return NONE; }
+            else if (at(k) == ':' && !open) { if (path_sep(k - 1)) k--; else break; }
+        }
+        for (k--; invisible(at(k)); k--) {}
+        return k;
+    }
+    // The associated type `name` of bound b, as a term
+    LX u32 projected(u32 b, u64 h, u32 open) {
+        u32 chain[MAX_SUPERS], depth, out[MAX_ARGS], count = 0;
+        const u32 found = search(bound_trait(b), term(b), NONE, NONE, h, chain, depth);
+        if (found == NONE) return make(TY_NONE);
+        out[count++] = chained(chain, depth);
+        const u32 own = next_term + made++;
+        fill(b, open, found, NONE, own, out, count);
+        put(own, TY_PROJECTION, found, out, count);
+        return own;
+    }
+    LX void condition(u32 j, u32 place) {
+        u32 out[MAX_ARGS], count = 0, a[MAX_ARGS];
+        out[count++] = term(j);
+        const u32 open = last_open(j);
+        if (open != NONE && at(open) == '(') {
+            const u32 result = arrow(j, open);
+            const u8 name[] = {'O', 'u', 't', 'p', 'u', 't'};
+            const u32 both[2] = {projected(j, name_hash(name, 0, 6), NONE), result == NONE ? make(TY_TUPLE) : term(result)};
+            out[count++] = make(TY_EQUAL, 0, both, 2);
+        } else if (open != NONE) {
+            const u32 found = arguments(j, open, a);
+            for (u32 i = 0; i < found; i++) {
+                const u32 eq = word_before(a[i]);
+                if (at(eq) != '=') continue;
+                const u32 name = name_before(eq);
+                const u32 both[2] = {projected(j, hash(name), at(name + 1) == '<' ? name + 1 : NONE), term(a[i])};
+                if (count < MAX_ARGS) out[count++] = make(TY_EQUAL, 0, both, 2); else left = true;
+            }
+        }
+        u32 k = from(j) - 1;
+        while (invisible(at(k))) k--;
+        put(place, TY_CONDITION, at(k) == '?', out, count);
+    }
+    // The name that the = at word k is for, as in `Name<'a> = T`
+    LX u32 name_before(u32 k) const {
+        for (k--; invisible(at(k)); k--) {}
+        if (!angle_ends(k)) return k;
+        for (u32 open = 0; k; k--) { if (angle_ends(k)) open++; else if (at(k) == '<' && !--open) break; }
+        return k - 1;
+    }
     LX void trait_bound(u32 j) {
-        const u32 trait = bound_trait(j);
-        if (trait == NONE) { main(TY_NONE); return; }
+        const u32 trait = bound_trait(j), place = next_term + made++; // has_signature needs it to be the first one
+        if (trait == NONE) { put(place, TY_NONE, 0, nullptr, 0); main(TY_NONE); return; }
         const u32 s = subject(j), k = s == NONE ? NONE : kind(s);
+        condition(j, place);
         u32 self;
-        if (k == N_GENERIC || (s != NONE && is_type(k) && !((k == Y_PATH || k == Y_OBJECT) && s == above(j)))) self = term(s);
-        else if (k == N_ITEM && item_kind(s) == I_TRAIT) self = make(TY_PARAM, 0);
+        if (k == N_BOUND) {
+            const u32 name = constrained(j);
+            self = name == NONE || bound_trait(s) == NONE ? make(TY_NONE) : projected(s, hash(name), NONE);
+        } else if (k == N_GENERIC || (s != NONE && is_type(k) && !((k == Y_PATH || k == Y_OBJECT) && s == above(j)))) self = term(s);
+        else if (k == N_ITEM && is_trait(s)) self = make(TY_PARAM, 0);
+        else if (k == N_ITEM && item_kind(s) == I_TYPE && is_trait(outer(s))) { // type Name: Bound
+            u32 x[MAX_ARGS];
+            const u32 own = own_params(s);
+            if (own + 1 > MAX_ARGS) { left = true; return; }
+            x[0] = term(outer(s));
+            for (u32 i = 0; i < own; i++) x[i + 1] = term(l.param_at[l.rank[first(s)] + i]);
+            self = make(TY_PROJECTION, thing_of_item(s), x, own + 1);
+        }
         else self = make(TY_INFER);
         u32 out[MAX_ARGS], count = 0;
         fill(j, last_open(j), trait, self, term(j), out, count);
@@ -461,9 +536,7 @@ struct Types : Bodies {
         for (u32 i = 0; i < found; i++) {
             const u32 eq = word_before(a[i]);
             if (at(eq) != '=') continue;
-            u32 name = eq - 1;
-            while (invisible(at(name))) name--;
-            add_binding(search(trait, 0, NONE, NONE, hash(name), chain, depth), term(a[i]), params, out, n_out);
+            add_binding(search(trait, 0, NONE, NONE, hash(name_before(eq)), chain, depth), term(a[i]), params, out, n_out);
         }
     }
     LX void add_binding(u32 thing, u32 type, u32 params, u32* out, u32& n_out) {
@@ -557,9 +630,9 @@ struct Types : Bodies {
             for (u32 c = j; c > first(j); c = before(c - 1) + 1) if (is_type(kind(c - 1)) && at(word_before(c - 1)) == '=') { same(term(c - 1)); return; }
             main(TY_NONE, NO_VALUE);
             return;
-        case I_STRUCT: case I_ENUM: case I_UNION: case I_TRAIT: {
+        case I_STRUCT: case I_ENUM: case I_UNION: case I_TRAIT: case I_TRAIT_ALIAS: {
             u32 x[MAX_ARGS];
-            const u32 own = own_params(j), self = k == I_TRAIT;
+            const u32 own = own_params(j), self = is_trait(j);
             if (own + self > MAX_ARGS) { left = true; return; }
             if (self) x[0] = make(TY_PARAM, 0);
             for (u32 i = 0; i < own; i++) x[self + i] = term(l.param_at[l.rank[first(j)] + i]);
@@ -612,7 +685,9 @@ struct Types : Bodies {
         main(TY_VALUE, (u32)v);
     }
 
-    LX static bool has_signature(u32 k) { return k == N_ITEM || k == N_FIELD; }
+    LX static bool has_signature(u32 k) { return k == N_ITEM || k == N_FIELD || k == N_BOUND; }
+    // extra: the first of its other terms
+    LX static u32 signature(u32 k, u32 main, u32 extra) { return k == N_BOUND ? extra : main; }
     // The terms of node j: its main one, and as many others as it needs
     LX void lower(u32 j) {
         self_node = j; made = used = 0;
