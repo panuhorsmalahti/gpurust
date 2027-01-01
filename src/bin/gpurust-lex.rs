@@ -31,7 +31,7 @@ const PIECES: &[&str] = &[
 const ITEMS: &[&str] = &[
     "fn f() {}", "fn g<const N: usize = { 1 }>() -> A<{ N }> where B: C<D = E> { let x = 1 < 2; }", "fn h();", "fn k<F: Fn(u8) -> A<{ 1 }>>(f: F) -> u8 {}", "impl<F: Fn() -> A<{ 1 }>> B for F {", "pub ", "pub(crate) ", "pub(in a::b) ", "const ", "async ",
     "unsafe ", "extern ", "\"C\" ", "safe ", "default ", "final ", "static X: u8 = 1;", "static mut Y: [u8; { 2 }] = [1; 2];", "const _: () = { fn f() {} };", "const Z: bool = 1 > 2;",
-    "const { }", "struct S;", "struct S(u8);", "struct S<T = { 1 }> where T: U { a: u8 }", "union U { a: u8 }", "union!{}", "union::a!();", "enum E { A, B(u8), C {} }", "trait T { fn f(); type A; const B: u8 = 1; }",
+    "const { }", "struct S;", "struct S(u8);", "struct S<F: Fn() -> u8, const N: usize = { 1 }>(F);", "struct S<T = { 1 }> where T: U { a: u8 }", "union U { a: u8 }", "union!{}", "union::a!();", "enum E { A, B(u8), C {} }", "trait T { fn f(); type A; const B: u8 = 1; }",
     "auto trait T {}", "trait T = A + B;", "trait T: A<{ 1 }> {", "impl T {", "impl<T> A<{ 1 }> for B<T> where C: D {", "impl(crate) trait T {", "impl !A for B {}", "mod m {", "mod m;", "extern \"C\" {", "extern {",
     "extern crate a;", "extern crate a as b;", "use a::{b, c::*};", "use a;", "type A = B;", "type A<T>: C where D: E = F;", "macro m($a:tt) { $a }", "macro m { () => {} }", "macro_rules! m { () => {} }", "macro_rules! m(() => {});",
     "m! { a }", "m!(a);", "m![a];", "::a::b::c! {}", "crate::m!();", "#[a]", "#[a(b = \"}\")]", "#![a]", "/// a\n", "//! a\n", "// a\n", "/** a */", "}", "}", "}", "}", "}", "{", "(", ")", "[", "]", ";", "<", ">", "->", "=>", "::", "=", "!", "r#fn ", "a ", "self ",
