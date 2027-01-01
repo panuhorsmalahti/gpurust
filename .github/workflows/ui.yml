@@ -17,6 +17,7 @@ jobs:
       fail-fast: false
       matrix:
         shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        mode: [plain, optimize]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -27,11 +28,12 @@ jobs:
       - run: bash scripts/fetch-rust-tests.sh & cargo build && wait $!
       - name: Run tests
         run: |
-          python3 tests/ui.py --jobs 4 --shard ${{ matrix.shard }}/8 || [ -s target/ui/results.json ]
-          mv target/ui/results.json results-${{ matrix.shard }}.json
+          [ ${{ matrix.mode }} = plain ] && out=target/ui flag= || { out=target/ui-opt; flag=--optimize; }
+          python3 tests/ui.py --jobs 4 $flag --shard ${{ matrix.shard }}/8 || [ -s $out/results.json ]
+          mv $out/results.json results-${{ matrix.mode }}-${{ matrix.shard }}.json
       - uses: actions/upload-artifact@v4
         with:
-          name: results-${{ matrix.shard }}
+          name: results-${{ matrix.mode }}-${{ matrix.shard }}
           path: results-*.json
   report:
     needs: run
@@ -41,5 +43,5 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           merge-multiple: true
-      - run: python3 tests/ui.py --report results-*.json | tee report.txt || true
+      - run: for m in plain optimize; do echo "== $m"; python3 tests/ui.py --report results-$m-*.json || true; done | tee report.txt
       - run: (echo '```'; cat report.txt; echo '```') >> "$GITHUB_STEP_SUMMARY"

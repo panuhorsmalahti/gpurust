@@ -118,6 +118,16 @@ Unoptimized Rust is unusually slow, so a few cheap passes are worthwhile:
 
 Each pass is local to a function, except inlining, which only reads already finished callees.
 
+**Implemented** in `src/opt.rs`, for builds with optimizations only, and on the CPU so far. After inlining, these passes repeat until nothing changes:
+
+- follow constants and the addresses of variables through variables that are written once, which turns most loads and stores into copies
+- replace small `memcpy` calls with a load and a store
+- split structs that no record needs as a whole
+- read the source of a copy instead of the copy, and fold added constants into addresses
+- compute when each variable is needed; remove unread results, give unrelated values separate variables, and merge both sides of a copy
+
+Last, blocks are ordered so that loops test their condition at the end and code that panics is out of the way.
+
 ### 5.3 Code generation
 
 - LIR uses fixed 16-byte records.
@@ -234,6 +244,26 @@ Where the 55 CPU-seconds of such a build go (the build scripts and proc macros, 
 - **The next planned stages would gain little.** Monomorphization is 5% of the time, and parsing 0.2%. Only type and borrow checking are large, and those are the main research risk (M5, M6).
 - rustc's parallel frontend (`-Zthreads`) and LLD gained at most 3% here.
 
+**Release builds** of the same crates, where LLVM's optimizer takes about half of the CPU time:
+
+| Backend | All crates | Last crate and linking |
+|---|---:|---:|
+| LLVM | 21.4 | 1.63 |
+| Cranelift | 14.3 | 1.24 |
+| gpurust, GPU | 15.0 | 1.46 |
+| gpurust, CPU encoder | 15.0 | 1.44 |
+
+What the generated code then achieves, in milliseconds (`-O`):
+
+| Benchmark | LLVM | gpurust | gpurust before section 5.2 |
+|---|---:|---:|---:|
+| Sieve | 10.0 | 19.6 | 52.0 |
+| Matrix product | 0.5 | 2.9 | 4.2 |
+| Integer loop | 42.5 | 42.9 | 44.3 |
+| Sorting | 4.6 | 26.2 | 64.3 |
+| Hash map | 1.6 | 12.2 | 35.2 |
+| Recursive calls | 10.3 | 28.9 | 29.1 |
+
 **Fair baselines:** `rustc` debug with LLVM, `rustc` with Cranelift, and both with the parallel frontend. Report cold and warm times, and end-to-end `cargo build` time. Beating Cranelift is the real test.
 
 **Best fit:** large clean builds with many monomorphized functions. **Poor fit:** small incremental edits, where little parallel work exists.
@@ -279,12 +309,14 @@ Each milestone ends in a gate. If a gate fails, stop and reconsider rather than 
 ## 11. Testing
 
 **Final acceptance gate:** pass the tests in [`rust-lang/rust/tests`](https://github.com/rust-lang/rust/tree/main/tests). Suites that inspect another backend's internals, such as `codegen-llvm`, cannot apply to any non-LLVM backend. Every exclusion must be listed with a reason, and nothing may be skipped silently. 
-**Status on 2027-01-01:** 4,164 of 4,170 executable `tests/ui` tests pass on Linux in CPU mode, and 4,125 of 4,130 on Windows on the GPU (both 99.9%). One of the Windows failures is a timeout that did not happen again. About 200 more on each are skipped with a reason. Some cannot be judged because they also fail with LLVM under `tests/ui.py`: 11 on Windows and 13 on Linux. Tests that only check compiler errors are not counted: they never reach code generation.
+**Status on 2027-01-01:** 4,164 of 4,170 executable `tests/ui` tests pass on Linux in CPU mode, and 4,126 of 4,130 on Windows on the GPU (both 99.9%). With `--optimize`, which builds them with `-Copt-level=2`, 4,124 of 4,130 pass on Windows. About 200 more on each are skipped with a reason. Some cannot be judged because they also fail with LLVM under `tests/ui.py`: 11 on Windows and 13 on Linux. Tests that only check compiler errors are not counted: they never reach code generation.
 
 | Blocked by | Tests affected |
 |---|---:|
 | Stack frames that are too large, causing overflow | 2 |
 | Stack frames larger than 2 GiB | 2 |
+| Backtraces without inlined functions (only with `--optimize`) | 1 |
+| More stack used than a test allows (only with `--optimize`) | 1 |
 | Stack protectors (`-Zstack-protector`) | 1 |
 | Tail calls that need more argument space than the caller has | 1 |
 
@@ -317,18 +349,19 @@ Each milestone ends in a gate. If a gate fails, stop and reconsider rather than 
 
 ## 14. Next steps
 
-The measurements in section 8 fail a gate, so the order of what follows needs a decision. Candidates:
+The measurements in section 8 fail a gate for debug builds, but show that release builds gain the most. The order of what follows:
 
-1. **Linux support** (section 16): test on a Linux machine with an NVIDIA GPU.
-2. **Workloads that suit the GPU:** programs dominated by code generation, and optimized builds, where LLVM takes most of the time. The latter needs an optimizer (section 5.2).
-3. **Type checking on the GPU** (M5), ahead of M2 and M4, because that is where the time goes. High risk.
-4. Monomorphization on the GPU (M2).
+1. **Better release builds** (section 5.2): registers for floating point, registers that calls do not preserve, inlined functions in debug info, and then moving the passes to the GPU.
+2. **Monomorphization on the GPU** (M2).
+3. **Parsing and name resolution** (M4), and **type checking** (M5), which is where most of the time goes. High risk.
+4. **Linux support** (section 16): test on a Linux machine with an NVIDIA GPU. This needs hardware.
 
 ## 15. Current implementation
 
 | Path | Role |
 |---|---|
 | `src/lower.rs` | CPU: monomorphized MIR to GMIR |
+| `src/opt.rs` | CPU: optimizations on GMIR for release builds |
 | `src/gpu.rs` | Chooses between the GPU and the CPU reference |
 | `src/cuda.rs` | Loads CUDA and NVRTC, runs the kernels |
 | `src/batch.rs` | The thread that owns the GPU; compiles waiting units together |
