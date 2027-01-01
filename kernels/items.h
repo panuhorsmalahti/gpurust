@@ -96,6 +96,8 @@ struct Outline {
         if (out.kind == I_UNKNOWN) { out.last = out.start; out.name = out.body = NONE; }
         return next;
     }
+    // After the string that can follow extern
+    LX u32 abi(u32 i) const { return string(at(i)) ? i + 1 : at(i) == G_LITERAL || at(i) == G_EXPR_LITERAL ? after(i) : i; }
     LX u32 read(u32 i, Item& out) const {
         const u32 before = i;
         i = attributes(i);
@@ -109,6 +111,11 @@ struct Outline {
         const u32 start = i;
         out.kind = I_UNKNOWN;
         if ((at(i) == G_ITEM || at(i) == G_RESULT) && w[i].partner != NONE) { out.kind = I_GROUP; out.last = w[i].partner; out.body = i; return i + 1; }
+        if (at(i) == T_IDENT && at(i + 1) == '#' && name(at(i + 2)) && at(i + 3) == '(' && w[i + 3].partner != NONE) { // builtin # global_asm(..)
+            out.kind = I_MACRO_CALL;
+            out.last = w[i + 3].partner;
+            return out.last + 1;
+        }
         if (at(i) == G_VIS) i = after(i);
         else if (at(i) == K_PUB) { i++; if (at(i) == '(') i = after(i); }
         if (at(i) == K_DEFAULT || at(i) == K_FINAL) {
@@ -121,7 +128,7 @@ struct Outline {
         for (;;) {
             const u32 c = at(f);
             if (c == K_CONST || c == K_ASYNC || c == K_GEN || c == K_UNSAFE || c == K_SAFE) f++;
-            else if (c == K_EXTERN) { f++; if (string(at(f))) f++; }
+            else if (c == K_EXTERN) f = abi(f + 1);
             else break;
         }
         // Without const and unsafe, and where a trait says who can implement it
@@ -137,7 +144,7 @@ struct Outline {
         if (c == K_USE) kind = I_USE;
         else if (at(f) == K_FN && name(at(f + 1))) { kind = I_FN; out.name = f + 1; from = f + 2; brace = true; }
         else if (c == K_EXTERN && d == K_CRATE) kind = I_EXTERN_CRATE;
-        else if (at(u) == K_EXTERN && at(u + 1 + string(at(u + 1))) == '{') { kind = I_FOREIGN_MOD; from = u + 1; brace = container = true; }
+        else if (at(u) == K_EXTERN && at(abi(u + 1)) == '{') { kind = I_FOREIGN_MOD; from = u + 1; brace = container = true; }
         else if (at(u) == K_STATIC) { kind = I_STATIC; out.name = from = u + 1 + (at(u + 1) == K_MUT); }
         else if (at(t) == K_TRAIT || (at(t) == K_AUTO && at(t + 1) == K_TRAIT)) { kind = I_TRAIT; out.name = from = t + 1 + (at(t) == K_AUTO); brace = container = true; }
         else if (at(t) == K_IMPL) { kind = I_IMPL; from = t + 1; brace = container = true; }

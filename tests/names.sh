@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Resolves the imports of some crates on the GPU, and compares all names in their modules with those of rustc.
+# Parses some expanded crates on the GPU and resolves their imports. Compares the syntax trees and all names in modules with those of rustc.
 # GPURUST_BACKEND=cpu only tests the CPU build of the same code.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -31,4 +31,5 @@ compare names_main tests/names/main.rs 2021 --extern "names_dep=$out/libnames_de
 compare names_old tests/names/old.rs 2015 --extern "names_dep=$out/libnames_dep-1.rmeta"
 compare macros_dep tests/macros_dep.rs 2018 --crate-type=lib
 compare macros_user tests/macros_user.rs 2021 --extern "macros_dep=$out/libmacros_dep-1.rmeta"
+compare syntax tests/syntax.rs 2018
 compare threads tests/run/threads.rs 2021

@@ -100,7 +100,7 @@ bash tests/interop.sh    # checks calls between LLVM and gpurust code
 bash tests/cli.sh    # checks the gpurust and cargo gpurust commands
 bash tests/lexer.sh    # compares tokens and syntax found on the GPU with rustc's
 bash tests/macros.sh    # compares macros expanded on the GPU with rustc's
-bash tests/names.sh    # compares imports resolved on the GPU with rustc's
+bash tests/names.sh    # compares expanded syntax and resolved imports with rustc's
 
 # Rust's own tests (a few thousand programs; add --shard 1/40 for a quick sample)
 bash scripts/fetch-rust-tests.sh && python tests/ui.py

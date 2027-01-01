@@ -2,13 +2,14 @@
 //! with those that rustc finds. The folder has the arguments and `cfg` of every rustc as .args and .cfg files.
 //! Names that only derive macros and other proc macros make are missing. `MISSING` is how many there can be.
 #![feature(rustc_private)]
+extern crate rustc_ast;
 extern crate rustc_driver;
 extern crate rustc_hir;
 extern crate rustc_interface;
 extern crate rustc_middle;
 extern crate rustc_session;
 extern crate rustc_span;
-use rustc_codegen_gpu::{names::*, world::*};
+use rustc_codegen_gpu::{lexer::{GpuLexer, Item, Tables, Word, items_of, syntax_cpu}, lexer_check::*, names::*, world::*};
 use rustc_hir::{def::*, def_id::*};
 use rustc_middle::ty::{TyCtxt, Visibility};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -107,7 +108,41 @@ impl rustc_driver::Callbacks for Compare {
 type Listed = BTreeMap<(String, String, usize, String), String>;
 
 impl Compare {
+    /// Compares the syntax tree of the expanded crate with rustc's. Returns how many items differ.
+    fn syntax(&self, theirs: Vec<Branch>, world: &World, from: usize) -> usize {
+        let (_, words) = world.words.split_at(from);
+        // As if there was nothing before the crate
+        let words: Vec<Word> = words.iter().map(|w| Word { partner: if w.partner == NONE { NONE } else { w.partner - from as u32 }, ..*w }).collect();
+        let time = std::time::Instant::now();
+        let items: Vec<Item> = items_of(&words);
+        let syntax = syntax_cpu(&world.text, &words, &items);
+        let on_cpu = time.elapsed();
+        if !self.cpu {
+            let g = GpuLexer::new(Tables::new()).unwrap_or_else(|e| fail(e));
+            let run = || g.parse_words(&world.text, &words).unwrap_or_else(|e| fail(e));
+            run();
+            let time = std::time::Instant::now();
+            let gpu = run();
+            println!("Syntax: CPU {:.1} ms, GPU {:.1} ms", on_cpu.as_secs_f64() * 1e3, time.elapsed().as_secs_f64() * 1e3);
+            if gpu.0 != items || gpu.1 != syntax { fail("DIFFERENT syntax on the GPU") }
+        }
+        let mut left = 0;
+        for (w, _) in syntax.bad.iter().enumerate().filter(|b| *b.1 != 0) { left += 1; println!("no syntax: {}", concat(&world.text, &words[w..(w + 60).min(words.len())])); }
+        let mut count: HashMap<String, (i32, Vec<u32>)> = HashMap::new();
+        let mut nodes = 0;
+        let (mut only_ours, mut only_theirs) = (vec![], vec![]);
+        for (b, w) in branches(&world.text, &words, &syntax, &items) { nodes += b.size(); let c = count.entry(b.to_string()).or_default(); c.0 += 1; c.1.push(w); only_ours.push((b, w)); }
+        for b in theirs { match count.get_mut(&b.to_string()) { Some(c) if c.0 > 0 => c.0 -= 1, _ => only_theirs.push(b) } }
+        only_ours.retain(|b| { let c = count.get_mut(&b.0.to_string()).unwrap(); c.0 -= 1; c.0 >= 0 });
+        for (i, (b, w)) in only_ours.iter().enumerate() {
+            let close = only_theirs.get(i).map_or("nothing".into(), |t| b.difference(t));
+            println!("different syntax: {} IN {}", close.chars().take(400).collect::<String>(), concat(&world.text, &words[*w as usize..(*w as usize + 60).min(words.len())]));
+        }
+        println!("{nodes} nodes in {} items, {left} groups without syntax: {} items only by rustc, {} only here", items.len(), only_theirs.len(), only_ours.len());
+        left + only_ours.len().max(only_theirs.len())
+    }
     fn compare(&self, tcx: TyCtxt) -> i32 {
+        let tree = branches_rustc(&tcx.resolver_for_lowering().1.borrow()); // other queries remove it
         // What rustc found
         let local = |id: DefId| {
             let path = tcx.def_path(id).to_string_no_crate_verbose();
@@ -141,6 +176,7 @@ impl Compare {
         crates.needs(&name, &mut needed);
         for n in &needed { world.depend(&crates.source(n)) }
         let (from, _) = world.expand(&source, |_, _| ());
+        let syntax = self.syntax(tree, &world, from);
         let mut names: Vec<String> = ["core", "std"].map(String::from).into();
         names.extend(world.crates[2..world.crates.len() - 1].iter().map(|c| String::from_utf8_lossy(&world.text.bytes[c.start as usize..][..c.name_size as usize]).into_owned()));
         let other = other_crates(tcx, &names, source.edition, world.crates.last().unwrap().no_std != 0);
@@ -178,7 +214,7 @@ impl Compare {
             run();
             let time = std::time::Instant::now();
             let gpu = run();
-            println!("CPU {:.1} ms with the questions, GPU {:.1} ms", on_cpu.as_secs_f64() * 1e3, time.elapsed().as_secs_f64() * 1e3);
+            println!("Names: CPU {:.1} ms with the questions, GPU {:.1} ms", on_cpu.as_secs_f64() * 1e3, time.elapsed().as_secs_f64() * 1e3);
             let Some(g) = gpu else { fail("left to rustc on the GPU") };
             for (what, same) in [("items", g.items == r.items), ("modules", g.scopes == r.scopes && g.item_scope == r.item_scope && g.own_scope == r.own_scope), ("entries", g.entries == r.entries),
                 ("imports", g.meanings == r.meanings), ("names", g.answers == r.answers), ("rounds", g.rounds == r.rounds)] { if !same { fail(format!("DIFFERENT {what} on the GPU")) } }
@@ -221,7 +257,7 @@ impl Compare {
         let imports = r.entries.iter().filter(|e| e.kind != 0).count();
         println!("{} names in {} modules, {imports} imports in {} rounds: {missing} only by rustc, {extra} only here, {vis} with another visibility; {} stand for several things",
             theirs.len(), r.scopes.len() - other.all.scopes.len(), r.rounds, unclear.len());
-        (extra > 0 || vis > 0 || theirs.is_empty() || missing > std::env::var("MISSING").ok().and_then(|m| m.parse().ok()).unwrap_or(0)) as i32
+        (syntax > 0 || extra > 0 || vis > 0 || theirs.is_empty() || missing > std::env::var("MISSING").ok().and_then(|m| m.parse().ok()).unwrap_or(0)) as i32
     }
 }
 

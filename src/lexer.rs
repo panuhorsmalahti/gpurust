@@ -8,7 +8,7 @@ static LEXER: Program = Program {
     headers: &[("lexer.h", include_str!("../kernels/lexer.h")), ("items.h", include_str!("../kernels/items.h")), ("syntax.h", include_str!("../kernels/syntax.h")), ("chain.h", include_str!("../kernels/chain.h")), SCAN],
     kernels: &["l_masks", "l_next", "l_ends", "l_exits", "l_files", "l_roots", "l_places", "l_follow", "l_entries", "l_starts", "l_list", "l_tokens",
         "b_steps", "b_smallest", "b_partners", "b_closing",
-        "i_keep", "i_words", "i_next", "i_real", "i_items", "p_items", "p_parse", "k_scan_reduce", "k_scan_totals", "k_scan_apply"],
+        "i_keep", "i_words", "i_next", "i_real", "i_items", "p_items", "p_parse", "p_parse_deep", "k_scan_reduce", "k_scan_totals", "k_scan_apply"],
 };
 
 unsafe extern "C" {
@@ -107,11 +107,18 @@ pub fn items_cpu(text: &Text, tokens: &[Token], brackets: &Brackets) -> (Vec<Wor
     unsafe {
         let n = cpu_words(text.bytes.as_ptr(), tokens.as_ptr(), brackets.partner.as_ptr(), tokens.len() as u32, words.as_mut_ptr());
         words.set_len(n as usize);
-        let mut items = Vec::with_capacity(words.len());
-        let n = cpu_items(words.as_ptr(), n, items.as_mut_ptr());
-        items.set_len(n as usize);
+        let items = items_of(&words);
         (words, items)
     }
+}
+
+pub fn items_of(words: &[Word]) -> Vec<Item> {
+    let mut items = Vec::with_capacity(words.len());
+    unsafe {
+        let n = cpu_items(words.as_ptr(), words.len() as u32, items.as_mut_ptr());
+        items.set_len(n as usize);
+    }
+    items
 }
 
 pub fn syntax_cpu(text: &Text, words: &[Word], items: &[Item]) -> Syntax {
@@ -133,6 +140,22 @@ pub struct GpuLexer { gpu: Gpu, tables: Tables }
 
 impl GpuLexer {
     pub fn new(tables: Tables) -> R<GpuLexer> { Ok(GpuLexer { gpu: Gpu::new(&LEXER)?, tables }) }
+
+    /// The items of an expanded program and what is inside of them, like `items_of` and `syntax_cpu`
+    pub fn parse_words(&self, text: &Text, words: &[Word]) -> R<(Vec<Item>, Syntax)> {
+        let g = &self.gpu;
+        g.start()?;
+        let n = words.len();
+        let (s, word, next, starts) = (g.alloc(text.bytes.len().max(1))?, g.alloc(size_of_val(words).max(1))?, g.alloc(4 * n.max(1))?, g.zeros(1)?);
+        g.upload(s, &text.bytes)?;
+        g.upload(word, words)?;
+        g.run("i_next", n, &[word, n as u64, next])?;
+        let (list, items) = chain(g, next, n, starts, 1, n, |start| g.run("i_real", n, &[word, n as u64, start]))?;
+        let item = g.alloc(size_of::<Item>() * items.max(1))?;
+        g.run("i_items", items, &[word, n as u64, list, items as u64, item])?;
+        let syntax = parse_items(g, s, word, n, item, items)?;
+        Ok((g.download(item, items)?, syntax))
+    }
 
     /// Same as the functions for the CPU.
     pub fn parse(&self, text: &Text) -> R<Parsed> {
@@ -200,32 +223,7 @@ impl GpuLexer {
         let item = g.alloc(size_of::<Item>() * items)?;
         g.run("i_items", items, &[word, words as u64, list, items as u64, item])?;
 
-        // What is inside of items, one level of brackets after the other
-        let bad_syntax = g.zeros(words)?;
-        let (mut group, mut count) = (g.alloc(16 * items)?, items);
-        g.run("p_items", items, &[item, items as u64, group])?;
-        let (mut levels, mut node_base, mut group_base) = (vec![], 0, 0);
-        while count > 0 {
-            let (node_at, group_at, sums) = (g.zeros(count + 1)?, g.zeros(count + 1)?, g.alloc(8)?);
-            let level = [s, word, words as u64, group, count as u64, node_at, group_at, bad_syntax];
-            let parse = |rest: [u64; 4]| g.run("p_parse", count, &[&level[..], &rest].concat());
-            parse([0; 4])?;
-            g.scan(node_at, count + 1, sums)?;
-            g.scan(group_at, count + 1, sums + 4)?;
-            let found = g.download::<u32>(sums, 2)?;
-            let (nodes, inside) = (found[0] as usize, found[1] as usize);
-            let (node, later) = (g.alloc(size_of::<Node>() * nodes)?, g.alloc(16 * inside)?);
-            parse([node, later, node_base, group_base + count as u64])?;
-            levels.push((node, nodes, node_at, count, node_base as u32));
-            node_base += nodes as u64;
-            group_base += count as u64;
-            (group, count) = (later, inside);
-        }
-        let mut syntax = Syntax { nodes: Vec::with_capacity(node_base as usize), groups: Vec::with_capacity(group_base as usize), bad: g.download(bad_syntax, words)? };
-        for (node, nodes, node_at, count, base) in levels {
-            syntax.nodes.extend(g.download::<Node>(node, nodes)?);
-            syntax.groups.extend(g.download::<u32>(node_at, count)?.iter().map(|at| at + base));
-        }
+        let syntax = parse_items(g, s, word, words, item, items)?;
         Ok(Parsed {
             tokens: g.download(out, tokens)?,
             brackets: Brackets { partner: g.download(partner, tokens)?, bad: g.download(bad, text.starts.len())? },
@@ -234,6 +232,40 @@ impl GpuLexer {
             syntax,
         })
     }
+}
+
+/// What is inside of items, one level of brackets after the other
+pub(crate) fn parse_items(g: &Gpu, s: DevPtr, word: DevPtr, words: usize, item: DevPtr, items: usize) -> R<Syntax> {
+    let bad_syntax = g.zeros(words)?;
+    let (mut group, mut count) = (g.alloc(16 * items)?, items);
+    g.run("p_items", items, &[item, items as u64, group])?;
+    let (mut levels, mut node_base, mut group_base) = (vec![], 0, 0);
+    while count > 0 {
+        let (node_at, group_at, deep, sums) = (g.zeros(count + 1)?, g.zeros(count + 1)?, g.zeros(count + 1)?, g.alloc(8)?);
+        let level = [s, word, words as u64, group, count as u64, node_at, group_at, bad_syntax, deep];
+        let parse = |kernel, rest: [u64; 4]| g.run(kernel, count, &[&level[..], &rest].concat());
+        parse("p_parse", [0; 4])?;
+        let any_deep = g.download::<u32>(deep + 4 * count as u64, 1)?[0] != 0;
+        if any_deep { parse("p_parse_deep", [0; 4])? }
+        g.scan(node_at, count + 1, sums)?;
+        g.scan(group_at, count + 1, sums + 4)?;
+        let found = g.download::<u32>(sums, 2)?;
+        let (nodes, inside) = (found[0] as usize, found[1] as usize);
+        let (node, later) = (g.alloc(size_of::<Node>() * nodes)?, g.alloc(16 * inside)?);
+        let write = [node, later, node_base, group_base + count as u64];
+        parse("p_parse", write)?;
+        if any_deep { parse("p_parse_deep", write)? }
+        levels.push((node, nodes, node_at, count, node_base as u32));
+        node_base += nodes as u64;
+        group_base += count as u64;
+        (group, count) = (later, inside);
+    }
+    let mut syntax = Syntax { nodes: Vec::with_capacity(node_base as usize), groups: Vec::with_capacity(group_base as usize), bad: g.download(bad_syntax, words)? };
+    for (node, nodes, node_at, count, base) in levels {
+        syntax.nodes.extend(g.download::<Node>(node, nodes)?);
+        syntax.groups.extend(g.download::<u32>(node_at, count)?.iter().map(|at| at + base));
+    }
+    Ok(syntax)
 }
 
 /// Every one of `n` places has a later one in `next`, up to `n`. Gives the places on the ways from `starts`,

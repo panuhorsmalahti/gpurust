@@ -195,7 +195,7 @@ Also implemented, in `kernels/syntax.h`: **everything inside of items**, which i
 - Every pair of brackets is parsed by its own thread. The thread of the brackets around it says what to expect there, like arguments, match arms or fields. So the GPU goes through one level of brackets after the other, first to count the nodes and then to write them.
 - Long lists are split into parts first, at places where an element surely ends, like a `;` in a block. Otherwise everything on a level would wait for the longest one.
 - Inside of a pair, all other pairs are only single steps. What remains is rarely nested deeply: operators, generic arguments, and chains like `if a {} else if b {}`.
-- Threads on a GPU have little space for recursion (and none in Metal), so the parser has none. Its routines are written like functions that call each other, but keep their variables on a small stack of their own. Whatever is nested too deeply for it is left to rustc.
+- Threads on a GPU have little space for recursion (and none in Metal), so the parser has none. Its routines are written like functions that call each other, but keep their variables on a small stack of their own. Groups that need more than its 64 entries are parsed again by threads with 256. Whatever is nested even deeper is left to rustc.
 - A node has a kind, the bytes that it covers, and its first inner node. Inner nodes come before outer ones.
 
 `tests/lexer.sh` compares kinds and positions of all nodes with rustc's syntax tree, also for random code. They are identical for the same files, except for about 170 more files of Rust's test suite that are left to rustc, mostly because of experimental syntax: 18.5 million nodes. Code that is only valid in the 2015 edition is not compared.
@@ -250,6 +250,12 @@ The crates are expanded together with everything that they depend on, except for
 
 Speed: the GPU is slower so far, with about 390 ms to match and count the 25,736 expansions of the first row, where one core of the CPU needs 200 ms for everything.
 
+**What macros became is parsed** by the parser of section 6.2, as one more kind of brackets. What is expected in them depends on the place of the call: an expression, a type, a pattern, statements or items. `m!(..);` and `m! {..}` become any number of statements, as rustc decides that before it expands them. Nodes refer to words instead of bytes, because the same bytes of a macro can become many things.
+
+`tests/names.sh` compares the syntax trees of expanded crates with rustc's: the kinds of all nodes, what is inside of what, and the names in paths, patterns and fields. For the 96 crates of `tests/crates`, all 1,571,368 nodes are the same. Most UI tests that differ need macro features that are missing here, or `reuse`.
+
+Speed: the GPU is slower here too, as every level of brackets takes about 1 ms, and macros add levels. `tokio` takes 42 ms, and 10 ms on one core of the CPU.
+
 **Modules and imports** are resolved as well, in `kernels/resolve.h`, but so far only after all macros are expanded:
 
 1. The items of the program are found as in section 6.2, now in the expanded words. A tree with the largest ends of 16, 256 and so on items finds the module around each one.
@@ -258,7 +264,7 @@ Speed: the GPU is slower so far, with about 390 ms to match and count the 25,736
 
 A lookup follows the glob imports of a module, instead of copying all names into every module that has one. What other crates export comes from rustc's metadata.
 
-`tests/names.sh` compares all names in all modules with rustc's: what each one is, from which crate, and who can see it. With more code, checked by hand:
+`tests/names.sh` also compares all names in all modules with rustc's: what each one is, from which crate, and who can see it. With more code, checked by hand:
 
 | Programs | Same as rustc | Names | Imports | Only found here | Only by rustc |
 |---|---|---|---|---|---|

@@ -165,7 +165,15 @@ fn main() {
             let file_of = |byte: u32| text.starts.partition_point(|s| *s <= byte) - 1;
             let (mut trees, mut left) = (vec![Tree::new(); texts.len()], vec![None; texts.len()]);
             // Without the lists of what is in brackets
-            for n in syntax.nodes.iter().filter(|n| n.kind != 100) { let k = file_of(n.start); trees[k].push((n.kind, n.start - text.starts[k], n.end - text.starts[k])) }
+            for n in syntax.nodes.iter().filter(|n| n.kind != 100) {
+                let (words, last) = (&cpu.words, n.end as usize);
+                // x.0 of x.0.1
+                let half = n.kind == 23 && words[last - 1].code == '.' as u32;
+                let end = if half { words[last].start + text.bytes[words[last].start as usize..].iter().position(|b| *b == b'.').unwrap() as u32 } else { words[last - 1].end };
+                let n = Node { start: words[n.start as usize].start, end, ..*n };
+                let k = file_of(n.start);
+                trees[k].push((n.kind, n.start - text.starts[k], n.end - text.starts[k]));
+            }
             for (w, _) in syntax.bad.iter().enumerate().filter(|b| *b.1 != 0) { let b = cpu.words[w].start; let k = file_of(b); left[k].get_or_insert(b - text.starts[k]); }
             for (k, theirs) in theirs.into_iter().enumerate() {
                 let (from, to) = (text.starts[k], text.starts.get(k + 1).copied().unwrap_or(u32::MAX));

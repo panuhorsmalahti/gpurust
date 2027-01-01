@@ -71,6 +71,8 @@ extern "C" u32 cpu_syntax(const u8* s, const Word* words, u32 n, const Item* ite
             const Group& g = now[k];
             group_nodes[before + k] = count;
             Parser p;
+            Parser::Frame stack[MAX_FRAMES];
+            p.stack = stack; p.max_frames = MAX_FRAMES;
             p.w = words; p.n = n; p.s = s; p.nodes = nullptr; p.groups = nullptr;
             if (!p.run(g)) { bad[g.open] = 1; continue; }
             const u32 inside = p.group_count, first = (u32)later.size();

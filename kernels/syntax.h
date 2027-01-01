@@ -14,6 +14,7 @@ enum NodeKind : u32 {
     E_ARRAY = 1, E_CONST_BLOCK, E_CALL, E_METHOD, E_TUPLE, E_BINARY, E_UNARY, E_LITERAL, E_CAST, E_LET, E_IF, E_WHILE, E_FOR, E_LOOP,
     E_MATCH, E_CLOSURE, E_BLOCK, E_GEN, E_AWAIT, E_TRY_BLOCK, E_ASSIGN, E_ASSIGN_OP, E_FIELD, E_INDEX, E_RANGE, E_UNDERSCORE, E_PATH,
     E_ADDR_OF, E_BREAK, E_CONTINUE, E_RETURN, E_MACRO, E_STRUCT, E_REPEAT, E_PAREN, E_TRY, E_YIELD, E_BECOME, E_YEET,
+    E_BUILTIN, // builtin # name(..), see builtin.rs. Only those that format have nodes inside: the arguments, without their names.
     // Types
     Y_SLICE = 50, Y_ARRAY, Y_POINTER, Y_REF, Y_FN, Y_NEVER, Y_TUPLE, Y_PATH, Y_OBJECT, Y_IMPL, Y_PAREN, Y_INFER, Y_MACRO, Y_VARIADIC,
     // Patterns
@@ -29,9 +30,12 @@ enum Inside : u32 {
     IN_PAT_PAREN, IN_PATS, IN_PAT_FIELDS, IN_PARAMS, IN_TYPE_PARAMS, IN_FIELDS, IN_TUPLE_FIELDS, IN_VARIANTS, IN_USE, IN_ITEMS,
     IN_STATEMENTS, // part of a block
     IN_INVISIBLE, // brackets, whose code says what is in them
+    IN_FORMAT, // arguments of format_args!
+    IN_MADE_EXPR, IN_MADE_TYPE, IN_MADE_PAT, IN_MADE_STATEMENTS, // what a macro call became, where such a thing is expected
+    IN_MADE_PATH, // $p:path, and $t:ty where a path has to be
 };
-// Bytes, and the first node inside of this one. So the nodes from there up to this one are its tree. For
-// N_GROUP, `end` is what is inside, and `first` the number of the group, which has its own nodes.
+// Words, and the first node inside of this one. So the nodes from there up to this one are its tree. `end` is the word
+// after it, except for x.0 in x.0.1, which ends in the middle of word `end`. For N_GROUP, `end` is what is inside, and `first` the number of the group, which has its own nodes.
 struct Node { u32 kind, start, end, first; };
 struct Group { u32 open, inside, from, to; }; // the bracket, and the words to parse
 // Long lists are first split into parts, as the longest one decides how long all others have to wait on the GPU.
@@ -43,8 +47,10 @@ struct Group { u32 open, inside, from, to; }; // the bracket, and the words to p
 enum { NO_STRUCT = 1, STATEMENT = 2, CONDITION = 4 /* which can have let */, HAS_LET = 8 };
 // How strongly operators bind. Comparisons do not chain.
 enum { ANY, ASSIGN, RANGE, OR, AND, COMPARE, BIT_OR, BIT_XOR, BIT_AND, SHIFT, SUM, PRODUCT, CAST, PREFIX };
-// How deep things can be nested without brackets. Deeper files are left to rustc.
-#define MAX_FRAMES 64u
+// How deep things can be nested without brackets. Deeper files are left to rustc. On the GPU, what needs more than FRAMES is
+// parsed again by threads that have room for more.
+#define FRAMES 64u
+#define MAX_FRAMES 256u
 #define MAX_CHAIN 64u // of `else if`
 
 struct Parser : Outline {
@@ -67,8 +73,8 @@ struct Parser : Outline {
     // Symbols of several characters
     LX bool joined(u32 k) const { return k + 1 < n && w[k].end == w[k + 1].start; }
     LX bool two(u32 k, u32 a, u32 b) const { return at(k) == a && at(k + 1) == b && joined(k); }
-    LX u32 start() const { return i < n ? w[i].start : 0; }
-    LX u32 end() const { return w[i - 1].end; }
+    LX u32 start() const { return i; }
+    LX u32 end() const { return i; }
     LX void node(u32 kind, u32 from, u32 to, u32 first) {
         if (nodes) nodes[node_count] = {kind, from, to, first + (kind == N_GROUP ? group_base : node_base)};
         node_count++;
@@ -117,7 +123,7 @@ struct Parser : Outline {
             from = last + 1;
             if (kind == IN_BLOCK) parts = IN_STATEMENTS;
         }
-        if (kind == IN_ARRAY) node(E_ARRAY, w[g.open].start, w[g.to].end, 0);
+        if (kind == IN_ARRAY) node(E_ARRAY, g.open, g.to + 1, 0);
         return true;
     }
     LX void skip_group() { if (!opens(c()) || w[i].partner == NONE) fail(); else i = w[i].partner + 1; }
@@ -151,14 +157,15 @@ struct Parser : Outline {
     // but keep what they need in a Frame: RUN starts another one, and continues on the same line after it ends.
     enum Routine : u32 { R_TYPE, R_BOUNDS, R_GENERICS, R_ARGS, R_PATH, R_PATTERN, R_ONE_PATTERN, R_VALUE, R_EXPR, R_PREFIX, R_OPERAND, R_POSTFIX, R_SMALLEST, R_IF, R_CLOSURE };
     struct Frame { u16 routine, line; u32 flags, from, first, k, x; };
-    Frame stack[MAX_FRAMES];
+    Frame* stack; u32 max_frames;
+    bool deep; // whether there was no room for more
     u32 frames;
     bool lazy;  // whether its last operator is && or ||
     bool let;   // whether it has a let, outside of brackets
     bool whole; // whether the last expression is like a block, after which a statement can end without a semicolon
 
     LX void push(u32 routine, u32 flags) {
-        if (frames == MAX_FRAMES) { fail(); return; }
+        if (frames == max_frames) { deep = true; fail(); return; }
         stack[frames++] = {(u16)routine, 0, flags, start(), node_count, 0, 0};
     }
     // Goes on as another routine, from here.
@@ -202,7 +209,7 @@ struct Parser : Outline {
     LX void r_path(Frame& f) {
         switch (f.line) {
         case 0:
-            if (path_group(c())) { skip_group(); END; }
+            if (path_group(c())) { group(IN_MADE_PATH); END; }
             if (is('<')) { // <T as Trait>::name
                 i++;
                 RUN(R_TYPE, 1);
@@ -329,7 +336,7 @@ struct Parser : Outline {
                     if (eat(':')) RUN(R_BOUNDS, 0);
                     if (eat('=')) RUN(R_TYPE, 1);
                 } else fail();
-                if (!bad) node(N_GENERIC, w[f.k].start, w[f.k].end, f.first);
+                if (!bad) node(N_GENERIC, f.k, f.k + 1, f.first);
                 if (!eat(',')) break;
             }
             expect('>');
@@ -342,6 +349,8 @@ struct Parser : Outline {
         case 0:
             if (is('{') || is(G_BLOCK)) block_expr(f.from, f.first);
             else if (value_group(c())) group(IN_INVISIBLE);
+            else if (is(G_RESULT)) group(IN_MADE_EXPR);
+            else if (builtin()) builtin_call(f.from, f.first);
             else if (eat('-')) { literal_expr(); done(E_UNARY, f.from, f.first); }
             else if (literal(c())) literal_expr();
             else if (is(K_CONST)) { i++; block_expr(start(), node_count); done(E_CONST_BLOCK, f.from, f.first); }
@@ -366,6 +375,7 @@ struct Parser : Outline {
         switch (f.line) {
         case 0:
             f.k = c();
+            if (f.k == G_RESULT) { group(IN_MADE_TYPE); END; }
             if (f.k == '(') { group(IN_TYPE_PAREN); if (f.flags && is('+')) fail(); }
             else if (f.k == G_TYPE || f.k == G_TYPE_PATH) group(IN_INVISIBLE);
             else if (f.k == '!') { i++; done(Y_NEVER, f.from, f.first); }
@@ -386,7 +396,7 @@ struct Parser : Outline {
                 {
                     u32 k = i;
                     while (at(k) == K_UNSAFE || at(k) == K_SAFE) k++;
-                    if (at(k) == K_EXTERN) { k++; if (string(at(k))) k++; }
+                    if (at(k) == K_EXTERN) k = abi(k + 1);
                     if (at(k) == K_FN) { i = k + 1; f.x = 1; }
                 }
                 if (f.x) {
@@ -435,6 +445,7 @@ struct Parser : Outline {
             f.k = c();
             if (f.k == '&') { i++; eat(K_MUT); RUN(R_ONE_PATTERN, 1); done(P_REF, f.from, f.first); }
             else if (f.k == G_PAT) group(IN_INVISIBLE);
+            else if (f.k == G_RESULT) group(IN_MADE_PAT);
             else if (f.k == '(') group(IN_PAT_PAREN);
             else if (f.k == '[') { group(IN_PATS); done(P_SLICE, f.from, f.first); }
             else if (f.k == K_UNDERSCORE) { i++; done(P_WILD, f.from, f.first); }
@@ -442,14 +453,14 @@ struct Parser : Outline {
             else if (dots(i)) {
                 eat_dots();
                 if (range_end(i)) { RUN(R_VALUE, 0); if (f.flags) fail(); done(P_RANGE, f.from, f.first); } else done(P_REST, f.from, f.first);
-            } else if (f.k == K_MUT || f.k == K_REF || (name(f.k) && !path_sep(i + 1) && at(i + 1) != '(' && at(i + 1) != '{' && at(i + 1) != '!' && !dots(i + 1))) {
+            } else if (f.k == K_MUT || f.k == K_REF || (name(f.k) && !builtin() && !path_sep(i + 1) && at(i + 1) != '(' && at(i + 1) != '{' && at(i + 1) != '!' && !dots(i + 1))) {
                 eat(K_MUT);
                 if (eat(K_REF)) eat(K_MUT);
                 if (!name(c()) && !is(K_SELF)) fail();
                 i++;
                 if (eat('@')) RUN(R_ONE_PATTERN, 0);
                 done(P_IDENT, f.from, f.first);
-            } else if (literal(f.k) || value_group(f.k) || f.k == '-' || (f.k == K_CONST && at(i + 1) == '{')) {
+            } else if (literal(f.k) || value_group(f.k) || builtin() || f.k == '-' || (f.k == K_CONST && at(i + 1) == '{')) {
                 RUN(R_VALUE, 0);
                 if (dots(i)) {
                     eat_dots();
@@ -489,7 +500,7 @@ struct Parser : Outline {
         const u32 k = c();
         if (k == '{') return !(flags & NO_STRUCT);
         return k == '(' || k == '[' || k == '!' || k == '-' || k == '*' || k == '|' || k == '&' || k == '<' || k == '#' || k == T_LIFETIME || dots(i) || path_sep(i)
-            || literal(k) || value_group(k) || k == G_BLOCK || k == G_PATH || path_name(k) || k == K_UNDERSCORE || (k >= K_FIRST_EXPR && k <= K_LAST_EXPR) || k == K_ASYNC || k == K_CONST || k == K_UNSAFE || k == K_STATIC || k == K_FOR;
+            || literal(k) || value_group(k) || k == G_BLOCK || k == G_PATH || k == G_RESULT || path_name(k) || k == K_UNDERSCORE || (k >= K_FIRST_EXPR && k <= K_LAST_EXPR) || k == K_ASYNC || k == K_CONST || k == K_UNSAFE || k == K_STATIC || k == K_FOR;
     }
     // The operator at i: how strongly it binds, its kind of node, and its length
     LX u32 operation(u32& kind, u32& words) const {
@@ -597,8 +608,8 @@ struct Parser : Outline {
                         const u32 point = find_point(i);
                         if (point == 0) { fail(); break; }
                         i++;
-                        node(E_FIELD, f.from, point, f.first);
-                        if (point + 1 == end()) { if (is(T_INT)) i++; else fail(); } // x.0. 1
+                        node(E_FIELD, f.from, i - 1, f.first);
+                        if (point + 1 == w[i - 1].end) { if (is(T_INT)) i++; else fail(); } // x.0. 1
                         done(E_FIELD, f.from, f.first);
                     } else if (name(c())) {
                         i++;
@@ -620,6 +631,16 @@ struct Parser : Outline {
     }
     LX u32 find_point(u32 k) const { for (u32 p = w[k].start; p < w[k].end; p++) if (s[p] == '.') return p; return 0; }
 
+    LX bool builtin() const { return is(T_IDENT) && at(i + 1) == '#' && name(at(i + 2)) && at(i + 3) == '('; }
+    LX void builtin_call(u32 from, u32 first) { i += 3; if (formats(i - 1)) group(IN_FORMAT); else skip_group(); done(E_BUILTIN, from, first); }
+    // Whether this is format_args, format_args_nl or const_format_args
+    LX bool formats(u32 k) const {
+        const char* word = "format_args";
+        u32 p = w[k].start;
+        if (s[p] == 'c') p += 6;
+        for (u32 c = 0; word[c]; c++) if (p + c >= w[k].end || s[p + c] != (u8)word[c]) return false;
+        return true;
+    }
     LX bool starts_closure(u32 k) const { return k == '|' || k == K_MOVE || k == K_STATIC || k == K_ASYNC || k == K_CONST || k == K_FOR || (k == K_USE && at(i + 1) == '|'); }
     // Blocks of async and gen: where the block starts, or 0
     LX u32 coroutine() const {
@@ -639,6 +660,8 @@ struct Parser : Outline {
             whole = false;
             if (literal(f.k)) { literal_expr(); END; }
             if (value_group(f.k)) { group(IN_INVISIBLE); END; }
+            if (f.k == G_RESULT) { group(IN_MADE_EXPR); whole = false; END; }
+            if (builtin()) { builtin_call(f.from, f.first); END; }
             if (f.k == G_BLOCK) f.k = '{';
             if (f.k == '(') { group(IN_PAREN); END; }
             if (f.k == '[') { group(IN_ARRAY); END; }
@@ -760,8 +783,9 @@ struct Parser : Outline {
                 done(N_LOCAL, from, first);
                 continue;
             }
+            if (made_statements(i)) { group(IN_MADE_STATEMENTS); eat(';'); continue; }
             Item it;
-            read(i, it);
+            if (is(G_RESULT)) it.kind = I_NONE; else read(i, it);
             if (it.kind != I_UNKNOWN && it.kind != I_NONE && it.kind != I_CONST_BLOCK && it.kind != I_MACRO_CALL) { item_inside(it, true); continue; }
             bool whole;
             // A macro can be a statement.
@@ -780,14 +804,24 @@ struct Parser : Outline {
         }
     }
 
+    // Whether the call that became this was a statement, like m!(..); and m! {..}
+    LX bool made_statements(u32 k) const {
+        if (at(k) != G_RESULT || w[k].partner == NONE) return false;
+        u32 end = w[k].partner;
+        const u32 c = at(end + 1);
+        // The last one of another result can have its semicolon.
+        for (u32 x = end + 1; at(x) == G_RESULT + 1 || at(x) == G_STMT + 1; x++) if (at(x + 1) == ';') return true;
+        return c == ';' || (s[w[end].start - 1] == '}' && c != '?' && (c != '.' || dots(end + 1)));
+    }
     // A statement without its semicolon
     LX void statement_in_group() {
         const u32 from = start(), first = node_count;
         skip_attributes();
+        if (made_statements(i)) { group(IN_MADE_STATEMENTS); return; }
         if (is(K_LET)) { let_statement(); done(N_LOCAL, from, first); return; }
         Item it;
         read(i, it);
-        if (it.kind != I_UNKNOWN && it.kind != I_NONE && it.kind != I_CONST_BLOCK && it.kind != I_MACRO_CALL) item_inside(it, true);
+        if (!is(G_RESULT) && it.kind != I_UNKNOWN && it.kind != I_NONE && it.kind != I_CONST_BLOCK && it.kind != I_MACRO_CALL) item_inside(it, true);
         else expr(ANY, STATEMENT);
     }
     // Without the semicolon
@@ -849,19 +883,23 @@ struct Parser : Outline {
     }
     // Everything in the brackets at `open`, where i is after it.
     LX void contents(u32 inside) {
-        const u32 open = i - 1, from = w[open].start; // only for whole groups
+        const u32 open = i - 1, from = open; // only for whole groups
         u32 count = 0;
         bool comma = true;
         switch (inside) {
         case IN_BLOCK: inner_attributes(); statements(); return;
-        case IN_STATEMENTS: statements(); return;
+        case IN_STATEMENTS: case IN_MADE_STATEMENTS: statements(); return;
+        case IN_MADE_EXPR: expr(ANY, 0); eat(';'); return;
+        case IN_MADE_TYPE: type(true); return;
+        case IN_MADE_PATH: run_routine(R_PATH, 1); return;
+        case IN_MADE_PAT: pattern(); return;
         case IN_ITEMS:
             while (!at_end()) { Item it; read(i, it); if (it.kind == I_NONE) { inner_attributes(); break; } if (it.kind == I_UNKNOWN) { fail(); break; } item_inside(it, true); }
             return;
         case IN_INVISIBLE:
             switch (at(open)) {
             case G_EXPR: case G_EXPR_LITERAL: expr(ANY, 0); break;
-            case G_LITERAL: eat('-'); literal_expr(); break;
+            case G_LITERAL: if (eat('-')) { literal_expr(); done(E_UNARY, open + 1, 0); } else literal_expr(); break;
             case G_TYPE: case G_TYPE_PATH: type(true); break;
             case G_PAT: pattern(); break;
             case G_STMT: statement_in_group(); break;
@@ -871,19 +909,20 @@ struct Parser : Outline {
         case IN_INDEX: expr(ANY, 0); return;
         case IN_BOUND: run_routine(R_BOUNDS, 1); return;
         case IN_ARRAY:
-            if (!ends_after_attributes()) { i = open + 1; expr(ANY, 0); if (eat(';')) { expr(ANY, 0); node(E_REPEAT, from, w[i].end, 0); return; } eat(','); }
+            if (!ends_after_attributes()) { i = open + 1; expr(ANY, 0); if (eat(';')) { expr(ANY, 0); node(E_REPEAT, from, i + 1, 0); return; } eat(','); }
             while (!at_end()) { expr(ANY, 0); if (!eat(',')) break; }
-            node(E_ARRAY, from, w[i].end, 0);
+            node(E_ARRAY, from, i + 1, 0);
             return;
         case IN_TYPE_ARRAY:
             type(true);
-            if (eat(';')) { expr(ANY, 0); node(Y_ARRAY, from, w[i].end, 0); } else node(Y_SLICE, from, w[i].end, 0);
+            if (eat(';')) { expr(ANY, 0); node(Y_ARRAY, from, i + 1, 0); } else node(Y_SLICE, from, i + 1, 0);
             return;
         }
         while (!at_end()) {
             const u32 before = i;
             switch (inside) {
             case IN_ARGS: case IN_PAREN: if (ends_after_attributes()) return; i = before; expr(ANY, 0); break;
+            case IN_FORMAT: if (name(c()) && at(i + 1) == '=' && !two(i + 1, '=', '=')) i += 2; expr(ANY, 0); break;
             case IN_TYPE_PAREN: type(true); break;
             case IN_PAT_PAREN: case IN_PATS: pattern(); break;
             case IN_PARAMS: params(); break;
@@ -950,9 +989,9 @@ struct Parser : Outline {
         }
         const bool one = count == 1 && !comma;
         if (bad) return;
-        if (inside == IN_PAREN) node(one ? E_PAREN : E_TUPLE, from, w[i].end, 0);
-        if (inside == IN_TYPE_PAREN) node(one ? Y_PAREN : Y_TUPLE, from, w[i].end, 0);
-        if (inside == IN_PAT_PAREN) node(one && last_kind != P_REST ? P_PAREN : P_TUPLE, from, w[i].end, 0);
+        if (inside == IN_PAREN) node(one ? E_PAREN : E_TUPLE, from, i + 1, 0);
+        if (inside == IN_TYPE_PAREN) node(one ? Y_PAREN : Y_TUPLE, from, i + 1, 0);
+        if (inside == IN_PAT_PAREN) node(one && last_kind != P_REST ? P_PAREN : P_TUPLE, from, i + 1, 0);
     }
     LX bool is_underscore(u32 k) const { return at(k) == K_UNDERSCORE; }
 
@@ -964,7 +1003,7 @@ struct Parser : Outline {
     }
     // nested: what is in modules and the like is not parsed as items of their own.
     LX void item_inside(const Item& it, bool nested) {
-        const u32 from = w[it.start].start, first = node_count, last = it.last + 1;
+        const u32 from = it.start, first = node_count, last = it.last + 1;
         if (it.name != NONE) i = it.name + 1;
         switch (it.kind) {
         case I_USE: i = it.start; while (!is(K_USE)) i = after(i); i++; use_tree(); expect(';'); break;
@@ -1026,17 +1065,17 @@ struct Parser : Outline {
             if (nested) group(IN_ITEMS); else i = last;
             break;
         }
-        case I_GROUP: if (nested) { i = it.body; group(IN_ITEMS); } else i = last; break;
+        case I_GROUP: if (nested) { i = it.body; group(IN_ITEMS); eat(';'); } return; // not a thing of its own
         case I_MOD: case I_FOREIGN_MOD:
             if (it.body != NONE && nested) { i = it.body; group(IN_ITEMS); } else i = last;
             break;
         default: i = last;
         }
         if (i != last) fail();
-        if (!bad) node(N_ITEM, from, w[it.last].end, first);
+        if (!bad) node(N_ITEM, from, it.last + 1, first);
     }
 
-    LX void begin(u32 at_word) { i = at_word; bad = false; node_count = group_count = 0; last_kind = chained = 0; }
+    LX void begin(u32 at_word) { i = at_word; bad = deep = false; node_count = group_count = 0; last_kind = chained = 0; }
     // Parses one group. False if this is not for this parser.
     LX bool run(const Group& g) {
         if (g.inside == IN_ITEM) {
@@ -1056,4 +1095,10 @@ struct Parser : Outline {
         contents(g.inside & ~LONG);
         return !bad && i == to;
     }
+};
+
+// With room for what is nested
+struct FullParser : Parser {
+    Frame own[FRAMES];
+    LX void begin(u32 i) { stack = own; max_frames = FRAMES; Parser::begin(i); }
 };

@@ -41,7 +41,7 @@ LX u32 found_room(u32 words) { return 16 * words + 64; }
 struct Expander {
     const Word* w; u32 n;
     const u8* s;
-    Parser p;
+    FullParser p;
     Call call;
     Found* found; u32 room, used, head;
     Word* out; u32 out_count; // only counts if null
@@ -522,10 +522,11 @@ struct Rounds : Outline {
         const u32 editions = attribute(i, "before_2021") ? 1 : attribute(i, "since_2021") ? 2 : 0;
         return {i + 3, i + 2, last, scope(last + 1), attribute(i, "macro_export"), editions};
     }
+    LX u32 name_start(u32 k) const { const u32 p = w[k].start; return p + (s[p] == 'r' && s[p + 1] == '#' ? 2 : 0); } // r#try is try
     LX bool same(u32 a, u32 b) const {
-        const u32 size = w[a].end - w[a].start;
-        if (size != w[b].end - w[b].start) return false;
-        for (u32 k = 0; k < size; k++) if (s[w[a].start + k] != s[w[b].start + k]) return false;
+        const u32 from = name_start(a), to = name_start(b), size = w[a].end - from;
+        if (size != w[b].end - to) return false;
+        for (u32 k = 0; k < size; k++) if (s[from + k] != s[to + k]) return false;
         return true;
     }
     // The crate that word k comes from. $crate means this one.
@@ -587,7 +588,7 @@ struct Rounds : Outline {
 #define MAX_CONDITIONS 32u // inside of each other
 
 struct Conditions : Rounds {
-    Parser p;
+    FullParser p;
     const u8* set; u32 set_size; // what is set: name or name=value, each with a 0 after it
     bool left;                   // not supported here
 

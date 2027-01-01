@@ -141,16 +141,25 @@ extern "C" __global__ void i_words(const u8* s, const Token* tokens, const u32* 
 // null, and to write.
 extern "C" __global__ void p_items(const Item* items, u32 n, Group* groups) { const u32 i = self(); if (i < n) groups[i] = {items[i].start, IN_ITEM, items[i].start, NONE}; }
 
-extern "C" __global__ void p_parse(const u8* s, const Word* words, u32 n, const Group* groups, u32 count, u32* node_at, u32* inside_at, u32* bad,
-                                   Node* nodes, Group* inside, u32 node_base, u32 group_base) {
+// Those that need more room are left to p_parse_deep.
+template<u32 ROOM> static __device__ void parse(const u8* s, const Word* words, u32 n, const Group* groups, u32 count, u32* node_at, u32* inside_at, u32* bad, u32* deep,
+                                                Node* nodes, Group* inside, u32 node_base, u32 group_base) {
     const u32 k = self();
-    if (k >= count || (nodes && node_at[k] == node_at[k + 1])) return;
+    if (k >= count || deep[k] != (ROOM > FRAMES) || (nodes && node_at[k] == node_at[k + 1])) return;
     Parser p;
+    Parser::Frame stack[ROOM];
+    p.stack = stack; p.max_frames = ROOM;
     p.w = words; p.n = n; p.s = s;
     p.nodes = nodes ? nodes + node_at[k] : nullptr;
     p.groups = nodes ? inside + inside_at[k] : nullptr;
     p.node_base = node_base + node_at[k]; p.group_base = group_base + inside_at[k];
     const bool good = p.run(groups[k]);
     if (nodes) return;
-    if (good) { node_at[k] = p.node_count; inside_at[k] = p.group_count; } else bad[groups[k].open] = 1;
+    if (good) { node_at[k] = p.node_count; inside_at[k] = p.group_count; }
+    else if (p.deep && ROOM == FRAMES) deep[k] = deep[count] = 1;
+    else bad[groups[k].open] = 1;
 }
+#define PARSE(name, room) extern "C" __global__ void name(const u8* s, const Word* words, u32 n, const Group* groups, u32 count, u32* node_at, u32* inside_at, u32* bad, u32* deep, \
+    Node* nodes, Group* inside, u32 node_base, u32 group_base) { parse<room>(s, words, n, groups, count, node_at, inside_at, bad, deep, nodes, inside, node_base, group_base); }
+PARSE(p_parse, FRAMES)
+PARSE(p_parse_deep, MAX_FRAMES)
