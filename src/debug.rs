@@ -50,6 +50,8 @@ pub struct Subject {
     pub file: u32,
     pub line: u32,
     pub scope: Scope,
+    /// Whether other crates can refer to it.
+    pub external: bool,
     /// Names and types of what it was made with, if it is generic.
     pub params: Vec<(String, u32)>,
     /// What it returns.
@@ -105,6 +107,8 @@ pub struct Debug {
     pub subjects: Vec<Subject>,
     /// Whether to describe types and variables too.
     pub full: bool,
+    /// Whether to say which module or type a function is in.
+    pub scopes: bool,
     pub types: Types,
     /// In the order of the functions.
     pub variables: Vec<Variable>,
@@ -119,7 +123,7 @@ impl Debug {
     pub fn new(tcx: TyCtxt<'_>) -> Self {
         let directory = tcx.sess.source_map().working_dir().path(RemapPathScopeComponents::DEBUGINFO);
         let none = Site { callee: 0, file: 0, line: 0, column: 0, parent: 0, block: 0 };
-        Debug { directory: directory.to_string_lossy().into_owned(), sites: vec![none], full: tcx.sess.opts.debuginfo == DebugInfo::Full, ..Default::default() }
+        Debug { directory: directory.to_string_lossy().into_owned(), sites: vec![none], full: tcx.sess.opts.debuginfo == DebugInfo::Full, scopes: matches!(tcx.sess.opts.debuginfo, DebugInfo::Limited | DebugInfo::Full), ..Default::default() }
     }
 
     /// File, line and column.
@@ -165,7 +169,7 @@ impl Debug {
             return (s, false);
         }
         let (file, line, _) = self.locate(tcx, tcx.def_span(i.def_id())).unwrap_or((u32::MAX, 0, 0));
-        self.subjects.push(Subject { linkage: linkage.into(), name: function_name(tcx, i), file, line, scope: Scope::None, params: vec![], ret: None });
+        self.subjects.push(Subject { linkage: linkage.into(), name: function_name(tcx, i), file, line, scope: Scope::None, external: tcx.is_reachable_non_generic(i.def_id()), params: vec![], ret: None });
         let s = self.subjects.len() as u32 - 1;
         self.subject_ids.insert(linkage.into(), s);
         (s, true)

@@ -366,7 +366,8 @@ impl<'tcx> ModCx<'tcx> {
         if let Some(imp) = tcx.inherent_impl_of_assoc(i.def_id()) {
             let this = tcx.instantiate_and_normalize_erasing_regions(i.args, env(), tcx.type_of(imp));
             if let ty::Adt(def, _) = this.kind() && !def.is_box() {
-                return if this.has_param() { Scope::Namespace(self.types().namespace(tcx, def.did())) } else { Scope::Type(self.type_id(this)) };
+                let full = self.m.debug.as_ref().unwrap().full;
+                return if this.has_param() || !full { Scope::Namespace(self.types().namespace(tcx, def.did())) } else { Scope::Type(self.type_id(this)) };
             }
         }
         match tcx.opt_parent(i.def_id()) {

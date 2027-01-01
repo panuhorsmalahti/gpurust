@@ -374,7 +374,8 @@ impl<'tcx> ModCx<'tcx> {
         let name = tcx.item_name(def).to_string();
         let linkage = tcx.symbol_name(i).name;
         let d = self.m.debug.as_mut().unwrap();
-        let Some((file, line, _)) = d.locate(tcx, tcx.def_span(def)) else { return };
+        let span = rustc_span::hygiene::walk_chain_collapsed(tcx.def_span(def), rustc_span::DUMMY_SP);
+        let Some((file, line, _)) = d.locate(tcx, span) else { return };
         let scope = Scope::Namespace(d.types.namespace(tcx, tcx.parent(def)));
         let linkage = (name != linkage).then(|| linkage.to_owned());
         d.statics.push(Static { sym, name, linkage, scope, ty, file, line });
@@ -384,14 +385,16 @@ impl<'tcx> ModCx<'tcx> {
     fn subject(&mut self, i: Instance<'tcx>) -> u32 {
         let tcx = self.tcx;
         let d = self.m.debug.as_mut().unwrap();
-        let full = d.full;
+        let (full, scopes) = (d.full, d.scopes);
         let (s, new) = d.subject(tcx, i);
-        if new && full {
+        if new && scopes {
             let scope = self.function_scope(i);
+            self.m.debug.as_mut().unwrap().subjects[s as usize].scope = scope;
+        }
+        if new && full {
             let outer = tcx.typeck_root_def_id(i.def_id());
             let params = self.type_params(outer, i.args.truncate_to(tcx, tcx.generics_of(outer)));
-            let x = &mut self.m.debug.as_mut().unwrap().subjects[s as usize];
-            (x.scope, x.params) = (scope, params);
+            self.m.debug.as_mut().unwrap().subjects[s as usize].params = params;
         }
         s
     }

@@ -510,7 +510,7 @@ pub fn dwarf(m: &Module, code: &Code, places: &[Place]) -> Vec<Table> {
         let (decl_file, decl_line) = subject.filter(|s| s.file != u32::MAX).map_or((first.file, first.line), |s| (s.file, s.line));
         let about = [(LINKAGE_NAME, text(&sym.name)), (NAME, Val::Str(name(m, d, i).into()))].into_iter().chain(position(decl_file, decl_line))
             .chain(subject.and_then(|s| s.ret).map(|t| (TYPE, Val::Ref(w.types[t as usize]))))
-            .chain((sym.linkage != Linkage::Local).then_some((EXTERNAL, Val::Yes)));
+            .chain(subject.map_or(sym.linkage != Linkage::Local, |s| s.external).then_some((EXTERNAL, Val::Yes)));
         // Slots are relative to rbp, or to rsp if that is aligned.
         let base = if code.funcs[i].max_align > 16 { 0x57 } else { 0x56 };
         let code_of = [(LOW_PC, Val::Address(Target::Code(place))), (HIGH_PC, Val::Size(size)), (FRAME_BASE, Val::Expression(vec![base]))];

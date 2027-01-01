@@ -7,7 +7,8 @@ Each test is a program with commands for a debugger and what it should print. Th
 drives it in the same way as rustc's own test runner. A test that fails is repeated with LLVM, like in
 tests/ui.py.
 """
-import argparse, collections, concurrent.futures as cf, os, re, shutil, subprocess, sys
+import argparse, collections, concurrent.futures as cf, os, re, shutil, subprocess, sys, threading, time
+from pathlib import Path
 import ui
 
 TESTS = ui.ROOT / ".toolchain/rust/tests/debuginfo"
@@ -100,13 +101,32 @@ def attempt(src, rev, d, work, gpu, env):
                DEBUGGER_TESTER_INPUT_DATA_PATH=str(src.parent / "gdb_input/x86_64-unknown-linux-gnu.json"))
     code, out, err = ui.run([GDB, "-quiet", "-batch", "-nx", f"-command={work / 'script'}"], env, work, 60, preexec_fn=limit)
     (work / "log").write_text(out + "\n--- stderr\n" + err)
+    out = out.partition('Type "apropos word" to search for commands related to "word".\n')[2]
     if code != 0:
-        return f"GDB exit {code}", out[-1500:] + err[-1500:]
+        return f"GDB exit {code}", "\n".join(out.splitlines()[-8:] + err.splitlines()[-4:])
     bad = missing(checks, out)
-    return (f"{len(bad)} of {len(checks)} checks", "\n".join(bad[:3] + ["output:"] + out.splitlines()[-400:])) if bad else (None, "")
+    return (f"{len(bad)} of {len(checks)} checks", "\n".join(bad[:3] + ["output:"] + out.splitlines())) if bad else (None, "")
+
+
+RUNNING = set()
+
+
+def watch():
+    while True:
+        time.sleep(10)
+        free = re.search(r"MemAvailable:\s*(\d+)", Path("/proc/meminfo").read_text())[1]
+        print(f"{int(free) >> 10} MB free, running {sorted(RUNNING)}", flush=True)
 
 
 def one(job):
+    RUNNING.add(job)
+    try:
+        return test(job)
+    finally:
+        RUNNING.discard(job)
+
+
+def test(job):
     src, rev = job
     name = src.relative_to(TESTS).as_posix() + (f"#{rev}" if rev else "")
     d = ui.directives(src, rev)
@@ -142,6 +162,7 @@ def main():
         if "auxiliary" in p.parts or a.filter and not any(f in p.as_posix() for f in a.filter):
             continue
         jobs += [(p, rev) for rev in " ".join(ui.directives(p)["revisions"]).split() or [None]]
+    threading.Thread(target=watch, daemon=True).start()
     with cf.ThreadPoolExecutor(a.jobs) as pool:
         results = []
         for r in pool.map(one, jobs):
