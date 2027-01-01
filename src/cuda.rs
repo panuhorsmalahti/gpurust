@@ -376,7 +376,7 @@ impl Gpu {
         self.run("k_candidates", nl + 1, &[funcs, locals, uses, slots, at])?;
         self.scan(at, nl + 1, sums)?;
         self.run("k_list", nl, &[at, slots, list])?;
-        self.run("k_registers", nf, &[funcs, at, list, uses, reg, functions])?;
+        self.run("k_registers", nf, &[funcs, locals, at, list, uses, reg, functions])?;
         self.run("k_space", nl + 1, &[locals, uses, reg, slots, lasting, temps])?;
         self.scan(lasting, nl + 1, sums)?;
         self.scan(temps, nl + 1, sums)?;

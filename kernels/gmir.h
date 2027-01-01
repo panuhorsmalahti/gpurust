@@ -25,6 +25,7 @@ enum OpCode : u8 {
     OP_RET,       // epilogue + ret
     OP_CONST,     // dst:w = imm
     OP_COPY,      // dst = a, c bytes
+    // Copies, loads and stores with w = 16 are of vectors.
     OP_LOAD,      // dst = *(ptr in a + imm), c bytes ; cc = 1: volatile, like for OP_STORE
     OP_STORE,     // *(ptr in a + imm) = b, c bytes ; F_BIMM: the number b, sign-extended
     OP_LEA,       // dst = &a ; F_STACK: dst = rbp + c, or rsp + c if cc == 1
@@ -106,8 +107,10 @@ struct Op {
 // share memory with those of other statements: scope is 1 + the first slot of the statement.
 // Slots for pairs of scalars come in two parts, where the second one is `glued`: in memory, it directly
 // follows the first. `width` is the size of the scalar in a slot, which is all that a register keeps.
-struct Local { u32 size, scope, func; u8 log_align, width, glued, once; };
+// The optimizer may have chosen a register, `reg`, already.
+struct Local { u32 size, scope, func; u8 log_align, width, glued, reg; };
 
+enum : u32 { REGS_CHOSEN = 0x100 };
 struct Func {
     u32 op_start, op_count;
     u32 local_start, local_count;
@@ -115,7 +118,8 @@ struct Func {
     u32 frame_size; // filled by the frame pass, like max_align. Both start as zero
     u32 max_align;
     u32 reserved;   // bytes right below rbp that no slot uses
-    u32 regs;       // how many registers may hold variables; the frame pass sets how many do
+    u32 regs;       // how many registers may hold variables; the frame pass sets how many do.
+                    // With REGS_CHOSEN, that many do, and the slots say which
     u32 win;        // follows the Windows rules on which registers to preserve
 };
 

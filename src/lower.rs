@@ -611,7 +611,6 @@ impl<'a, 'tcx> Raw<'a, 'tcx> {
         {
             for l in &mut self.cx.m.locals[self.statement.1..] {
                 l.width *= (l.scope == 0) as u8;
-                l.once = (l.scope != 0) as u8;
             }
         }
         debug_assert!(![o.dst, o.a, o.b].iter().any(|s| *s != 0 && self.retired.contains(s)) || matches!(o.op, op::STORE | op::THUNK), "use of a retired slot: {o:?}");
@@ -3671,8 +3670,9 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                 let x = self.ext(x, 1, 8, false);
                 let x = self.bin(bin::MUL, 8, false, x, Rhs::I(0x0101_0101_0101_0101));
                 let t = (self.slot(16, 16), 0);
-                self.copy(t, x, 8);
-                self.copy((t.0, 8), x, 8);
+                // punpcklqdq puts two halves together.
+                let imm = 1 << vec::PFX | 1 << vec::MAP | 3 << vec::AW | 3 << vec::BW;
+                self.op(Op { op: op::VEC, w: 16, cc: 0x6C, dst: t.0, a: x.0, aoff: x.1, b: x.0, boff: x.1, imm, ..Default::default() });
                 let r = self.val(t, d.layout);
                 self.write(d, r);
                 return true;

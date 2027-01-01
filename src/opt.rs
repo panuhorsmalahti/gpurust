@@ -84,12 +84,18 @@ fn refs(o: &Op) -> ([(Field, u32, How); 4], usize) {
         op::I2F | op::F2I | op::F2F => { add(A, w, Read); add(Dst, o.cc as u32, Write) }
         op::XCHG | op::XADD | op::RMW => { add(A, 8, Read); add(B, w, Read); add(Dst, w, Write) }
         op::CAS => { add(A, 8, Read); add(B, w, Read); add(C, w, Read); add(Dst, w, Write) }
+        op::VEC => {
+            let size = |at: u32| 1 << (o.imm >> at & 7);
+            add(A, size(vec::AW), Read);
+            add(B, if o.imm >> vec::UNARY & 1 != 0 { size(vec::AW) } else { size(vec::BW) }, Read);
+            if o.imm >> vec::HASC & 1 != 0 { add(C, 16, Read) } else if o.imm >> vec::LENS & 1 != 0 { add(C, 8, Read) }
+            add(Dst, w, Write);
+        }
         op::SAVE => add(Dst, 0, Opaque),
         _ => {
             add(A, 0, Opaque);
             add(B, 0, Opaque);
             add(Dst, 0, Opaque);
-            if (o.imm >> vec::HASC | o.imm >> vec::LENS) & 1 != 0 { add(C, 0, Opaque) }
         }
     }
     (v, n)
@@ -197,6 +203,8 @@ fn put_together(m: &mut Module, bodies: Vec<Body>) {
     (m.ops, m.locals, m.calls) = (vec![], vec![], vec![]);
     let old = m.debug.as_mut().map(|d| std::mem::take(&mut d.lines));
     for (i, mut b) in bodies.into_iter().enumerate() {
+        let f_regs = m.funcs[i].regs;
+        if f_regs > 0 && let Some(used) = assign_registers(&mut b, m.funcs[i].win != 0) { m.funcs[i].regs = used | REGS_CHOSEN }
         let (at, first) = (m.ops.len() as u32, m.locals.len() as u32);
         // Slots that share a scope become neighbours. Only used ones are left.
         let mut used = vec![false; b.slots.len() + 1];
@@ -226,6 +234,7 @@ fn put_together(m: &mut Module, bodies: Vec<Body>) {
             if l.scope != 0 && l.scope != group { (group, start) = (l.scope, new + 1) }
             l.scope = if l.scope == 0 { 0 } else { start };
             l.func = i as u32;
+            if f_regs == 0 { l.reg = 0 }
             m.locals.push(l);
         }
         for r in &mut b.recs { r.o.f &= !F_TARGET }
@@ -285,10 +294,6 @@ fn inlinable(b: &Body, limit: usize) -> bool {
         && b.recs.iter().any(|r| r.o.op == op::RET)
         && b.recs.iter().all(|r| r.call.is_none_or(|c| c.0 == u32::MAX) && !matches!(r.o.op, op::SAVE | op::TAIL)
             && !(r.o.op == op::LEA && r.o.f & F_STACK != 0))
-}
-
-fn has_loop(b: &Body) -> bool {
-    b.recs.iter().enumerate().any(|(i, r)| is_branch(&r.o) && r.o.c as usize <= i)
 }
 
 fn inline<'a>(b: &mut Body, callee: impl Fn(u32) -> Option<&'a Body>) {
@@ -359,10 +364,8 @@ fn expand(b: &mut Body, old: &[Rec], k: usize, c: &Body, out: &mut Vec<Rec>) -> 
         }));
     }
 
-    // Slots of a function without loops are in use for just this statement.
-    let scope = if has_loop(c) { 0 } else { site.scope };
     b.slots.extend(c.slots.iter().map(|l| {
-        Local { scope, once: 0, ..*l }
+        Local { scope: site.scope, ..*l }
     }));
     let mut results: Vec<((u32, u32), u32)> = vec![];
     for g in gets {
@@ -416,14 +419,6 @@ fn expand(b: &mut Body, old: &[Rec], k: usize, c: &Body, out: &mut Vec<Rec>) -> 
 // --- within a function ---
 
 fn optimize(b: &mut Body, copies: &FxHashSet<u32>) {
-    for s in 0..b.slots.len() {
-        // Variables of a statement with loops: from here on, they count as variables of the function.
-        if b.slots[s].once != 0 {
-            let l = &mut b.slots[s];
-            (l.scope, l.once) = (0, 0);
-            if scalar(l.size) { l.width = l.size as u8 }
-        }
-    }
     join_pairs(b);
     for round in 0..10 {
         let mut changed = known_values(b);
@@ -432,7 +427,8 @@ fn optimize(b: &mut Body, copies: &FxHashSet<u32>) {
         changed |= split_slots(b);
         changed |= forward_copies(b);
         changed |= remove_dead(b);
-        compact(b);
+        shorten_jumps(b);
+        changed |= select_values(b);
         if let Some(life) = lifetimes(b) {
             changed |= remove_unread(b, &life);
             split_values(b, &life);
@@ -444,11 +440,20 @@ fn optimize(b: &mut Body, copies: &FxHashSet<u32>) {
         arrange(b);
         // Repeated conditions get variables of their own.
         if let Some(life) = lifetimes(b) { split_values(b, &life) }
-        // Now that code has moved, what was true for the variables of a statement may not be.
-        match lifetimes(b) {
-            Some(life) => mark_lifetimes(b, &life),
-            None => b.slots.iter_mut().for_each(|l| l.scope = 0),
-        }
+    }
+    mark_vectors(b);
+}
+
+/// Lets copies of values that vector instructions write or read use vector registers too.
+fn mark_vectors(b: &mut Body) {
+    let mut vector = vec![false; b.slots.len()];
+    for r in b.recs.iter().filter(|r| r.o.op == op::VEC) {
+        for s in [r.o.dst, r.o.a, r.o.b] { vector[s as usize] |= b.slots[s as usize].size == 16 }
+    }
+    for r in &mut b.recs {
+        let o = &mut r.o;
+        let s = match o.op { op::COPY => [o.dst, o.a], op::LOAD => [o.dst; 2], op::STORE if o.f & F_BIMM == 0 => [o.b; 2], _ => continue };
+        if o.c == 16 && s.iter().any(|s| vector[*s as usize]) { o.w = 16 }
     }
 }
 
@@ -674,11 +679,12 @@ fn known_values(b: &mut Body) -> bool {
                     let (a, aoff) = if v & 0xff != 0 { (o.a, o.aoff) } else { (o.b, o.boff) };
                     new = Op { op: op::COPY, w: 0, f: o.f, c: w, dst: o.dst, doff: o.doff, a, aoff, ..Default::default() };
                 },
-                op::BRZ | op::BRNZ | op::BREQ if scalar(w) => if let Known::Const(v) = at(o.a, o.aoff) {
+                op::BRZ | op::BRNZ | op::BREQ if scalar(w) && matches!(at(o.a, o.aoff), Known::Const(_)) => if let Known::Const(v) = at(o.a, o.aoff) {
                     let v = extend(v, w, false);
                     let taken = match o.op { op::BRZ => v == 0, op::BRNZ => v != 0, _ => v == o.imm };
                     new = Op { op: if taken { op::JMP } else { op::NOP }, f: o.f, c: if taken { o.c } else { 0 }, ..Default::default() };
                 },
+                op::BREQ if o.imm == 0 && scalar(w) => new = Op { op: op::BRZ, ..o },
                 _ => {}
             }
             if new != o {
@@ -964,6 +970,86 @@ fn forward_copies(b: &mut Body) -> bool {
     changed
 }
 
+// --- branches ---
+
+/// Replaces records with others, at ascending places.
+fn replace(b: &mut Body, with: Vec<(usize, Vec<Rec>)>) {
+    let old = std::mem::take(&mut b.recs);
+    let mut at = Vec::with_capacity(old.len() + 1);
+    let mut with = with.into_iter().peekable();
+    for (i, r) in old.into_iter().enumerate() {
+        at.push(b.recs.len() as u32);
+        match with.next_if(|w| w.0 == i) { Some(w) => b.recs.extend(w.1), None => b.recs.push(r) }
+    }
+    at.push(b.recs.len() as u32);
+    // New jumps already name their old target, like the others.
+    for r in &mut b.recs {
+        if is_branch(&r.o) { r.o.c = at[r.o.c as usize] }
+        if r.o.op == op::THUNK { (r.o.a, r.o.c) = (at[r.o.a as usize], at[r.o.c as usize]) }
+        if let Some((pad, _)) = &mut r.call && *pad != u32::MAX { *pad = at[*pad as usize] }
+    }
+    if b.funclet != u32::MAX { b.funclet = at[b.funclet as usize] }
+}
+
+/// `if c { x = a } else { x = b }` becomes a conditional move, as such branches are often hard to
+/// predict.
+fn select_values(b: &mut Body) -> bool {
+    let mut jumps = vec![0u32; b.recs.len() + 1];
+    for r in &b.recs { successors(r, 0, |t| jumps[t as usize] += (t != 0) as u32) }
+    // At most one simple assignment, and where control goes after it.
+    let arm = |at: u32| -> Option<(Option<Rec>, u32)> {
+        let r = b.recs.get(at as usize)?;
+        let simple = r.o.f & F_MEM == 0 && match r.o.op { op::COPY => scalar(r.o.c), op::CONST => scalar(r.o.w as u32), _ => false };
+        if r.o.op == op::JMP { return Some((None, r.o.c)) }
+        if !simple { return None }
+        let n = b.recs.get(at as usize + 1)?;
+        Some((Some(*r), if n.o.op == op::JMP && jumps[at as usize + 1] == 0 { n.o.c } else { at + 1 }))
+    };
+    let size = |o: &Op| if o.op == op::COPY { o.c } else { o.w as u32 };
+    let (mut with, mut slots) = (vec![], vec![]);
+    let mut i = 0;
+    while i + 1 < b.recs.len() {
+        let r = b.recs[i];
+        let o = r.o;
+        i += 1;
+        if !matches!(o.op, op::BRZ | op::BRNZ) || o.w != 1 || o.f & F_MEM != 0 || o.c as usize <= i || jumps[i] != 0 { continue }
+        let Some((first, join)) = arm(i as u32) else { continue };
+        let second = if join == o.c { None } else {
+            match arm(o.c) { Some((s, j)) if j == join && jumps[o.c as usize] == 1 => s, _ => continue }
+        };
+        let (Some(x), other) = (match first { Some(_) => (first, second), None => (second, first) }) else { continue };
+        let to = (x.o.dst, x.o.doff);
+        let w = size(&x.o);
+        if other.is_some_and(|y| (y.o.dst, y.o.doff) != to || size(&y.o) != w) { continue }
+        let base = Op { f: o.f & F_RSP, ..Default::default() };
+        let mut recs = vec![];
+        let mut value = |side: Option<Rec>| match side {
+            None => to,
+            Some(y) if y.o.op == op::COPY => (y.o.a, y.o.aoff),
+            Some(y) => {
+                slots.push(Local { size: w, scope: r.scope, log_align: w.trailing_zeros() as u8, width: w as u8, ..Default::default() });
+                let s = ((b.slots.len() + slots.len()) as u32 - 1, 0);
+                recs.push(Rec { o: Op { dst: s.0, doff: 0, f: base.f, ..y.o }, call: None, ..r });
+                s
+            }
+        };
+        let (mut no, mut yes) = (value(first), value(second));
+        // The first way is the one without a jump.
+        if o.op == op::BRZ { (no, yes) = (yes, no) }
+        recs.push(Rec { o: Op { op: op::SELECT, w: w as u8, dst: to.0, doff: to.1, a: yes.0, aoff: yes.1, b: no.0, boff: no.1, c: o.a, ..base }, call: None, ..r });
+        recs.push(Rec { o: Op { op: op::JMP, c: join, ..base }, call: None, ..r });
+        recs[0].o.f |= o.f & F_TARGET;
+        if o.aoff != 0 { continue }
+        with.push((i - 1, recs));
+        i = join.max(i as u32) as usize;
+    }
+    if with.is_empty() { return false }
+    b.slots.extend(slots);
+    replace(b, with);
+    compact(b);
+    true
+}
+
 // --- lifetimes ---
 
 /// Jumps and what follows them. `from[i]` is the first record of block `i`; one more entry ends the
@@ -987,7 +1073,7 @@ fn successors(r: &Rec, next: u32, mut each: impl FnMut(u32)) {
 /// When each variable holds a value that is still needed. Record `i` reads at time 2i and writes at
 /// 2i + 1.
 struct Life {
-    /// Whether the rest is known for a slot: it is always read from its start and written as a whole.
+    /// Whether the rest is known for a slot: it is always written as a whole.
     tracked: Vec<bool>,
     /// Inclusive stretches of time, in order.
     spans: Vec<Vec<(u32, u32)>>,
@@ -1002,13 +1088,13 @@ fn lifetimes(b: &Body) -> Option<Life> {
     let c = count(b);
     let mut tracked: Vec<bool> = (0..n).map(|s| {
         let pair = b.slots[s].glued != 0 || b.slots.get(s + 1).is_some_and(|l| l.glued != 0);
-        c[s].opaque == 0 && !c[s].odd && !pair && scalar(b.slots[s].size) && c[s].writes > 0
+        c[s].opaque == 0 && !pair && c[s].writes > 0
     }).collect();
     for r in &b.recs {
         let (fields, k) = refs(&r.o);
         for &(f, w, how) in &fields[..k] {
             let s = get(&r.o, f).0 as usize;
-            if w > b.slots[s].size || how == How::Write && w != b.slots[s].size { tracked[s] = false }
+            if how == How::Write && w != b.slots[s].size { tracked[s] = false }
         }
     }
     let from = blocks(b, true);
@@ -1227,7 +1313,7 @@ fn merge_copies(b: &mut Body, mut life: Life) -> bool {
         let s = &mut b.slots[y as usize];
         if l.scope != s.scope { s.scope = 0 }
         s.log_align = s.log_align.max(l.log_align);
-        s.width = s.size as u8;
+        s.width = if scalar(s.size) { s.size as u8 } else { 0 };
         changed = true;
     }
     if changed {
@@ -1243,46 +1329,145 @@ fn merge_copies(b: &mut Body, mut life: Life) -> bool {
     changed
 }
 
-/// Tells the frame pass which variables hold no value outside of the records between their first and
-/// last use. For others, it has to assume that they live in all of the loops around these.
-fn mark_lifetimes(b: &mut Body, life: &Life) {
-    let mut seen = vec![(u32::MAX, 0u32); b.slots.len()];
+// --- registers ---
+
+/// Registers that the encoder does not use itself, as far as `spoils` allows, and that functions
+/// preserve for their callers. In the order of `saved_reg` in kernels/codegen.h.
+const WIN_SAVED: [u8; 7] = [3, 6, 7, 12, 13, 14, 15];
+const SYSV_SAVED: [u8; 5] = [3, 12, 13, 14, 15];
+const WIN_FREE: [u8; 4] = [8, 9, 10, 11];
+const SYSV_FREE: [u8; 6] = [6, 7, 8, 9, 10, 11];
+
+/// Which of the other registers, as a bit mask, a record changes.
+fn spoils(o: &Op) -> u16 {
+    match o.op {
+        op::NOP | op::CONST | op::COPY | op::LOAD | op::STORE | op::LEA | op::SYMADDR | op::CMP | op::UN | op::EXT | op::SELECT
+        | op::JMP | op::BRZ | op::BRNZ | op::BREQ | op::RETGET | op::RETSET | op::RET | op::TRAP | op::FENCE | op::PAUSE
+        | op::SETAL | op::FBIN | op::FCMP | op::FSQRT | op::I2F | op::F2I | op::F2F => 0,
+        op::BIN | op::OVF if o.w <= 8 => 0,
+        // Those of parameters are in use from the start of the function.
+        op::ARG | op::PARAM => if o.f & (F_STACK | F_FLOAT) != 0 { 0 } else { 1 << o.cc },
+        _ => !0,
+    }
+}
+
+/// Whether a reference to all of a slot can be to a register instead. The same as `plain` and `fits`
+/// in kernels/codegen.h.
+fn fits(o: &Op, f: Field) -> bool {
+    if o.f & F_MEM != 0 { return false }
+    match o.op {
+        op::CONST | op::COPY | op::LOAD | op::STORE | op::SYMADDR | op::BIN | op::CMP | op::OVF | op::UN | op::EXT | op::SELECT
+        | op::BRZ | op::BRNZ | op::BREQ | op::CALLP | op::TAIL => true,
+        op::LEA => f == Field::Dst,
+        op::ARG | op::RETSET | op::PARAM | op::RETGET => o.f & F_FLOAT == 0,
+        op::FCMP | op::F2I => f == Field::Dst,
+        op::I2F => f == Field::A,
+        _ => false,
+    }
+}
+
+/// Gives registers to the most used variables. Returns what goes into `Func::regs`, or None if the
+/// function is too large to know lifetimes. The frame pass then decides.
+fn assign_registers(b: &mut Body, win: bool) -> Option<u32> {
+    let Some(life) = lifetimes(b) else {
+        // That pass assumes that variables of a statement do not live around loops.
+        b.slots.iter_mut().for_each(|l| l.scope = 0);
+        return None;
+    };
+    let n = b.recs.len();
+    let mut depth = vec![0i32; n + 1];
     for (i, r) in b.recs.iter().enumerate() {
-        let (fields, n) = refs(&r.o);
-        for &(f, ..) in &fields[..n] {
-            let s = &mut seen[get(&r.o, f).0 as usize];
-            *s = (s.0.min(i as u32), i as u32);
+        if is_branch(&r.o) && r.o.c as usize <= i { depth[r.o.c as usize] += 1; depth[i + 1] -= 1 }
+    }
+    let mut ok: Vec<bool> = (0..b.slots.len()).map(|s| life.tracked[s] && scalar(b.slots[s].size)).collect();
+    let mut weight = vec![0u32; b.slots.len()];
+    // First and last reference, and how many.
+    let mut seen = vec![(u32::MAX, 0u32, 0u32); b.slots.len()];
+    let mut level = 0;
+    for (i, r) in b.recs.iter().enumerate() {
+        level += depth[i];
+        let (fields, m) = refs(&r.o);
+        for &(f, ..) in &fields[..m] {
+            let (s, off) = get(&r.o, f);
+            let s = s as usize;
+            ok[s] &= fits(&r.o, f) && off == 0;
+            weight[s] = weight[s].saturating_add(1 << (3 * level.min(5)));
+            seen[s] = (seen[s].0.min(i as u32), i as u32, seen[s].2 + 1);
         }
     }
-    for (s, l) in b.slots.iter_mut().enumerate() {
-        l.once = 0;
-        if !life.tracked[s] { l.scope = 0; l.width = 0; continue }
-        let v = &life.spans[s];
-        let (Some(a), Some(z)) = (v.first(), v.last()) else { continue };
-        l.once = (a.0 >= 2 * seen[s].0 && z.1 <= 2 * seen[s].1 + 1) as u8;
-        if l.once == 0 { l.scope = 0 }
-        l.width = l.size as u8;
+    // How many records up to each one spoil a register.
+    let free: &[u8] = if win { &WIN_FREE } else { &SYSV_FREE };
+    let saved: &[u8] = if win { &WIN_SAVED } else { &SYSV_SAVED };
+    let spoiled: Vec<Vec<u32>> = free.iter().map(|r| {
+        let mut k = 0;
+        std::iter::once(0).chain(b.recs.iter().map(|x| { k += (spoils(&x.o) >> r & 1) as u32; k })).collect()
+    }).collect();
+
+    let mut list: Vec<usize> = (0..b.slots.len()).filter(|&s| {
+        b.slots[s].width = if ok[s] { b.slots[s].size as u8 } else { 0 };
+        b.slots[s].reg = 0;
+        // What one record passes to the next needs no place at all.
+        ok[s] && seen[s].2 >= 2 && !(seen[s].2 == 2 && seen[s].1 - seen[s].0 == 1)
+    }).collect();
+    list.sort_by_key(|&s| (std::cmp::Reverse(weight[s]), s));
+    let mut taken: Vec<Vec<(u32, u32)>> = vec![vec![]; free.len() + saved.len()];
+    // Parameters arrive in registers, and arguments wait in them for the call.
+    for (i, r) in b.recs.iter().enumerate() {
+        let span = match r.o.op {
+            op::PARAM => (0, 2 * i as u32),
+            op::ARG => {
+                let call = b.recs[i..].iter().position(|x| matches!(x.o.op, op::CALL | op::CALLP | op::TAIL)).unwrap_or(n - i);
+                (2 * i as u32 + 1, 2 * (i + call) as u32)
+            }
+            _ => continue,
+        };
+        if r.o.f & (F_STACK | F_FLOAT) == 0 && let Some(k) = free.iter().position(|x| *x == r.o.cc) { taken[k].push(span) }
     }
+    let mut used = 0;
+    for s in list {
+        let spans = &life.spans[s];
+        let fits = |taken: &[(u32, u32)]| spans.iter().all(|x| {
+            let i = taken.partition_point(|t| t.1 < x.0);
+            i == taken.len() || taken[i].0 > x.1
+        });
+        // Records that read or write at the ends of a span may still spoil the register.
+        let kept = |r: usize| spans.iter().all(|x| {
+            let (from, to) = (x.0.div_ceil(2), (x.1 + 1) / 2);
+            from >= to || spoiled[r][from as usize] == spoiled[r][to as usize]
+        });
+        let choice = (0..free.len()).find(|&r| kept(r) && fits(&taken[r])).or_else(|| (0..saved.len()).find(|&r| {
+            // Another register must pay for saving and restoring it.
+            (r < used || weight[s] >= 4) && fits(&taken[free.len() + r])
+        }).map(|r| { used = used.max(r + 1); free.len() + r }));
+        let Some(r) = choice else { continue };
+        b.slots[s].reg = if r < free.len() { free[r] } else { saved[r - free.len()] };
+        for x in spans {
+            let i = taken[r].partition_point(|t| t.0 < x.0);
+            taken[r].insert(i, *x);
+        }
+    }
+    Some(used as u32)
 }
 
 // --- order of the code ---
 
-/// Puts blocks where control gets to them without jumps, and code that ends in a panic last.
-fn arrange(b: &mut Body) {
-    // Where a jump finally arrives.
-    let arrive = |b: &Body, mut t: u32| {
+/// Jumps to jumps go straight to the end.
+fn shorten_jumps(b: &mut Body) {
+    for i in 0..b.recs.len() {
+        if !is_branch(&b.recs[i].o) || b.recs[i].o.f & F_MEM != 0 { continue }
         for _ in 0..8 {
-            match b.recs.get(t as usize) {
-                Some(r) if r.o.op == op::JMP && r.o.f & F_MEM == 0 => t = r.o.c,
+            match b.recs.get(b.recs[i].o.c as usize) {
+                Some(r) if r.o.op == op::JMP && r.o.f & F_MEM == 0 => b.recs[i].o.c = r.o.c,
                 _ => break,
             }
         }
-        t
-    };
-    for i in 0..b.recs.len() {
-        if is_branch(&b.recs[i].o) && b.recs[i].o.f & F_MEM == 0 { b.recs[i].o.c = arrive(b, b.recs[i].o.c) }
     }
     compact(b);
+}
+
+/// Puts blocks where control gets to them without jumps, and code that ends in a panic last.
+fn arrange(b: &mut Body) {
+    shorten_jumps(b);
     let end = b.funclet.min(b.recs.len() as u32);
     let from = blocks(b, false);
     let count = from.partition_point(|x| *x < end);

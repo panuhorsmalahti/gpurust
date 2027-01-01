@@ -59,6 +59,9 @@ pub mod vec {
 }
 consts!(u32; REL_PC REL_CALL REL_GOT REL_TPOFF REL_SECREL);
 
+/// Added to `Func::regs` if the slots already say which register they are in.
+pub const REGS_CHOSEN: u32 = 0x100;
+
 #[repr(C)]
 #[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
 pub struct Op {
@@ -85,7 +88,7 @@ pub struct Local {
     pub log_align: u8,
     pub width: u8,
     pub glued: u8,
-    pub once: u8,
+    pub reg: u8,
 }
 
 #[repr(C)]

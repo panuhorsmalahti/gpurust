@@ -69,11 +69,11 @@ extern "C" __global__ void k_list(const u32* at, u32 nl, u32* list) {
     if (s < nl && at[s + 1] != at[s]) list[at[s]] = s;
 }
 
-extern "C" __global__ void k_registers(Func* funcs, const u32* at, const u32* list, const Use* uses, u32* reg, u32 nfuncs) {
+extern "C" __global__ void k_registers(Func* funcs, const Local* locals, const u32* at, const u32* list, const Use* uses, u32* reg, u32 nfuncs) {
     u32 i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= nfuncs) return;
     const u32 first = at[funcs[i].local_start], end = at[funcs[i].local_start + funcs[i].local_count];
-    pick_registers(funcs[i], list + first, end - first, uses, reg);
+    pick_registers(funcs[i], locals, list + first, end - first, uses, reg);
 }
 
 extern "C" __global__ void k_space(const Local* locals, const Use* uses, const u32* reg, u32 nl, u32* lasting, u32* temps) {

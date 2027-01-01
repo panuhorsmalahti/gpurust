@@ -24,7 +24,7 @@ extern "C" void cpu_layout_and_size(const Op* ops, u32 n, Func* funcs, u32 nf, c
         list.clear();
         for (u32 s = funcs[i].local_start; s < funcs[i].local_start + funcs[i].local_count; s++)
             if (wants_register(funcs, locals, uses, s)) list.push_back(s);
-        pick_registers(funcs[i], list.data(), (u32)list.size(), uses, reg.data());
+        pick_registers(funcs[i], locals, list.data(), (u32)list.size(), uses, reg.data());
     }
     for (u32 s = 0; s < nl; s++) {
         const Local& l = locals[s];

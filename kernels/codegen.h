@@ -88,8 +88,11 @@ struct Enc {
     }
 };
 
-HD void copy_bytes(Enc& e, u32 db, i32 dd, u32 sb, i32 sd, u32 n) {
+HD void copy_bytes(Enc& e, u32 db, i32 dd, u32 sb, i32 sd, u32 n, bool vector) {
     u32 i = 0;
+    // Memory is slow to read right after parts of it were written, so the size should match. Xmm5
+    // holds nothing between records: arguments and parameters move without copies in between.
+    while (vector && n - i >= 16) { e.rm(0, 0, 0x0F10, 5, sb, sd + i); e.rm(0, 0, 0x0F11, 5, db, dd + i); i += 16; }
     while (n - i >= 8) { e.ld(RAX, 8, false, sb, sd + i); e.st(RAX, 8, db, dd + i); i += 8; }
     for (u32 w = 4; w; w >>= 1)
         if ((n - i) & w) { e.ld(RAX, w, false, sb, sd + i); e.st(RAX, w, db, dd + i); i += w; }
@@ -511,11 +514,11 @@ HD void encode(Enc& e, const Op* ops, u32 n, u32 idx, const Frame& fr) {
             if (!from) get_a(t, o.c, false);
             put(t, o.c);
         }
-        else copy_bytes(e, SB, SLOT(o.dst, o.doff), SB, SLOT(o.a, o.aoff), o.c);
+        else copy_bytes(e, SB, SLOT(o.dst, o.doff), SB, SLOT(o.a, o.aoff), o.c, w == 16);
         break;
     case OP_LOAD:
         if (one_reg(o.c)) { e.ld(target(), o.c, false, pointer(), (i32)o.imm); put(target(), o.c); }
-        else copy_bytes(e, SB, SLOT(o.dst, o.doff), pointer(), (i32)o.imm, o.c);
+        else copy_bytes(e, SB, SLOT(o.dst, o.doff), pointer(), (i32)o.imm, o.c, w == 16);
         break;
     case OP_STORE:
         if (o.f & F_BIMM) {
@@ -527,7 +530,7 @@ HD void encode(Enc& e, const Op* ops, u32 n, u32 idx, const Frame& fr) {
             const u32 p = pointer(), in = slot_reg(fr, o, o.b);
             if (!in && !fb) get_b(RAX, o.c, false);
             e.st(in && !fb ? in : RAX, o.c, p, (i32)o.imm);
-        } else copy_bytes(e, pointer(), (i32)o.imm, SB, SLOT(o.b, o.boff), o.c);
+        } else copy_bytes(e, pointer(), (i32)o.imm, SB, SLOT(o.b, o.boff), o.c, w == 16);
         break;
     case OP_LEA:
         if (o.f & F_STACK) e.rm(0, 1, 0x8D, target(), o.cc ? RSP : RBP, (i32)o.c);
@@ -1030,7 +1033,7 @@ void note_use(const Op& o, u32 i, const Ref& r, const Local* locals, u32 nl, u32
     }
     // Variables may keep their value from one iteration to the next. Those of a statement do not,
     // and ones in statements that are loops themselves have no width.
-    const bool around = depth && !locals[r.slot].scope && !locals[r.slot].once;
+    const bool around = depth && !locals[r.slot].scope;
     MAX(u.not_first, around ? loops.not_first : ~i);
     MAX(u.last, around ? loops.last : i);
 }
@@ -1051,7 +1054,12 @@ HD bool wants_register(const Func* funcs, const Local* locals, const Use* uses, 
 
 // Chooses among the n slots in `list`, all from one function. The most used ones win, and those that
 // hold values at different times can share a register.
-HD void pick_registers(Func& f, const u32* list, u32 n, const Use* uses, u32* reg) {
+HD void pick_registers(Func& f, const Local* locals, const u32* list, u32 n, const Use* uses, u32* reg) {
+    if (f.regs & REGS_CHOSEN) {
+        for (u32 i = 0; i < n; i++) reg[list[i]] = locals[list[i]].reg;
+        f.regs &= REGS_CHOSEN - 1;
+        return;
+    }
     enum { CANDIDATES = 64 };
     struct { u32 slot, weight, first, last, reg; } best[CANDIDATES];
     u32 count = 0, used = 0;
