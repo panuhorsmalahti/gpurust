@@ -3,7 +3,7 @@
 //! Windows. Variables and types are not described there yet.
 use rustc_codegen_ssa::debuginfo::type_names;
 use rustc_data_structures::fx::FxHashMap;
-use rustc_middle::ty::{Instance, TyCtxt};
+use rustc_middle::ty::{self, Instance, TyCtxt};
 use rustc_session::config::DebugInfo;
 use rustc_span::{FileName, Pos, RemapPathScopeComponents, SourceFileAndLine, SourceFileHashAlgorithm, Span, StableSourceFileId};
 
@@ -102,6 +102,8 @@ pub struct Debug {
     pub files: Vec<File>,
     /// In record order. Each applies until the next one or the end of the function.
     pub lines: Vec<Line>,
+    /// The next position is at the start of a block.
+    pub new_block: bool,
     /// Which of the subjects a function is.
     pub names: FxHashMap<u32, u32>,
     pub subjects: Vec<Subject>,
@@ -157,9 +159,11 @@ impl Debug {
         let new = Line { op, file, line, column, site };
         match self.lines.last_mut() {
             Some(l) if l.op == op => *l = new,
-            Some(l) if Line { op, ..*l } == new => {}
+            // Debuggers only stop at a jump's target if a position starts there.
+            Some(l) if Line { op, ..*l } == new && !self.new_block => {}
             _ => self.lines.push(new),
         }
+        self.new_block = false;
     }
 
     /// The number of a function, and whether it is new.
@@ -247,6 +251,12 @@ pub fn inlined(d: &Debug, size: u32, rows: &[(u32, Line)]) -> Inlined {
     all
 }
 
+/// Whether debuggers show a function as a member of a type.
+pub fn is_method<'tcx>(tcx: TyCtxt<'tcx>, i: Instance<'tcx>) -> bool {
+    !tcx.sess.target.is_like_windows
+        && tcx.inherent_impl_of_assoc(i.def_id()).is_some_and(|x| matches!(tcx.type_of(x).skip_binder().kind(), ty::Adt(d, _) if !d.is_box()))
+}
+
 /// The name that debuggers show. On Windows it includes the path, like in C++ there.
 pub fn function_name<'tcx>(tcx: TyCtxt<'tcx>, i: Instance<'tcx>) -> String {
     let mut name = String::new();
@@ -254,6 +264,8 @@ pub fn function_name<'tcx>(tcx: TyCtxt<'tcx>, i: Instance<'tcx>) -> String {
     // Closures also list internal types, which are not part of the name.
     let generics = tcx.generics_of(tcx.typeck_root_def_id(i.def_id()));
     let args = i.args.truncate_to(tcx, generics);
+    // Those of a method's type are part of the type's name.
+    let args = if is_method(tcx, i) { tcx.mk_args(&args.as_slice()[generics.parent_count..]) } else { args };
     type_names::push_generic_args(tcx, args, &mut name);
     name
 }

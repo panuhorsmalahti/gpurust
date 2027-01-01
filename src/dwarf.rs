@@ -565,10 +565,7 @@ pub fn dwarf(m: &Module, code: &Code, places: &[Place]) -> Vec<Table> {
         line.bytes.extend_from_slice(&[0, 9, 2]);
         line.address(Target::Code(place));
         let (mut at, mut file, mut column, mut number, mut prologue) = (0, 1, 0, 1i32, true);
-        for (k, (offset, r)) in rows.iter().enumerate() {
-            if k > 0 && (r.file, r.line, r.column) == (rows[k - 1].1.file, rows[k - 1].1.line, rows[k - 1].1.column) {
-                continue; // in another block
-            }
+        for (offset, r) in &rows {
             let b = &mut line.bytes;
             if r.file + 1 != file {
                 file = r.file + 1;

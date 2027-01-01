@@ -110,7 +110,10 @@ pub struct ModCx<'tcx> {
     pub private_naked: Vec<u32>,
     /// Types in the debug info, and those that are still to be described.
     pub type_ids: FxHashMap<Ty<'tcx>, u32>,
-    pub type_todo: Vec<(Ty<'tcx>, u32)>,
+    pub type_todo: Vec<(Ty<'tcx>, u32, Option<usize>)>,
+    /// Structs and enums with the one that first mentioned each, and the one being described.
+    pub type_chain: Vec<(Ty<'tcx>, Option<usize>)>,
+    pub type_inside: Option<usize>,
 }
 
 impl<'tcx> LayoutOfHelpers<'tcx> for ModCx<'tcx> {
@@ -165,7 +168,7 @@ impl<'tcx> ModCx<'tcx> {
             stack_sizes: options.emit_stack_sizes,
             ..Default::default()
         };
-        ModCx { tcx, m, unwinds, names: Default::default(), allocs: Default::default(), todo: vec![], asm_count: 0, private_naked: vec![], type_ids: Default::default(), type_todo: vec![] }
+        ModCx { tcx, m, unwinds, names: Default::default(), allocs: Default::default(), todo: vec![], asm_count: 0, private_naked: vec![], type_ids: Default::default(), type_todo: vec![], type_chain: vec![], type_inside: None }
     }
 
     pub fn sym(&mut self, name: &str) -> u32 {
@@ -1107,7 +1110,7 @@ pub fn lower_fn<'tcx>(cx: &mut ModCx<'tcx>, instance: Instance<'tcx>, linkage: L
     };
     let info = SourceInfo::outermost(mir.span);
     fx.debug_sites();
-    fx.mark_line(info);
+    fx.mark_line_at(info, fx.r.cx.m.funcs.last().unwrap().op_start);
     if fx.prologue() {
         fx.debug_variables();
         fx.place_guard();
@@ -2368,12 +2371,15 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
 
     /// Notes where the following code comes from.
     fn mark_line(&mut self, info: SourceInfo) {
+        self.mark_line_at(info, self.r.cx.m.ops.len() as u32);
+    }
+    fn mark_line_at(&mut self, info: SourceInfo, op: u32) {
         if self.r.cx.m.debug.is_none() {
             return;
         }
         let span = rustc_span::hygiene::walk_chain_collapsed(info.span, self.mir.span);
         let site = self.sites[info.scope.index()];
-        let (tcx, op) = (self.tcx, self.r.cx.m.ops.len() as u32);
+        let tcx = self.tcx;
         self.r.cx.m.debug.as_mut().unwrap().mark(tcx, op, span, site);
     }
 
@@ -2437,6 +2443,13 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
                     let c = self.operand(&Operand::Constant(Box::new(*c)));
                     match c.k {
                         Kind::Mem(p) => (p, &[][..]),
+                        // Like an assignment, so that debuggers can stop there.
+                        Kind::Imm(_) if self.sites[v.source_info.scope.index()] == 0 || self.mir.source_scopes[v.source_info.scope].inlined_parent_scope.is_none() => {
+                            self.mark_line(v.source_info);
+                            let p = self.stack(c.layout);
+                            self.write(p, c);
+                            (p, &[][..])
+                        }
                         Kind::Imm(x) => {
                             let p = Place { base: Base::Slot(u32::MAX), off: 0, meta: None, layout: c.layout };
                             let bytes = x.to_le_bytes()[..c.layout.size.bytes() as usize].to_vec();
@@ -2544,6 +2557,9 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
     fn lower_block(&mut self, bb: BasicBlock, data: &'tcx mir::BasicBlockData<'tcx>) {
         let l = self.block(bb);
         self.place_label(l);
+        if let Some(d) = &mut self.r.cx.m.debug {
+            d.new_block = true;
+        }
         for s in &data.statements {
             self.r.next_statement();
             self.span = s.source_info.span;

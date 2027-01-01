@@ -166,15 +166,46 @@ impl<'tcx> ModCx<'tcx> {
         }
         let id = self.types().add(Type::default());
         self.type_ids.insert(t, id);
-        self.type_todo.push((t, id));
+        self.type_todo.push((t, id, self.type_inside));
         id
     }
 
     pub fn describe_types(&mut self) {
-        while let Some((t, id)) = self.type_todo.pop() {
-            let d = self.describe(t, id);
+        while let Some((t, id, inside)) = self.type_todo.pop() {
+            self.type_inside = inside;
+            let endless = self.grows(t, inside);
+            if let ty::Adt(..) = t.kind() && !endless {
+                self.type_chain.push((t, inside));
+                self.type_inside = Some(self.type_chain.len() - 1);
+            }
+            let d = if endless {
+                let l = self.layout_of(t);
+                Type { name: compute_debuginfo_type_name(self.tcx, t, false), size: l.size.bytes(), align: l.align.bytes(), kind: Kind::Struct(vec![]), ..Default::default() }
+            } else {
+                self.describe(t, id)
+            };
             self.types().list[id as usize] = d;
         }
+        self.type_inside = None;
+    }
+
+    /// Whether describing a type might never end, because each contains a larger one:
+    /// `enum E<T> { More(*const E<Wrap<T>>), End(T) }`
+    fn grows(&self, t: Ty<'tcx>, inside: Option<usize>) -> bool {
+        let ty::Adt(def, args) = t.kind() else { return false };
+        let mut between: Vec<GenericArgs<'tcx>> = vec![args];
+        let mut at = inside;
+        while let Some(i) = at {
+            let (outer, next) = self.type_chain[i];
+            let ty::Adt(d, outer_args) = outer.kind() else { unreachable!() };
+            // Types in between must use the same parameter, or it is just nested like a box in a box.
+            if d == def && args.types().zip(outer_args.types()).any(|(a, o)| a != o && a.contains(o) && between.iter().all(|b| b.types().any(|t| t.contains(o)))) {
+                return true;
+            }
+            between.push(outer_args);
+            at = next;
+        }
+        false
     }
 
     /// Names and types of what an item was made with.
