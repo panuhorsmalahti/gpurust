@@ -186,7 +186,11 @@ Shebangs and frontmatter are not handled: whoever calls the lexer has to skip th
 
 **Implemented so far:** matching the brackets, in `kernels/lexer.cu`. The nesting depth of every token is a prefix sum. The partner of an opening bracket is the first later token after which the depth is back to what it was, which a tree of minimums over groups of 16 finds in a few steps. Files where a bracket has no partner or the wrong one are marked, so that they can go to rustc for its error messages. `tests/lexer.sh` compares all of this with a stack on the CPU.
 
-**Next:** parse item outlines per file, then parse function bodies independently, one per warp, into a flat AST.
+Also implemented, in `kernels/items.h`: **the items of a file**, with their kind, name and extent, including those in modules, traits, implementations and extern blocks. For every token, the GPU finds where the next item would start if one started there. For a module that is its first item, and for a closing bracket the token after it. So the items of a file are one chain in the order of the source, and the same kernels as for tokens (section 6.1) find the real ones. No file, module or nesting depth has to wait for another.
+
+`tests/lexer.sh` compares them with the syntax tree of rustc's parser. They are identical for all 34,450 files that rustc accepts and that only have supported items (1.5 million items). Items it does not know are marked, so that rustc can take over such a file: 145 files of Rust's test suite, with the experimental `reuse` and contracts. It does not find errors inside of items yet.
+
+**Next:** parse what is inside of items, like signatures and types, and then function bodies, into a flat syntax tree.
 
 ### 6.3 Macro expansion and name resolution
 
@@ -446,7 +450,9 @@ The measurements in section 8 fail the gate for debug builds: the stages planned
 | `kernels/codegen.h` | x86-64 encoder, shared by the GPU and the CPU reference |
 | `kernels/kernels.cu` | Registers, frame layout, sizing, encoding |
 | `kernels/scan.h` | Prefix sums |
-| `kernels/lexer.h`, `kernels/lexer.cu`, `src/lexer.rs` | The lexer and the matching of brackets (sections 6.1 and 6.2), not used by builds yet |
+| `kernels/lexer.h`, `kernels/lexer.cu`, `src/lexer.rs` | The lexer, and the matching of brackets (sections 6.1 and 6.2), not used by builds yet |
+| `kernels/items.h` | Finds the items of a file (section 6.2) |
+| `src/lexer_check.rs`, `src/bin/gpurust-lex.rs` | Compare tokens and items with those of rustc |
 
 **What runs on the GPU:** register allocation, stack frame layout, instruction selection, encoding, branch resolution and relocation generation. **What does not yet:** everything up to and including MIR lowering, and object file writing.
 

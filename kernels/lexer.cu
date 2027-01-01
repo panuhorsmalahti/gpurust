@@ -6,7 +6,7 @@
 // 2. Those places point to each other. Following the pointers in steps of 1, 2, 4, ... from the start of
 //    every file marks the ones that are real.
 // 3. From these, every block marks the starts in it.
-#include "lexer.h"
+#include "items.h"
 #include "scan.h"
 #define SPAN 256u
 
@@ -182,4 +182,37 @@ extern "C" __global__ void b_partners(const Token* tokens, const i32* depth, con
 extern "C" __global__ void b_closing(const Token* tokens, const u32* file, const u32* partner, u32 n, u32* bad) {
     const u32 i = self();
     if (i < n && closes(tokens[i].kind) && partner[i] == NONE) bad[file[i]] = 1;
+}
+
+// --- items ---
+
+extern "C" __global__ void i_keep(const Token* tokens, u32 n, u32* keep) { const u32 i = self(); if (i < n) keep[i] = is_word(tokens[i].kind); }
+
+// at: the prefix sum of keep. starts: of files, as words.
+extern "C" __global__ void i_words(const u8* s, const Token* tokens, const u32* partner, const u32* at, const u32* file, u32 n, Word* words, u32* starts) {
+    const u32 i = self();
+    if (i >= n || at[i] == at[i + 1]) return;
+    const Token t = tokens[i];
+    Word w = {t.start, i + 1 < n ? tokens[i + 1].start : t.start + 1, 0, partner[i] == NONE ? NONE : at[partner[i]]};
+    w.code = word_code(s, w.start, w.end, t.kind);
+    words[at[i]] = w;
+    if (t.kind == T_END) starts[file[i] + 1] = at[i] + 1;
+}
+
+extern "C" __global__ void i_next(const Word* words, u32 n, u32* next) {
+    const u32 i = self();
+    if (i >= n) return;
+    Item it;
+    next[i] = Outline{words, n}.item(i, it);
+}
+extern "C" __global__ void i_real(const Word* words, u32 n, u32* start) {
+    const u32 i = self();
+    if (i >= n || !start[i]) return;
+    Item it;
+    Outline{words, n}.item(i, it);
+    if (it.kind == I_NONE) start[i] = 0;
+}
+extern "C" __global__ void i_items(const Word* words, u32 n, const u32* list, u32 items, Item* out) {
+    const u32 k = self();
+    if (k < items) Outline{words, n}.item(list[k], out[k]);
 }

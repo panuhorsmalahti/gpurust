@@ -328,7 +328,7 @@ impl Gpu {
         })
     }
 
-    /// Replaces `n` values by the sums of those before each. Stores the total at `sum`.
+    /// Replaces `n` values by the sums of those before each. Stores the total of all `n` at `sum`.
     pub fn scan(&self, v: DevPtr, n: usize, sum: DevPtr) -> R<()> {
         let blocks = n.div_ceil(256);
         let t = self.alloc(blocks * 4)?;

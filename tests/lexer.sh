@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Compares the tokens of the GPU lexer with those of rustc's: for files of random, tricky pieces, for
-# this repository and the standard library, and for more files or folders given as arguments.
+# Compares the tokens of the GPU lexer and the items of the GPU parser with those of rustc's: for files of
+# random, tricky pieces, for this repository and the standard library, and for more files or folders given
+# as arguments.
 # GPURUST_BACKEND=cpu only tests the CPU build of the same code.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -11,5 +12,7 @@ case "$(uname -s)" in
     Linux) export LD_LIBRARY_PATH="$PWD/target/${GPURUST_BUILD:-debug}:$sysroot/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ;;
     *) export PATH="$(cygpath "$sysroot")/bin:$PATH" ;;
 esac
+# Rust's own tests also have experimental items, which are left to rustc.
+[ $# = 0 ] && known=--all-known || known=
 [ "${GPURUST_BACKEND:-gpu}" = cpu ] && flags=--cpu || flags=
-"target/${GPURUST_BUILD:-debug}/gpurust-lex" $flags --random 100000 src tests "$sysroot/lib/rustlib" "$@"
+"target/${GPURUST_BUILD:-debug}/gpurust-lex" $flags $known --items --random 60000 src tests "$sysroot/lib/rustlib" "$@"

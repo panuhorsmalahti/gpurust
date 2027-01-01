@@ -1,10 +1,11 @@
-//! `gpurust-lex [--cpu] [--random <files>] <files and folders>`: splits all Rust files into tokens,
+//! `gpurust-lex [--cpu] [--items] [--all-known] [--random <files>] <files and folders>`: splits all Rust files into tokens,
 //! compares them with those of rustc's lexer, matches brackets, and prints how long both took. Random files consist of
-//! pieces that are hard to tell apart.
+//! pieces that are hard to tell apart. With `--items`, it also compares the items with those of
+//! rustc's parser. With `--all-known`, it fails if rustc accepts a file with items that are unknown here.
 #![feature(rustc_private)]
 // The library and this program must share one copy of the compiler.
 extern crate rustc_driver;
-use rustc_codegen_gpu::lexer::*;
+use rustc_codegen_gpu::{lexer::*, lexer_check::*};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -26,11 +27,25 @@ const PIECES: &[&str] = &[
     "ä", "é'", "'é'", "ß1", "文字", "\u{301}", "😀", "x😀", "'😀", "'😀'", "1😀", "❤", "©", "\u{a0}", "\u{85}", "\u{200e}", "\u{2028}", "\u{2029}", "\u{200f}", "\u{feff}", "𝒳", "·", "ª", "\u{10ffff}", "\u{1f1e6}", "\u{200d}",
 ];
 
+/// Parts of items, some of them wrong in most places
+const ITEMS: &[&str] = &[
+    "fn f() {}", "fn g<const N: usize = { 1 }>() -> A<{ N }> where B: C<D = E> { let x = 1 < 2; }", "fn h();", "fn k<F: Fn(u8) -> A<{ 1 }>>(f: F) -> u8 {}", "impl<F: Fn() -> A<{ 1 }>> B for F {", "pub ", "pub(crate) ", "pub(in a::b) ", "const ", "async ",
+    "unsafe ", "extern ", "\"C\" ", "safe ", "default ", "final ", "static X: u8 = 1;", "static mut Y: [u8; { 2 }] = [1; 2];", "const _: () = { fn f() {} };", "const Z: bool = 1 > 2;",
+    "const { }", "struct S;", "struct S(u8);", "struct S<T = { 1 }> where T: U { a: u8 }", "union U { a: u8 }", "union!{}", "union::a!();", "enum E { A, B(u8), C {} }", "trait T { fn f(); type A; const B: u8 = 1; }",
+    "auto trait T {}", "trait T = A + B;", "trait T: A<{ 1 }> {", "impl T {", "impl<T> A<{ 1 }> for B<T> where C: D {", "impl(crate) trait T {", "impl !A for B {}", "mod m {", "mod m;", "extern \"C\" {", "extern {",
+    "extern crate a;", "extern crate a as b;", "use a::{b, c::*};", "use a;", "type A = B;", "type A<T>: C where D: E = F;", "macro m($a:tt) { $a }", "macro m { () => {} }", "macro_rules! m { () => {} }", "macro_rules! m(() => {});",
+    "m! { a }", "m!(a);", "m![a];", "::a::b::c! {}", "crate::m!();", "#[a]", "#[a(b = \"}\")]", "#![a]", "/// a\n", "//! a\n", "// a\n", "/** a */", "}", "}", "}", "}", "}", "{", "(", ")", "[", "]", ";", "<", ">", "->", "=>", "::", "=", "!", "r#fn ", "a ", "self ",
+];
+
 fn random(count: usize) -> Vec<(PathBuf, String)> {
     let mut x = 0x2545_f491_4f6c_dd1du64;
     let mut next = |n: usize| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x >> 20) as usize % n };
     (0..count).map(|i| {
         let mut s = String::new();
+        if i % 3 == 0 {
+            for _ in 0..next(40) { s += ITEMS[next(ITEMS.len())]; if next(3) == 0 { s.push(' ') } }
+            return (format!("random file {i}").into(), s);
+        }
         // Most files use only some of the pieces, which makes rare combinations likely.
         let some: Vec<&str> = (0..3 + next(20)).map(|_| PIECES[next(PIECES.len())]).collect();
         for _ in 0..next(if i % 50 == 0 { 3000 } else { 60 }) {
@@ -45,11 +60,13 @@ fn random(count: usize) -> Vec<(PathBuf, String)> {
 }
 
 fn main() {
-    let (mut list, mut cpu, mut made) = (vec![], false, vec![]);
+    let (mut list, mut cpu, mut outline, mut all_known, mut made) = (vec![], false, false, false, vec![]);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match &a[..] {
             "--cpu" => cpu = true,
+            "--items" => outline = true,
+            "--all-known" => all_known = true,
             "--random" => made = random(args.next().and_then(|n| n.parse().ok()).expect("number of files")),
             _ => find(Path::new(&a), &mut list),
         }
@@ -57,10 +74,14 @@ fn main() {
     // rustc refuses other files before it gets to tokens.
     let mut files: Vec<(PathBuf, String)> = list.into_iter().filter_map(|p| { let s = std::fs::read_to_string(&p).ok()?; Some((p, s)) }).collect();
     files.extend(made);
+    // rustc does that before it parses a file.
+    if outline { for f in &mut files { f.1 = f.1.trim_start_matches('\u{feff}').replace("\r\n", "\n") } }
     let tables = Tables::new();
-    let gpu = (!cpu).then(|| GpuLexer::new(Tables::new()).unwrap_or_else(|e| { eprintln!("gpurust-lex: {e}"); std::process::exit(1) }));
-    let (mut bytes, mut tokens, mut bad, mut unmatched) = (0, 0, 0, 0);
+    let fail = |e| -> ! { eprintln!("gpurust-lex: {e}"); std::process::exit(1) };
+    let gpu = (!cpu).then(|| GpuLexer::new(Tables::new()).unwrap_or_else(|e| fail(e)));
+    let (mut bytes, mut tokens, mut bad, mut unmatched, mut items, mut compared, mut unknown) = (0, 0, 0, 0, 0, 0, 0);
     let mut times = [0.0; 3];
+    fn timed<T>(sum: &mut f64, f: impl FnOnce() -> T) -> T { let t = Instant::now(); let r = f(); *sum += t.elapsed().as_secs_f64(); r }
     let mut rest = &files[..];
     while !rest.is_empty() {
         // As much as surely fits into the memory of the GPU
@@ -69,33 +90,65 @@ fn main() {
         let (now, later) = rest.split_at(n);
         rest = later;
         let texts: Vec<&str> = now.iter().map(|f| &f.1[..]).collect();
-        let time = |k: usize, times: &mut [f64; 3], f: &dyn Fn() -> (Vec<Token>, Option<Brackets>)| { let t = Instant::now(); let r = f(); times[k] += t.elapsed().as_secs_f64(); r };
-        let right = time(0, &mut times, &|| (lex_rustc(&texts), None)).0;
-        let brackets = brackets_cpu(&right, now.len());
-        unmatched += brackets.bad.iter().filter(|b| **b != 0).count();
-        let mut all = vec![("CPU", time(1, &mut times, &|| (lex_cpu(&Text::new(&texts), &tables), None)))];
-        if let Some(g) = &gpu {
-            g.lex(&Text::new(&texts[..1])).ok();
-            all.push(("GPU", time(2, &mut times, &|| g.lex(&Text::new(&texts)).map(|(t, b)| (t, Some(b))).unwrap_or_else(|e| { eprintln!("gpurust-lex: {e}"); std::process::exit(1) }))));
-        }
-        for (name, (tokens, found)) in &all {
-            if *tokens == right && let Some(b) = found && *b != brackets {
-                bad += 1;
-                println!("{name}: different brackets, first at token {:?}, bad files {}", b.partner.iter().zip(&brackets.partner).position(|(x, y)| x != y), b.bad == brackets.bad);
-            }
-            if *tokens == right { continue }
+        let right = timed(&mut times[0], || lex_rustc(&texts));
+        let cpu = timed(&mut times[1], || {
+            let text = Text::new(&texts);
+            let tokens = lex_cpu(&text, &tables);
+            let brackets = brackets_cpu(&tokens, texts.len());
+            let (words, items) = items_cpu(&text, &tokens, &brackets);
+            Parsed { tokens, brackets, words, items }
+        });
+        if cpu.tokens != right {
             bad += 1;
-            let i = (0..).find(|i| tokens.get(*i) != right.get(*i)).unwrap();
+            let i = (0..).find(|i| cpu.tokens.get(*i) != right.get(*i)).unwrap();
             let file = right[..i.min(right.len())].iter().filter(|t| t.kind == END).count();
             let start = right[..i.min(right.len())].iter().rev().find(|t| t.kind == END).map_or(0, |t| t.start + 1);
-            println!("{name}: different token in {}: {:x?} instead of {:x?}, at {}", now.get(file).map_or("?".into(), |f| f.0.display().to_string()), tokens.get(i), right.get(i),
+            println!("different token in {}: {:x?} instead of {:x?}, at {}", now.get(file).map_or("?".into(), |f| f.0.display().to_string()), cpu.tokens.get(i), right.get(i),
                 right.get(i).map_or(0, |t| t.start - start));
+        }
+        if let Some(g) = &gpu {
+            g.parse(&Text::new(&texts[..1])).ok();
+            let gpu = timed(&mut times[2], || g.parse(&Text::new(&texts))).unwrap_or_else(|e| fail(e));
+            for (what, same) in [("tokens", gpu.tokens == cpu.tokens), ("brackets", gpu.brackets == cpu.brackets), ("words", gpu.words == cpu.words), ("items", gpu.items == cpu.items)] {
+                if !same { bad += 1; println!("different {what} on the GPU") }
+            }
+        }
+        if outline {
+            // rustc's parser is recursive.
+            let parts: Vec<&[&str]> = texts.chunks(texts.len().div_ceil(8)).collect();
+            let theirs: Vec<Option<Outline>> = std::thread::scope(|s| {
+                let all: Vec<_> = parts.iter().map(|p| std::thread::Builder::new().stack_size(256 << 20).spawn_scoped(s, || items_rustc(p)).unwrap()).collect();
+                all.into_iter().flat_map(|t| t.join().unwrap()).collect()
+            });
+            let text = Text::new(&texts);
+            let mut next = cpu.items.iter().peekable();
+            for (k, theirs) in theirs.into_iter().enumerate() {
+                let (from, to) = (text.starts[k], text.starts.get(k + 1).copied().unwrap_or(u32::MAX));
+                let mut ours: Outline = vec![];
+                while let Some(i) = next.next_if(|i| cpu.words[i.start as usize].start < to) {
+                    let word = |w: u32| cpu.words[w as usize];
+                    let name = if i.name == u32::MAX { "" } else { let w = word(i.name); std::str::from_utf8(&text.bytes[w.start as usize..w.end as usize]).unwrap() };
+                    ours.push((i.kind, name.trim_start_matches("r#").into(), word(i.start).start - from, word(i.last).end - from));
+                }
+                let Some(theirs) = theirs else { continue };
+                // These stay with rustc.
+                if ours.iter().any(|i| i.0 == 1) { unknown += 1; if all_known { bad += 1; println!("unknown item in {}", now[k].0.display()) } continue }
+                compared += 1;
+                if ours != theirs {
+                    bad += 1;
+                    let i = (0..).find(|i| ours.get(*i) != theirs.get(*i)).unwrap();
+                    if bad < 20 { println!("different item in {}: {:?} instead of {:?}", now[k].0.display(), ours.get(i), theirs.get(i)) }
+                }
+            }
         }
         bytes += size;
         tokens += right.len();
+        items += cpu.items.len();
+        unmatched += cpu.brackets.bad.iter().filter(|b| **b != 0).count();
     }
     let speed = |t: f64| if t > 0.0 { format!("{:.0} ms ({:.0} MB/s)", t * 1e3, bytes as f64 / 1e6 / t) } else { "-".into() };
-    println!("{} files, {:.1} MB, {tokens} tokens, {unmatched} files with unmatched brackets: {}", files.len(), bytes as f64 / 1e6, if bad == 0 { "the same as rustc's" } else { "DIFFERENT" });
+    println!("{} files, {:.1} MB, {tokens} tokens, {items} items, {unmatched} files with unmatched brackets: {}", files.len(), bytes as f64 / 1e6, if bad == 0 { "the same as rustc's" } else { "DIFFERENT" });
+    if outline { println!("items compared with rustc's in {compared} files; {unknown} files have items that only rustc knows") }
     println!("rustc_lexer {}, CPU {}, GPU {}", speed(times[0]), speed(times[1]), speed(times[2]));
     std::process::exit((bad > 0) as i32);
 }

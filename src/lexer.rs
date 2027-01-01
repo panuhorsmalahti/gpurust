@@ -5,14 +5,17 @@ use crate::cuda::{DevPtr, Gpu, Program, R, SCAN};
 static LEXER: Program = Program {
     name: "lexer",
     source: include_str!("../kernels/lexer.cu"),
-    headers: &[("lexer.h", include_str!("../kernels/lexer.h")), SCAN],
+    headers: &[("lexer.h", include_str!("../kernels/lexer.h")), ("items.h", include_str!("../kernels/items.h")), SCAN],
     kernels: &["l_masks", "l_next", "l_ends", "l_exits", "l_files", "l_roots", "l_places", "l_follow", "l_entries", "l_starts", "l_list", "l_tokens",
-        "b_steps", "b_smallest", "b_partners", "b_closing", "k_scan_reduce", "k_scan_totals", "k_scan_apply"],
+        "b_steps", "b_smallest", "b_partners", "b_closing",
+        "i_keep", "i_words", "i_next", "i_real", "i_items", "k_scan_reduce", "k_scan_totals", "k_scan_apply"],
 };
 
 unsafe extern "C" {
     fn cpu_lex(s: *const u8, n: u32, page: *const u16, flags: *const u8, out: *mut Token) -> u32;
     fn cpu_brackets(tokens: *const Token, n: u32, partner: *mut u32, bad: *mut u32);
+    fn cpu_words(s: *const u8, tokens: *const Token, partner: *const u32, n: u32, words: *mut Word) -> u32;
+    fn cpu_items(words: *const Word, n: u32, items: *mut Item) -> u32;
 }
 
 /// Same as in `lexer.h`, which also lists the kinds.
@@ -23,6 +26,17 @@ pub struct Token { pub start: u32, pub kind: u32, pub suffix: u32 }
 /// For every token the other bracket, or `u32::MAX`. `bad` is not 0 for files with brackets that do not match.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Brackets { pub partner: Vec<u32>, pub bad: Vec<u32> }
+
+/// The next two are the same as in `items.h`.
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
+pub struct Word { pub start: u32, pub end: u32, pub code: u32, pub partner: u32 }
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
+pub struct Item { pub kind: u32, pub start: u32, pub last: u32, pub name: u32, pub body: u32 }
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Parsed { pub tokens: Vec<Token>, pub brackets: Brackets, pub words: Vec<Word>, pub items: Vec<Item> }
 
 const END_BYTE: u8 = 0xFF;
 pub const END: u32 = 255;
@@ -46,7 +60,7 @@ impl Tables {
 }
 
 /// Files one after the other, each with an end, and where they start.
-pub struct Text { bytes: Vec<u8>, starts: Vec<u32> }
+pub struct Text { pub bytes: Vec<u8>, pub starts: Vec<u32> }
 
 impl Text {
     /// The text must be valid UTF-8, without a shebang or frontmatter.
@@ -78,18 +92,58 @@ pub fn brackets_cpu(tokens: &[Token], files: usize) -> Brackets {
     b
 }
 
+pub fn items_cpu(text: &Text, tokens: &[Token], brackets: &Brackets) -> (Vec<Word>, Vec<Item>) {
+    let mut words = Vec::with_capacity(tokens.len());
+    unsafe {
+        let n = cpu_words(text.bytes.as_ptr(), tokens.as_ptr(), brackets.partner.as_ptr(), tokens.len() as u32, words.as_mut_ptr());
+        words.set_len(n as usize);
+        let mut items = Vec::with_capacity(words.len());
+        let n = cpu_items(words.as_ptr(), n, items.as_mut_ptr());
+        items.set_len(n as usize);
+        (words, items)
+    }
+}
+
 pub struct GpuLexer { gpu: Gpu, tables: Tables }
 
 impl GpuLexer {
     pub fn new(tables: Tables) -> R<GpuLexer> { Ok(GpuLexer { gpu: Gpu::new(&LEXER)?, tables }) }
 
-    /// Same as `lex_cpu` and `brackets_cpu`.
-    pub fn lex(&self, text: &Text) -> R<(Vec<Token>, Brackets)> {
+    /// Every one of `n` places has a later one in `next`, up to `n`. Gives the places on the ways from `starts`,
+    /// except for those that `only` removes.
+    fn chain(&self, next: DevPtr, n: usize, starts: DevPtr, files: usize, longest: usize, only: impl FnOnce(DevPtr) -> R<()>) -> R<(DevPtr, usize)> {
+        let g = &self.gpu;
+        let len = n as u64;
+        let (exit, at, sum) = (g.alloc(4 * n)?, g.zeros(n + 1)?, g.alloc(4)?);
+        g.run("l_exits", n, &[next, len, exit, at])?;
+        g.run("l_files", files, &[starts, files as u64, at])?;
+        g.scan(at, n + 1, sum)?;
+        let places = g.download::<u32>(sum, 1)?[0] as usize;
+        let (place, mut to, mut further, real) = (g.alloc(4 * places)?, g.alloc(4 * places)?, g.alloc(4 * places)?, g.zeros(places)?);
+        g.run("l_places", n + 1, &[at, exit, len, place, to])?;
+        g.run("l_roots", files, &[starts, files as u64, at, real])?;
+        for _ in 0..(longest / 256 + 2).ilog2() + 1 {
+            g.run("l_follow", places, &[to, places as u64, real, further])?;
+            (to, further) = (further, to);
+        }
+        let start = g.zeros(n + 1)?;
+        g.run("l_entries", places, &[place, real, places as u64, len, start])?;
+        g.run("l_starts", n, &[next, len, start])?;
+        only(start)?;
+        g.scan(start, n + 1, sum)?;
+        let found = g.download::<u32>(sum, 1)?[0] as usize;
+        let list = g.alloc(4 * found)?;
+        g.run("l_list", n, &[start, len, list])?;
+        Ok((list, found))
+    }
+
+    /// Same as the functions for the CPU.
+    pub fn parse(&self, text: &Text) -> R<Parsed> {
         let g = &self.gpu;
         g.start()?;
         let n = text.bytes.len();
-        if n == 0 { return Ok((vec![], Brackets { partner: vec![], bad: vec![] })) }
-        let (len, files) = (n as u64, text.starts.len() as u64);
+        if n == 0 { return Ok(Parsed { tokens: vec![], brackets: Brackets { partner: vec![], bad: vec![] }, words: vec![], items: vec![] }) }
+        let len = n as u64;
         let put = |bytes: &[u8]| -> R<DevPtr> { let p = g.alloc(bytes.len())?; g.upload(p, bytes)?; Ok(p) };
         let (s, flags) = (g.alloc(n.next_multiple_of(64))?, put(&self.tables.flags)?);
         g.upload(s, &text.bytes)?;
@@ -98,7 +152,7 @@ impl GpuLexer {
         g.upload(starts, &text.starts)?;
         let sum = g.alloc(4)?;
 
-        let (next, exit, at) = (g.alloc(4 * n)?, g.alloc(4 * n)?, g.zeros(n + 1)?);
+        let next = g.alloc(4 * n)?;
         let groups = n.div_ceil(64);
         let all = 6 * groups;
         let (mask, has, skip) = (g.alloc(8 * all)?, g.zeros(all + 1)?, g.alloc(4 * all)?);
@@ -110,30 +164,14 @@ impl GpuLexer {
         g.run("l_next", all, &[has, list, all as u64, found, skip])?;
 
         g.run("l_ends", n, &[s, len, page, flags, next, mask, skip, groups as u64])?;
-        g.run("l_exits", n, &[next, len, exit, at])?;
-        g.run("l_files", text.starts.len(), &[starts, files, at])?;
-        g.scan(at, n + 1, sum)?;
-        let places = g.download::<u32>(sum, 1)?[0] as usize;
-        let (place, mut to, mut further, real) = (g.alloc(4 * places)?, g.alloc(4 * places)?, g.alloc(4 * places)?, g.zeros(places)?);
-        g.run("l_places", n + 1, &[at, exit, len, place, to])?;
-        g.run("l_roots", text.starts.len(), &[starts, files, at, real])?;
         // No file has more blocks between its start and its end.
-        let longest = text.starts.windows(2).map(|w| w[1] - w[0]).chain([n as u32 - text.starts.last().unwrap()]).max().unwrap();
-        for _ in 0..(longest / 256 + 2).ilog2() + 1 {
-            g.run("l_follow", places, &[to, places as u64, real, further])?;
-            (to, further) = (further, to);
-        }
-        let start = g.zeros(n + 1)?;
-        g.run("l_entries", places, &[place, real, places as u64, len, start])?;
-        g.run("l_starts", n, &[next, len, start])?;
-        g.scan(start, n + 1, sum)?;
-        let tokens = g.download::<u32>(sum, 1)?[0] as usize;
-        let (list, out) = (g.alloc(4 * tokens)?, g.alloc(size_of::<Token>() * tokens)?);
-        g.run("l_list", n, &[start, len, list])?;
+        let longest = text.starts.windows(2).map(|w| w[1] - w[0]).chain([n as u32 - text.starts.last().unwrap()]).max().unwrap() as usize;
+        let (list, tokens) = self.chain(next, n, starts, text.starts.len(), longest, |_| Ok(()))?;
+        let out = g.alloc(size_of::<Token>() * tokens)?;
         g.run("l_tokens", tokens, &[s, page, flags, list, tokens as u64, out, mask, skip, groups as u64])?;
 
         // Brackets
-        let (depth, file) = (g.alloc(4 * (tokens + 1))?, g.alloc(4 * (tokens + 1))?);
+        let (depth, file) = (g.zeros(tokens + 1)?, g.zeros(tokens + 1)?);
         let (partner, bad) = (g.alloc(4 * tokens)?, g.zeros(text.starts.len())?);
         g.fill(partner, u32::MAX, tokens)?;
         g.run("b_steps", tokens, &[out, tokens as u64, depth, file])?;
@@ -151,61 +189,24 @@ impl GpuLexer {
         g.upload(levels, &level)?;
         g.run("b_partners", tokens, &[out, depth, file, tokens as u64, levels, tree, level.len() as u64 - 1, partner, bad])?;
         g.run("b_closing", tokens, &[out, file, partner, tokens as u64, bad])?;
-        Ok((g.download(out, tokens)?, Brackets { partner: g.download(partner, tokens)?, bad: g.download(bad, text.starts.len())? }))
-    }
-}
 
-/// How rustc's own lexer describes the same token.
-fn rustc_kind(t: &rustc_lexer::Token, text: &str) -> (u32, u32) {
-    use rustc_lexer::{DocStyle, LiteralKind as L, TokenKind as T};
-    let doc = |d: Option<DocStyle>| match d { None => 0, Some(DocStyle::Outer) => 1 << 8, Some(DocStyle::Inner) => 2 << 8 };
-    let done = |x: bool| (x as u32) << 10;
-    let raw = |n: Option<u8>| n.map_or(0, |n| 1 << 10 | (n as u32) << 16);
-    (match t.kind {
-        T::LineComment { doc_style } => doc(doc_style),
-        T::BlockComment { doc_style, terminated } => 1 | doc(doc_style) | done(terminated),
-        T::Whitespace => 2,
-        T::Ident => 3,
-        T::InvalidIdent => 4,
-        T::RawIdent => 5,
-        T::ForcedKeywordIdent => 6,
-        T::UnknownPrefix => 7,
-        T::UnknownPrefixLifetime => 8,
-        T::RawLifetime => 9,
-        T::GuardedStrPrefix => 10,
-        T::Lifetime { starts_with_number } => 11 | done(starts_with_number),
-        T::Unknown => 12,
-        T::Literal { kind, suffix_start } => return (match kind {
-            L::Int { base, empty_int } => 13 | (base as u32) << 16 | done(empty_int),
-            L::Float { base, empty_exponent } => 14 | (base as u32) << 16 | done(empty_exponent),
-            L::Char { terminated } => 15 | done(terminated),
-            L::Byte { terminated } => 16 | done(terminated),
-            L::Str { terminated } => 17 | done(terminated),
-            L::ByteStr { terminated } => 18 | done(terminated),
-            L::CStr { terminated } => 19 | done(terminated),
-            L::RawStr { n_hashes } => 20 | raw(n_hashes),
-            L::RawByteStr { n_hashes } => 21 | raw(n_hashes),
-            L::RawCStr { n_hashes } => 22 | raw(n_hashes),
-        }, suffix_start),
-        T::Frontmatter { .. } | T::Eof => u32::MAX,
-        // The others are one symbol.
-        _ => text.as_bytes()[0] as u32,
-    }, 0)
-}
-
-/// The tokens of `lex_cpu` from rustc's own lexer
-pub fn lex_rustc(files: &[&str]) -> Vec<Token> {
-    let (mut out, mut at) = (vec![], 0u32);
-    for f in files {
-        let mut here = 0usize;
-        for t in rustc_lexer::tokenize(f, rustc_lexer::FrontmatterAllowed::No) {
-            let (kind, suffix) = rustc_kind(&t, &f[here..]);
-            out.push(Token { start: at + here as u32, kind, suffix });
-            here += t.len as usize;
-        }
-        at += f.len() as u32;
-        out.push(Token { start: at, kind: END, suffix: 0 });
-        at += 1;
+        // Items
+        let keep = g.zeros(tokens + 1)?;
+        g.run("i_keep", tokens, &[out, tokens as u64, keep])?;
+        g.scan(keep, tokens + 1, sum)?;
+        let words = g.download::<u32>(sum, 1)?[0] as usize;
+        let (word, first) = (g.alloc(size_of::<Word>() * words)?, g.zeros(text.starts.len() + 1)?);
+        g.run("i_words", tokens, &[s, out, partner, keep, file, tokens as u64, word, first])?;
+        let next = g.alloc(4 * words)?;
+        g.run("i_next", words, &[word, words as u64, next])?;
+        let (list, items) = self.chain(next, words, first, text.starts.len(), longest.min(words), |start| g.run("i_real", words, &[word, words as u64, start]))?;
+        let item = g.alloc(size_of::<Item>() * items)?;
+        g.run("i_items", items, &[word, words as u64, list, items as u64, item])?;
+        Ok(Parsed {
+            tokens: g.download(out, tokens)?,
+            brackets: Brackets { partner: g.download(partner, tokens)?, bad: g.download(bad, text.starts.len())? },
+            words: g.download(word, words)?,
+            items: g.download(item, items)?,
+        })
     }
-    out
 }
