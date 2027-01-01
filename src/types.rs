@@ -1,0 +1,377 @@
+//! Collects what debuggers need to know about types. The result does not depend on the format of the
+//! debug info. Names and structure follow those of rustc's other backends, because debugger scripts
+//! for Rust rely on them.
+use rustc_abi::{FieldIdx, TagEncoding, VariantIdx, Variants};
+use rustc_codegen_ssa::debuginfo::type_names::{compute_debuginfo_type_name, push_item_name};
+use rustc_codegen_ssa::debuginfo::{tag_base_type, wants_c_like_enum_debuginfo};
+use rustc_data_structures::fx::FxHashMap;
+use rustc_hir::def::CtorKind;
+use rustc_hir::def_id::DefId;
+use rustc_middle::ty::layout::{LayoutOf, TyAndLayout};
+use rustc_middle::ty::{self, CoroutineArgs, CoroutineArgsExt, FloatTy, GenericArgs, IntTy, Ty, TyCtxt, TypeVisitableExt, UintTy, Unnormalized, Visibility};
+
+use crate::lower::ModCx;
+
+/// What contains a type or a function.
+#[derive(Copy, Clone, Default, Debug, PartialEq)]
+pub enum Scope {
+    #[default]
+    None,
+    Namespace(u32),
+    Type(u32),
+}
+
+#[derive(Default, Debug)]
+pub struct Type {
+    pub name: String,
+    pub scope: Scope,
+    pub access: Access,
+    pub size: u64,
+    pub align: u64,
+    pub kind: Kind,
+    /// Types that a generic type was made with.
+    pub params: Vec<(String, u32)>,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum Basic {
+    Bool,
+    Char,
+    /// One byte, which debuggers need to be told about.
+    SignedByte,
+    Signed,
+    Unsigned,
+    Float,
+}
+
+#[derive(Default, Debug)]
+pub enum Kind {
+    /// Still to be described.
+    #[default]
+    Unknown,
+    Basic(Basic),
+    Alias(u32),
+    /// None for `c_void`.
+    Pointer(Option<u32>),
+    /// Without a number of elements for slices.
+    Array(u32, Option<u64>),
+    /// What is returned, if anything, and the arguments.
+    Function(Option<u32>, Vec<u32>),
+    Struct(Vec<Member>),
+    Union(Vec<Member>),
+    /// Type of the numbers, their names and values.
+    Enum(u32, Vec<(String, u128)>),
+    /// The tag if there is one, and the variants.
+    Variants(Option<Member>, Vec<Variant>),
+}
+
+#[derive(Debug)]
+pub struct Member {
+    pub name: String,
+    pub offset: u64,
+    pub ty: u32,
+    pub access: Access,
+}
+
+#[derive(Copy, Clone, Default, Debug, PartialEq)]
+pub enum Access {
+    #[default]
+    Unknown,
+    Public,
+    Protected,
+    Private,
+}
+
+#[derive(Debug)]
+pub struct Variant {
+    pub name: String,
+    /// The tag of this variant. None if it has every value that no other one has.
+    pub tag: Option<u128>,
+    /// A struct with the fields.
+    pub ty: u32,
+}
+
+#[derive(Default)]
+pub struct Types {
+    pub list: Vec<Type>,
+    /// Parent and name.
+    pub namespaces: Vec<(Option<u32>, String)>,
+    namespace_ids: FxHashMap<DefId, u32>,
+}
+
+impl Types {
+    fn add(&mut self, t: Type) -> u32 {
+        self.list.push(t);
+        self.list.len() as u32 - 1
+    }
+
+    /// The namespace that `def` is, usually a module.
+    pub fn namespace(&mut self, tcx: TyCtxt<'_>, def: DefId) -> u32 {
+        if let Some(&n) = self.namespace_ids.get(&def) {
+            return n;
+        }
+        let parent = tcx.opt_parent(def).map(|p| self.namespace(tcx, p));
+        let mut name = String::new();
+        push_item_name(tcx, def, false, &mut name);
+        self.namespaces.push((parent, name));
+        let n = self.namespaces.len() as u32 - 1;
+        self.namespace_ids.insert(def, n);
+        n
+    }
+}
+
+fn env<'tcx>() -> ty::TypingEnv<'tcx> {
+    ty::TypingEnv::fully_monomorphized()
+}
+
+fn access(tcx: TyCtxt<'_>, item: DefId, ty: DefId) -> Access {
+    match tcx.visibility(item) {
+        Visibility::Public => Access::Public,
+        Visibility::Restricted(m) if m.to_def_id() == tcx.parent(ty) => Access::Private,
+        Visibility::Restricted(_) => Access::Protected,
+    }
+}
+
+fn param_names(tcx: TyCtxt<'_>, def: DefId) -> Vec<String> {
+    let g = tcx.generics_of(def);
+    let mut names = g.parent.map_or(vec![], |p| param_names(tcx, p));
+    names.extend(g.own_params.iter().map(|p| p.name.to_string()));
+    names
+}
+
+/// The tag that stands for a variant, if it is a single value.
+fn tag_of<'tcx>(cx: &ModCx<'tcx>, l: TyAndLayout<'tcx>, v: VariantIdx) -> Option<u128> {
+    match &l.variants {
+        Variants::Single { .. } | Variants::Empty => None,
+        Variants::Multiple { tag_encoding: TagEncoding::Direct, .. } => Some(l.ty.discriminant_for_variant(cx.tcx, v).unwrap().val),
+        Variants::Multiple { tag_encoding: TagEncoding::Niche { niche_variants, niche_start, untagged_variant }, tag, .. } => {
+            let value = (v.as_u32() as u128).wrapping_sub(niche_variants.start.as_u32() as u128).wrapping_add(*niche_start);
+            (v != *untagged_variant).then(|| tag.size(cx).truncate(value))
+        }
+    }
+}
+
+impl<'tcx> ModCx<'tcx> {
+    fn types(&mut self) -> &mut Types {
+        &mut self.m.debug.as_mut().unwrap().types
+    }
+
+    /// The number of a type. It is described later, by `describe_types`.
+    pub fn type_id(&mut self, t: Ty<'tcx>) -> u32 {
+        if let ty::Pat(base, _) = t.kind() {
+            return self.type_id(base);
+        }
+        if let Some(&id) = self.type_ids.get(&t) {
+            return id;
+        }
+        let id = self.types().add(Type::default());
+        self.type_ids.insert(t, id);
+        self.type_todo.push((t, id));
+        id
+    }
+
+    pub fn describe_types(&mut self) {
+        while let Some((t, id)) = self.type_todo.pop() {
+            let d = self.describe(t, id);
+            self.types().list[id as usize] = d;
+        }
+    }
+
+    /// Names and types of what an item was made with.
+    pub fn type_params(&mut self, def: DefId, args: GenericArgs<'tcx>) -> Vec<(String, u32)> {
+        if args.types().next().is_none() {
+            return vec![];
+        }
+        let tcx = self.tcx;
+        std::iter::zip(args.iter(), param_names(tcx, def)).filter_map(|(a, name)| {
+            let t = tcx.normalize_erasing_regions(env(), Unnormalized::new_wip(a.as_type()?));
+            Some((name, self.type_id(t)))
+        }).collect()
+    }
+
+    fn member(&mut self, name: impl Into<String>, offset: u64, t: Ty<'tcx>) -> Member {
+        Member { name: name.into(), offset, ty: self.type_id(t), access: Access::Unknown }
+    }
+
+    fn describe(&mut self, t: Ty<'tcx>, id: u32) -> Type {
+        let tcx = self.tcx;
+        let l = self.layout_of(t);
+        let name = |qualified| compute_debuginfo_type_name(tcx, t, qualified);
+        let mut d = Type { size: l.size.bytes(), align: l.align.bytes(), ..Default::default() };
+        let space = |cx: &mut Self, def: DefId| Scope::Namespace(cx.types().namespace(tcx, tcx.parent(def)));
+        match t.kind() {
+            ty::Never => (d.name, d.kind) = ("!".into(), Kind::Basic(Basic::Unsigned)),
+            ty::Tuple(e) if e.is_empty() => (d.name, d.kind) = ("()".into(), Kind::Basic(Basic::Unsigned)),
+            ty::Bool => (d.name, d.kind) = ("bool".into(), Kind::Basic(Basic::Bool)),
+            ty::Char => (d.name, d.kind) = ("char".into(), Kind::Basic(Basic::Char)),
+            ty::Int(i) => {
+                d.name = i.name_str().into();
+                d.kind = match i {
+                    IntTy::Isize => Kind::Alias(self.type_id(tcx.types.i64)),
+                    IntTy::I8 => Kind::Basic(Basic::SignedByte),
+                    _ => Kind::Basic(Basic::Signed),
+                };
+            }
+            ty::Uint(i) => {
+                d.name = i.name_str().into();
+                d.kind = match i {
+                    UintTy::Usize => Kind::Alias(self.type_id(tcx.types.u64)),
+                    _ => Kind::Basic(Basic::Unsigned),
+                };
+            }
+            ty::Float(f) => {
+                let f: FloatTy = f;
+                (d.name, d.kind) = (f.name_str().into(), Kind::Basic(Basic::Float));
+            }
+            ty::Array(e, n) => d.kind = Kind::Array(self.type_id(e), n.try_to_target_usize(tcx)),
+            ty::Slice(e) => d.kind = Kind::Array(self.type_id(e), None),
+            ty::Str => d.kind = Kind::Array(self.type_id(tcx.types.u8), None),
+            ty::Dynamic(..) => (d.name, d.kind) = (name(true), Kind::Struct(vec![])),
+            ty::Foreign(def) => (d.name, d.scope, d.kind) = (name(false), space(self, def), Kind::Struct(vec![])),
+            ty::RawPtr(to, _) | ty::Ref(_, to, _) => self.pointer(&mut d, t, to),
+            ty::Adt(def, args) if def.is_box() && args.get(1).is_none_or(|a| self.layout_of(a.expect_ty()).is_1zst()) => {
+                self.pointer(&mut d, t, t.expect_boxed_ty())
+            }
+            ty::FnDef(..) | ty::FnPtr(..) => {
+                let sig = tcx.normalize_erasing_late_bound_regions(env(), t.fn_sig(tcx));
+                let ret = (!sig.output().is_unit()).then(|| self.type_id(sig.output()));
+                let args = sig.inputs().iter().map(|a| self.type_id(*a)).collect();
+                let f = self.types().add(Type { kind: Kind::Function(ret, args), ..Default::default() });
+                (d.name, d.kind) = (name(false), Kind::Pointer(Some(f)));
+            }
+            ty::Closure(def, _) | ty::CoroutineClosure(def, _) => {
+                (d.name, d.scope) = (name(false), space(self, def));
+                d.kind = Kind::Struct(self.captures(t, l));
+            }
+            ty::Coroutine(def, _) => {
+                (d.name, d.scope) = (name(false), space(self, def));
+                d.kind = self.coroutine(t, l, id);
+            }
+            ty::Tuple(e) => {
+                d.name = name(false);
+                d.kind = Kind::Struct(e.iter().enumerate().map(|(i, e)| self.member(format!("__{i}"), l.fields.offset(i).bytes(), e)).collect());
+            }
+            ty::UnsafeBinder(inner) => {
+                let inner = tcx.instantiate_bound_regions_with_erased((*inner).into());
+                (d.name, d.kind) = (name(true), Kind::Struct(vec![self.member("inner", 0, inner)]));
+            }
+            ty::Adt(def, args) => {
+                (d.name, d.scope) = (name(false), space(self, def.did()));
+                if !def.is_union() && !wants_c_like_enum_debuginfo(tcx, l) { d.access = access(tcx, def.did(), def.did()) }
+                if def.is_enum() {
+                    d.kind = if wants_c_like_enum_debuginfo(tcx, l) {
+                        let values = def.discriminants(tcx).map(|(v, x)| (def.variant(v).name.to_string(), x.val)).collect();
+                        Kind::Enum(self.type_id(tag_base_type(tcx, l)), values)
+                    } else {
+                        self.variants(l, id)
+                    };
+                } else {
+                    let v = def.non_enum_variant();
+                    let members = v.fields.iter_enumerated().map(|(i, f)| {
+                        let i = i.as_usize();
+                        let name = if v.ctor_kind() == Some(CtorKind::Fn) { format!("__{i}") } else { f.name.to_string() };
+                        let m = self.member(name, l.fields.offset(i).bytes(), l.field(&*self, i).ty);
+                        Member { access: if def.is_union() { Access::Unknown } else { access(tcx, f.did, def.did()) }, ..m }
+                    }).collect();
+                    d.kind = if def.is_union() { Kind::Union(members) } else { Kind::Struct(members) };
+                    d.params = self.type_params(def.did(), args);
+                }
+            }
+            _ => unreachable!("debug info for {t}"),
+        }
+        d
+    }
+
+    fn pointer(&mut self, d: &mut Type, t: Ty<'tcx>, to: Ty<'tcx>) {
+        let tcx = self.tcx;
+        d.name = compute_debuginfo_type_name(tcx, t, true);
+        let target = (!to.is_c_void(tcx)).then(|| match to.kind() {
+            ty::Slice(e) => self.type_id(e),
+            ty::Str => self.type_id(tcx.types.u8),
+            _ => self.type_id(to),
+        });
+        let tail = tcx.struct_tail_for_codegen(to, env());
+        let names = match tail.kind() {
+            ty::Str | ty::Slice(_) => ["data_ptr", "length"],
+            ty::Dynamic(..) => ["pointer", "vtable"],
+            _ => return d.kind = Kind::Pointer(target),
+        };
+        let thin = self.types().add(Type { size: 8, align: 8, kind: Kind::Pointer(target), ..Default::default() });
+        // A box is described as if it contained just the pointer.
+        let t = if t.is_box() { Ty::new_mut_ptr(tcx, to) } else { t };
+        let l = self.layout_of(t);
+        let pointer = Member { name: names[0].into(), offset: l.fields.offset(0).bytes(), ty: thin, access: Access::Unknown };
+        let extra = self.member(names[1], l.fields.offset(1).bytes(), l.field(&*self, 1).ty);
+        d.kind = Kind::Struct(vec![pointer, extra]);
+    }
+
+    /// Variables that closures and coroutines have captured.
+    fn captures(&mut self, t: Ty<'tcx>, l: TyAndLayout<'tcx>) -> Vec<Member> {
+        let (def, types) = match t.kind() {
+            ty::Coroutine(def, args) => (def, args.as_coroutine().upvar_tys()),
+            ty::Closure(def, args) => (def, args.as_closure().upvar_tys()),
+            ty::CoroutineClosure(def, args) => (def, args.as_coroutine_closure().upvar_tys()),
+            _ => unreachable!(),
+        };
+        let names = self.tcx.closure_saved_names_of_captured_variables(def);
+        types.iter().zip(names).enumerate().map(|(i, (t, name))| self.member(name.as_str(), l.fields.offset(i).bytes(), t)).collect()
+    }
+
+    fn tag(&mut self, l: TyAndLayout<'tcx>, name: &str) -> Option<Member> {
+        let Variants::Multiple { tag_field, .. } = &l.variants else { return None };
+        Some(self.member(name, l.fields.offset(tag_field.as_usize()).bytes(), tag_base_type(self.tcx, l)))
+    }
+
+    fn variants(&mut self, l: TyAndLayout<'tcx>, id: u32) -> Kind {
+        let ty::Adt(def, args) = l.ty.kind() else { unreachable!() };
+        let visible = access(self.tcx, def.did(), def.did());
+        let params = self.type_params(def.did(), args);
+        let variants = def.variants().iter_enumerated().map(|(i, v)| {
+            let vl = l.for_variant(self, i);
+            let members = (0..vl.fields.count()).map(|f| {
+                let name = if v.ctor_kind() == Some(CtorKind::Fn) { format!("__{f}") } else { v.fields[FieldIdx::from_usize(f)].name.to_string() };
+                let m = self.member(name, vl.fields.offset(f).bytes(), vl.field(&*self, f).ty);
+                Member { access: visible, ..m }
+            }).collect();
+            let ty = Type { name: v.name.to_string(), scope: Scope::Type(id), access: visible, size: l.size.bytes(), align: l.align.bytes(), kind: Kind::Struct(members), params: params.clone() };
+            Variant { name: v.name.to_string(), tag: tag_of(self, l, i), ty: self.types().add(ty) }
+        }).collect();
+        Kind::Variants(self.tag(l, ""), variants)
+    }
+
+    fn coroutine(&mut self, t: Ty<'tcx>, l: TyAndLayout<'tcx>, id: u32) -> Kind {
+        let tcx = self.tcx;
+        let ty::Coroutine(def, args) = t.kind() else { unreachable!() };
+        let states = tcx.coroutine_layout(def, args).unwrap();
+        let Variants::Multiple { variants, .. } = &l.variants else { unreachable!() };
+        let indices: Vec<_> = variants.indices().collect();
+        let variants = indices.into_iter().map(|i| {
+            let vl = l.for_variant(self, i);
+            let mut members: Vec<_> = (0..vl.fields.count()).map(|f| {
+                let saved = states.variant_fields[i][FieldIdx::from_usize(f)];
+                let name = states.field_tys[saved].debuginfo_name.map_or_else(|| format!("__{f}"), |n| n.to_string());
+                self.member(name, vl.fields.offset(f).bytes(), vl.field(&*self, f).ty)
+            }).collect();
+            members.extend(self.captures(t, l));
+            let name = CoroutineArgs::variant_name(i).into_owned();
+            let ty = Type { name, scope: Scope::Type(id), access: Access::Unknown, size: l.size.bytes(), align: l.align.bytes(), kind: Kind::Struct(members), params: vec![] };
+            Variant { name: i.as_usize().to_string(), tag: tag_of(self, l, i), ty: self.types().add(ty) }
+        }).collect();
+        Kind::Variants(self.tag(l, "__state"), variants)
+    }
+
+    /// Where debuggers find a function. Methods belong to their type.
+    pub fn function_scope(&mut self, i: ty::Instance<'tcx>) -> Scope {
+        let tcx = self.tcx;
+        if let Some(imp) = tcx.inherent_impl_of_assoc(i.def_id()) {
+            let this = tcx.instantiate_and_normalize_erasing_regions(i.args, env(), tcx.type_of(imp));
+            if let ty::Adt(def, _) = this.kind() && !def.is_box() {
+                return if this.has_param() { Scope::Namespace(self.types().namespace(tcx, def.did())) } else { Scope::Type(self.type_id(this)) };
+            }
+        }
+        match tcx.opt_parent(i.def_id()) {
+            Some(p) => Scope::Namespace(self.types().namespace(tcx, p)),
+            None => Scope::None,
+        }
+    }
+}

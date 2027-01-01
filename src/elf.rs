@@ -2,7 +2,7 @@
 use std::collections::BTreeMap;
 
 use crate::{gmir::*, module::*};
-use crate::{debug, eh};
+use crate::{debug, dwarf, eh};
 
 const PROGBITS: u32 = 1;
 const SYMTAB: u32 = 2;
@@ -23,6 +23,7 @@ const R_64: u64 = 1;
 const R_PC32: u64 = 2;
 const R_PLT32: u64 = 4;
 const R_32: u64 = 10;
+const R_DTPOFF64: u64 = 17;
 const R_GOTTPOFF: u64 = 22;
 const R_REX_GOTPCRELX: u64 = 42;
 
@@ -166,13 +167,20 @@ pub fn write(m: &Module, code: &Code) -> Vec<u8> {
     if m.debug.as_ref().is_some_and(|d| !d.lines.is_empty()) {
         let places: Vec<_> = text.iter().map(|t| debug::Place { section: t.0, offset: t.1 }).collect();
         let first = secs.len() as u32;
-        for t in debug::dwarf(m, code, &places) {
+        for t in dwarf::dwarf(m, code, &places) {
             let relocs = t.relocs.iter().map(|&(at, to)| match to {
-                debug::Target::Code(p) => (at as u64, SECTION | p.section, R_64, p.offset as i64),
-                debug::Target::Table(i, v) => (at as u64, SECTION | (first + i as u32), R_32, v as i64),
+                dwarf::Target::Code(p) => (at as u64, SECTION | p.section, R_64, p.offset as i64),
+                dwarf::Target::Symbol(s) => (at as u64, s, R_64, 0),
+                dwarf::Target::Offset(s) => (at as u64, s, R_DTPOFF64, 0),
+                dwarf::Target::Table(i, v) => (at as u64, SECTION | (first + i as u32), R_32, v as i64),
             });
-            secs.push(Section { name: t.name.into(), ty: PROGBITS, align: 1, relocs: relocs.collect(), bytes: t.bytes, ..Default::default() });
+            let (flags, entsize) = if t.name == ".debug_str" { (STRINGS, 1) } else { (0, 0) };
+            secs.push(Section { name: t.name.into(), ty: PROGBITS, flags, entsize, align: 1, relocs: relocs.collect(), bytes: t.bytes, ..Default::default() });
         }
+    }
+
+    if !m.gdb_scripts.is_empty() {
+        secs.push(Section { name: ".debug_gdb_scripts".into(), ty: PROGBITS, flags: STRINGS, entsize: 1, align: 1, bytes: m.gdb_scripts.clone(), ..Default::default() });
     }
 
     // Local symbols must come first in the table.

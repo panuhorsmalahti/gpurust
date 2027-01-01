@@ -29,6 +29,7 @@ mod coff;
 mod cuda;
 mod debug;
 mod driver;
+mod dwarf;
 mod eh;
 mod elf;
 mod gmir;
@@ -38,6 +39,7 @@ mod module;
 mod opt;
 mod server;
 mod timer;
+mod types;
 mod x86;
 
 use std::any::Any;

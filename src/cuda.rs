@@ -395,8 +395,10 @@ impl Gpu {
         let (bytes, all_relocs) = (self.download::<u8>(code, code_len)?, self.download::<Reloc>(relocs, rel_len)?);
         let (offsets, all_funcs) = (self.download::<u32>(size, n)?, self.download::<Func>(funcs, nf)?);
 
+        let slots = if units.iter().any(|u| u.want_slots) { self.download::<u32>(off, nl)? } else { vec![] };
+
         let start = |op: u32| offsets.get(op as usize).copied().unwrap_or(code_len as u32);
-        Ok(bases.windows(2).map(|w| {
+        Ok(bases.windows(2).zip(units).map(|(w, unit)| {
             let (at, end) = (w[0], w[1]);
             let (from, to) = (start(at.op), start(end.op));
             let first = all_relocs.partition_point(|r| r.off < from);
@@ -407,6 +409,7 @@ impl Gpu {
                 op_offsets: offsets[at.op as usize..end.op as usize].iter().map(|o| o - from).collect(),
                 funcs: all_funcs[at.func as usize..end.func as usize].iter()
                     .map(|f| Func { op_start: f.op_start - at.op, local_start: f.local_start - at.slot, ..*f }).collect(),
+                slots: if unit.want_slots { slots[at.slot as usize..end.slot as usize].to_vec() } else { vec![] },
             }
         }).collect())
     }

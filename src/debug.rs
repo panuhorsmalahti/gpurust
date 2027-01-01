@@ -1,10 +1,13 @@
-//! Line tables for debuggers and backtraces: where each piece of code comes from. DWARF 4 on Linux,
-//! CodeView on Windows. Types and variables are not described.
+//! What debuggers and backtraces need to know: where each piece of code comes from, and in
+//! unoptimized builds where variables are. Written as DWARF on Linux (see `dwarf`) and as CodeView on
+//! Windows. Variables and types are not described there yet.
 use rustc_codegen_ssa::debuginfo::type_names;
 use rustc_data_structures::fx::FxHashMap;
 use rustc_middle::ty::{Instance, TyCtxt};
+use rustc_session::config::DebugInfo;
 use rustc_span::{FileName, Pos, RemapPathScopeComponents, SourceFileAndLine, SourceFileHashAlgorithm, Span, StableSourceFileId};
 
+use crate::types::{Scope, Types};
 use crate::{gmir::*, module::*};
 
 pub struct File {
@@ -21,29 +24,73 @@ pub struct Line {
     pub file: u32,
     pub line: u32,
     pub column: u32,
-    /// The inlined call that the code belongs to, an index into `sites`.
+    /// The inlined call or block that the code belongs to, an index into `sites`.
     pub site: u32,
 }
 
-/// An inlined call. Entry 0 of the list stands for code that was not inlined.
+/// An inlined call, or a block with variables. Entry 0 of the list stands for the function itself.
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
 pub struct Site {
     /// Index of the inlined function in `subjects`.
-    callee: u32,
-    /// Where the call is.
-    file: u32,
-    line: u32,
-    column: u32,
-    /// The inlined call that contains the call.
-    parent: u32,
+    pub callee: u32,
+    /// Where the call or block is.
+    pub file: u32,
+    pub line: u32,
+    pub column: u32,
+    /// The site that contains this one.
+    pub parent: u32,
+    /// Tells blocks apart; 0 for calls.
+    pub block: u32,
 }
 
 /// A function as debuggers describe it.
 pub struct Subject {
-    linkage: String,
-    name: String,
-    file: u32,
-    line: u32,
+    pub linkage: String,
+    pub name: String,
+    pub file: u32,
+    pub line: u32,
+    pub scope: Scope,
+    /// Names and types of what it was made with, if it is generic.
+    pub params: Vec<(String, u32)>,
+    /// What it returns.
+    pub ret: Option<u32>,
+}
+
+pub struct Variable {
+    /// Which function it is in, and which part of it.
+    pub func: u32,
+    pub site: u32,
+    pub name: String,
+    pub ty: u32,
+    pub argument: bool,
+    pub file: u32,
+    pub line: u32,
+    pub pieces: Vec<Piece>,
+}
+
+/// Where a part of a variable is, from byte `at` on.
+pub struct Piece {
+    pub at: u32,
+    /// None for an entire variable.
+    pub size: Option<u32>,
+    pub value: Value,
+}
+
+pub enum Value {
+    /// In memory: at the first offset from the start of a slot. Each further offset is from the
+    /// address that is found there.
+    Slot(u32, Vec<i64>),
+    Bytes(Vec<u8>),
+}
+
+pub struct Static {
+    pub sym: u32,
+    pub name: String,
+    pub linkage: Option<String>,
+    pub scope: Scope,
+    pub ty: u32,
+    pub file: u32,
+    pub line: u32,
 }
 
 #[derive(Default)]
@@ -55,7 +102,13 @@ pub struct Debug {
     /// Which of the subjects a function is.
     pub names: FxHashMap<u32, u32>,
     pub subjects: Vec<Subject>,
-    sites: Vec<Site>,
+    /// Whether to describe types and variables too.
+    pub full: bool,
+    pub types: Types,
+    /// In the order of the functions.
+    pub variables: Vec<Variable>,
+    pub statics: Vec<Static>,
+    pub sites: Vec<Site>,
     site_ids: FxHashMap<Site, u32>,
     subject_ids: FxHashMap<String, u32>,
     ids: FxHashMap<StableSourceFileId, u32>,
@@ -64,12 +117,12 @@ pub struct Debug {
 impl Debug {
     pub fn new(tcx: TyCtxt<'_>) -> Self {
         let directory = tcx.sess.source_map().working_dir().path(RemapPathScopeComponents::DEBUGINFO);
-        let none = Site { callee: 0, file: 0, line: 0, column: 0, parent: 0 };
-        Debug { directory: directory.to_string_lossy().into_owned(), sites: vec![none], ..Default::default() }
+        let none = Site { callee: 0, file: 0, line: 0, column: 0, parent: 0, block: 0 };
+        Debug { directory: directory.to_string_lossy().into_owned(), sites: vec![none], full: tcx.sess.opts.debuginfo == DebugInfo::Full, ..Default::default() }
     }
 
     /// File, line and column.
-    fn locate(&mut self, tcx: TyCtxt<'_>, span: Span) -> Option<(u32, u32, u32)> {
+    pub fn locate(&mut self, tcx: TyCtxt<'_>, span: Span) -> Option<(u32, u32, u32)> {
         if span.is_dummy() {
             return None;
         }
@@ -104,16 +157,17 @@ impl Debug {
         }
     }
 
-    pub fn subject<'tcx>(&mut self, tcx: TyCtxt<'tcx>, i: Instance<'tcx>) -> u32 {
+    /// The number of a function, and whether it is new.
+    pub fn subject<'tcx>(&mut self, tcx: TyCtxt<'tcx>, i: Instance<'tcx>) -> (u32, bool) {
         let linkage = tcx.symbol_name(i).name;
         if let Some(&s) = self.subject_ids.get(linkage) {
-            return s;
+            return (s, false);
         }
         let (file, line, _) = self.locate(tcx, tcx.def_span(i.def_id())).unwrap_or((u32::MAX, 0, 0));
-        self.subjects.push(Subject { linkage: linkage.into(), name: function_name(tcx, i), file, line });
+        self.subjects.push(Subject { linkage: linkage.into(), name: function_name(tcx, i), file, line, scope: Scope::None, params: vec![], ret: None });
         let s = self.subjects.len() as u32 - 1;
         self.subject_ids.insert(linkage.into(), s);
-        s
+        (s, true)
     }
 
     fn add_site(&mut self, s: Site) -> u32 {
@@ -127,16 +181,23 @@ impl Debug {
     /// A call to `callee` at `span`, which is itself in the inlined call `parent` or not.
     pub fn inlined(&mut self, tcx: TyCtxt<'_>, callee: u32, span: Span, parent: u32) -> u32 {
         match self.locate(tcx, span) {
-            Some((file, line, column)) => self.add_site(Site { callee, file, line, column, parent }),
+            Some((file, line, column)) => self.add_site(Site { callee, file, line, column, parent, block: 0 }),
             None => parent,
         }
+    }
+
+    /// A new block, with a part of the variables.
+    pub fn block(&mut self, tcx: TyCtxt<'_>, span: Span, parent: u32) -> u32 {
+        let (file, line, column) = self.locate(tcx, span).unwrap_or((u32::MAX, 0, 0));
+        self.sites.push(Site { callee: 0, file, line, column, parent, block: self.sites.len() as u32 });
+        self.sites.len() as u32 - 1
     }
 
     /// The position `l` of a function after a call to it at `call` was inlined. None if the function
     /// has no name to show.
     pub fn nest(&mut self, l: Line, call: Line, callee: u32) -> Option<Line> {
         let callee = *self.names.get(&callee)?;
-        let mut site = self.add_site(Site { callee, file: call.file, line: call.line, column: call.column, parent: call.site });
+        let mut site = self.add_site(Site { callee, file: call.file, line: call.line, column: call.column, parent: call.site, block: 0 });
         let chain: Vec<_> = self.chain(l.site).collect();
         for &s in chain.iter().rev() {
             site = self.add_site(Site { parent: site, ..self.sites[s as usize] });
@@ -144,22 +205,22 @@ impl Debug {
         Some(Line { site, ..l })
     }
 
-    /// The inlined call `site` and those around it, innermost first.
-    fn chain(&self, site: u32) -> impl Iterator<Item = u32> + '_ {
+    /// The site and those around it, innermost first.
+    pub fn chain(&self, site: u32) -> impl Iterator<Item = u32> + '_ {
         std::iter::successors(Some(site), |s| Some(self.sites[*s as usize].parent)).take_while(|s| *s != 0)
     }
 }
 
-/// Inlined calls in a function.
+/// Inlined calls and blocks in a function.
 #[derive(Default)]
-struct Inlined {
-    /// Calls in each call, or in the function itself (0).
-    calls: FxHashMap<u32, Vec<u32>>,
-    /// The code of each call: start, end, file, line. Ranges do not overlap and are in order.
-    code: FxHashMap<u32, Vec<[u32; 4]>>,
+pub struct Inlined {
+    /// What is in each site, or in the function itself (0).
+    pub calls: FxHashMap<u32, Vec<u32>>,
+    /// The code of each site: start, end, file, line. Ranges do not overlap and are in order.
+    pub code: FxHashMap<u32, Vec<[u32; 4]>>,
 }
 
-fn inlined(d: &Debug, size: u32, rows: &[(u32, Line)]) -> Inlined {
+pub fn inlined(d: &Debug, size: u32, rows: &[(u32, Line)]) -> Inlined {
     let mut all = Inlined::default();
     for (k, &(start, l)) in rows.iter().enumerate() {
         let end = rows.get(k + 1).map_or(size, |r| r.0);
@@ -175,7 +236,7 @@ fn inlined(d: &Debug, size: u32, rows: &[(u32, Line)]) -> Inlined {
                 Some(c) if c[1..] == [start, file, line] => c[1] = end,
                 _ => code.push([start, end, file, line]),
             }
-            (file, line) = (site.file, site.line);
+            if site.block == 0 { (file, line) = (site.file, site.line) }
         }
     }
     all
@@ -201,7 +262,7 @@ pub struct Place {
 }
 
 /// The lines of each function: (code offset from the start of the function, position).
-fn rows<'a>(m: &'a Module, d: &'a Debug, code: &'a Code) -> impl Iterator<Item = (usize, u32, Vec<(u32, Line)>)> + 'a {
+pub fn rows<'a>(m: &'a Module, d: &'a Debug, code: &'a Code) -> impl Iterator<Item = (usize, u32, Vec<(u32, Line)>)> + 'a {
     let mut lines = d.lines.iter().peekable();
     m.funcs.iter().enumerate().map(move |(i, f)| {
         let offset = |op: u32| code.op_offsets.get(op as usize).copied().unwrap_or(code.bytes.len() as u32);
@@ -214,224 +275,23 @@ fn rows<'a>(m: &'a Module, d: &'a Debug, code: &'a Code) -> impl Iterator<Item =
     })
 }
 
-fn name(m: &Module, d: &Debug, func: usize) -> String {
+pub fn name(m: &Module, d: &Debug, func: usize) -> String {
     d.names.get(&(func as u32)).map(|s| d.subjects[*s as usize].name.clone()).unwrap_or_else(|| m.syms[m.func_syms[func] as usize].name.clone())
 }
 
-fn cstr(out: &mut Vec<u8>, s: &str) {
+pub fn cstr(out: &mut Vec<u8>, s: &str) {
     out.extend(s.bytes().filter(|&b| b != 0));
     out.push(0);
 }
-fn u16le(out: &mut Vec<u8>, v: u16) {
+pub fn u16le(out: &mut Vec<u8>, v: u16) {
     out.extend_from_slice(&v.to_le_bytes());
 }
-fn u32le(out: &mut Vec<u8>, v: u32) {
+pub fn u32le(out: &mut Vec<u8>, v: u32) {
     out.extend_from_slice(&v.to_le_bytes());
 }
-fn patch_len(out: &mut [u8], at: usize) {
+pub fn patch_len(out: &mut [u8], at: usize) {
     let n = (out.len() - at - 4) as u32;
     out[at..at + 4].copy_from_slice(&n.to_le_bytes());
-}
-
-// ---------------------------------------------------------------------------------------------
-// DWARF
-
-#[derive(Copy, Clone)]
-pub enum Target {
-    /// 64-bit address of code.
-    Code(Place),
-    /// 32-bit offset into the section with this index among the returned ones, and the value.
-    Table(usize, u32),
-}
-
-pub struct Table {
-    pub name: &'static str,
-    pub bytes: Vec<u8>,
-    pub relocs: Vec<(u32, Target)>,
-}
-
-fn uleb(out: &mut Vec<u8>, mut v: u32) {
-    while v >= 0x80 {
-        out.push(v as u8 | 0x80);
-        v >>= 7;
-    }
-    out.push(v as u8);
-}
-fn sleb(out: &mut Vec<u8>, mut v: i32) {
-    loop {
-        let b = v as u8 & 0x7f;
-        v >>= 7;
-        if v == 0 && b & 0x40 == 0 || v == -1 && b & 0x40 != 0 {
-            return out.push(b);
-        }
-        out.push(b | 0x80);
-    }
-}
-
-const PRODUCER: &str = concat!("gpurust ", env!("CARGO_PKG_VERSION"));
-
-/// `places` has the location of each function.
-pub fn dwarf(m: &Module, code: &Code, places: &[Place]) -> Vec<Table> {
-    let d = m.debug.as_ref().unwrap();
-    const LINE: usize = 2;
-    const RANGES: usize = 3;
-    let table = |name| Table { name, bytes: vec![], relocs: vec![] };
-    let (mut abbrev, mut info, mut line, mut ranges) = (table(".debug_abbrev"), table(".debug_info"), table(".debug_line"), table(".debug_ranges"));
-    let address = |t: &mut Table, p: Place| {
-        t.relocs.push((t.bytes.len() as u32, Target::Code(p)));
-        t.bytes.extend_from_slice(&[0; 8]);
-    };
-    let reference = |t: &mut Table, to: usize| {
-        t.relocs.push((t.bytes.len() as u32, Target::Table(to, 0)));
-        t.bytes.extend_from_slice(&[0; 4]);
-    };
-
-    // (attribute, form) pairs of a compile unit and of a function
-    abbrev.bytes.extend_from_slice(&[1, 0x11, 1, 0x25, 8, 0x13, 5, 0x03, 8, 0x10, 0x17, 0x1b, 8, 0x11, 1, 0x55, 0x17, 0, 0]);
-    abbrev.bytes.extend_from_slice(&[2, 0x2e, 0, 0x6e, 8, 0x03, 8, 0x11, 1, 0x12, 6, 0x3a, 0x0f, 0x3b, 0x0f, 0x40, 0x18, 0, 0]);
-    abbrev.bytes.extend_from_slice(&[3, 0x2e, 1, 0x6e, 8, 0x03, 8, 0x11, 1, 0x12, 6, 0x3a, 0x0f, 0x3b, 0x0f, 0x40, 0x18, 0, 0]); // has inlined calls
-    abbrev.bytes.extend_from_slice(&[4, 0x2e, 0, 0x6e, 8, 0x03, 8, 0x3a, 0x0f, 0x3b, 0x0f, 0x20, 0x0b, 0, 0]); // what was inlined
-    abbrev.bytes.extend_from_slice(&[5, 0x1d, 1, 0x31, 0x13, 0x55, 0x17, 0x58, 0x0f, 0x59, 0x0f, 0x57, 0x0f, 0, 0]); // an inlined call
-    abbrev.bytes.extend_from_slice(&[6, 0x1d, 0, 0x31, 0x13, 0x55, 0x17, 0x58, 0x0f, 0x59, 0x0f, 0x57, 0x0f, 0, 0]); // without more in it
-    abbrev.bytes.push(0);
-
-    info.bytes.extend_from_slice(&[0, 0, 0, 0, 4, 0]); // length, version
-    reference(&mut info, 0);
-    info.bytes.extend_from_slice(&[8, 1]); // address size; the unit
-    cstr(&mut info.bytes, PRODUCER);
-    u16le(&mut info.bytes, 0x1c); // Rust
-    cstr(&mut info.bytes, &m.unit);
-    reference(&mut info, LINE);
-    cstr(&mut info.bytes, &d.directory);
-    info.bytes.extend_from_slice(&[0; 8]);
-    reference(&mut info, RANGES);
-
-    line.bytes.extend_from_slice(&[0, 0, 0, 0, 4, 0, 0, 0, 0, 0]); // length, version, header length
-    line.bytes.extend_from_slice(&[1, 1, 1, -5i8 as u8, 14, 13, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1]);
-    let split = |p: &str| p.rsplit_once('/').map_or((String::new(), p.to_owned()), |(d, f)| (d.to_owned(), f.to_owned()));
-    let mut dirs: Vec<String> = vec![];
-    let mut names = vec![];
-    for f in &d.files {
-        let (dir, file) = split(&f.path);
-        let at = if dir.is_empty() { 0 } else { dirs.iter().position(|x| *x == dir).unwrap_or_else(|| { dirs.push(dir); dirs.len() - 1 }) + 1 };
-        cstr(&mut names, &file);
-        uleb(&mut names, at as u32);
-        names.extend_from_slice(&[0, 0]); // time, size
-    }
-    for d in &dirs {
-        cstr(&mut line.bytes, d);
-    }
-    line.bytes.push(0);
-    line.bytes.extend(names);
-    line.bytes.push(0);
-    let header = (line.bytes.len() - 10) as u32;
-    line.bytes[6..10].copy_from_slice(&header.to_le_bytes());
-
-    // The list of ranges of the unit ends at the first pair of zeros, so others go to the end.
-    let mut more_ranges = table("");
-    let mut pending = vec![];
-    let mut origins: FxHashMap<u32, u32> = FxHashMap::default();
-    for (i, size, rows) in rows(m, d, code) {
-        let Some(first) = rows.first().map(|r| r.1) else { continue };
-        let inner = inlined(d, size, &rows);
-        for s in inner.code.keys() {
-            let callee = d.sites[*s as usize].callee;
-            origins.entry(callee).or_insert_with(|| {
-                let (b, x) = (&mut info.bytes, &d.subjects[callee as usize]);
-                let at = b.len() as u32;
-                b.push(4);
-                cstr(b, &x.linkage);
-                cstr(b, &x.name);
-                uleb(b, x.file.wrapping_add(1));
-                uleb(b, x.line);
-                b.push(1); // DW_INL_inlined
-                at
-            });
-        }
-        let place = places[i];
-        let end = Place { offset: place.offset + size, ..place };
-
-        info.bytes.push(if inner.calls.is_empty() { 2 } else { 3 });
-        cstr(&mut info.bytes, &m.syms[m.func_syms[i] as usize].name);
-        cstr(&mut info.bytes, &name(m, d, i));
-        address(&mut info, place);
-        u32le(&mut info.bytes, size);
-        uleb(&mut info.bytes, first.file + 1);
-        uleb(&mut info.bytes, first.line);
-        info.bytes.extend_from_slice(&[1, 0x56]); // the frame is relative to rbp
-        address(&mut ranges, place);
-        address(&mut ranges, end);
-        let mut todo: Vec<Option<u32>> = vec![];
-        let enter = |todo: &mut Vec<Option<u32>>, s: u32| {
-            let calls = inner.calls.get(&s);
-            if let Some(calls) = calls {
-                todo.push(None);
-                todo.extend(calls.iter().rev().map(|c| Some(*c)));
-            }
-            calls.is_some()
-        };
-        enter(&mut todo, 0);
-        while let Some(next) = todo.pop() {
-            let Some(s) = next else { info.bytes.push(0); continue };
-            let site = d.sites[s as usize];
-            info.bytes.push(if enter(&mut todo, s) { 5 } else { 6 });
-            u32le(&mut info.bytes, origins[&site.callee]);
-            pending.push((info.bytes.len() as u32, more_ranges.bytes.len() as u32));
-            info.bytes.extend_from_slice(&[0; 4]);
-            for v in [site.file + 1, site.line, site.column] {
-                uleb(&mut info.bytes, v);
-            }
-            // Ranges are relative to the start of the function.
-            more_ranges.bytes.extend_from_slice(&[0xFF; 8]);
-            address(&mut more_ranges, place);
-            for part in inner.code[&s].chunk_by(|a, b| a[1] == b[0]) {
-                more_ranges.bytes.extend_from_slice(&(part[0][0] as u64).to_le_bytes());
-                more_ranges.bytes.extend_from_slice(&(part.last().unwrap()[1] as u64).to_le_bytes());
-            }
-            more_ranges.bytes.extend_from_slice(&[0; 16]);
-        }
-
-        line.bytes.extend_from_slice(&[0, 9, 2]);
-        address(&mut line, place);
-        let (mut at, mut file, mut column, mut number) = (0, 1, 0, 1i32);
-        for (offset, r) in rows {
-            let b = &mut line.bytes;
-            if r.file + 1 != file {
-                file = r.file + 1;
-                b.push(4);
-                uleb(b, file);
-            }
-            if r.column != column {
-                column = r.column;
-                b.push(5);
-                uleb(b, column);
-            }
-            let (by, skip) = (r.line as i32 - number, offset - at);
-            let special = (by + 5) as i64 + 14 * skip as i64 + 13;
-            if (-5..9).contains(&by) && special <= 255 {
-                b.push(special as u8);
-            } else {
-                b.push(3);
-                sleb(b, by);
-                b.push(2);
-                uleb(b, skip);
-                b.push(1);
-            }
-            (at, number) = (offset, r.line as i32);
-        }
-        line.bytes.push(2);
-        uleb(&mut line.bytes, size - at);
-        line.bytes.extend_from_slice(&[0, 1, 1]);
-    }
-    info.bytes.push(0);
-    ranges.bytes.extend_from_slice(&[0; 16]);
-    let base = ranges.bytes.len() as u32;
-    ranges.bytes.extend(more_ranges.bytes);
-    ranges.relocs.extend(more_ranges.relocs.into_iter().map(|(at, to)| (at + base, to)));
-    info.relocs.extend(pending.into_iter().map(|(at, to)| (at, Target::Table(RANGES, base + to))));
-    patch_len(&mut info.bytes, 0);
-    patch_len(&mut line.bytes, 0);
-    vec![abbrev, info, line, ranges]
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -455,6 +315,8 @@ fn record(out: &mut Vec<u8>, kind: u16, body: impl FnOnce(&mut Vec<u8>)) {
     let n = (out.len() - at - 2) as u16;
     out[at..at + 2].copy_from_slice(&n.to_le_bytes());
 }
+
+pub const PRODUCER: &str = concat!("gpurust ", env!("CARGO_PKG_VERSION"));
 
 /// Names longer than this do not fit into a record.
 const MAX_NAME: usize = 4000;

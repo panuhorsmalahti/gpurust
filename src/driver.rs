@@ -11,7 +11,7 @@ use rustc_ast::expand::allocator::{
 use rustc_attr_ir::Linkage as RLinkage;
 use rustc_attr_ir::lang_items::LangItem;
 use rustc_attr_ir::InlineAttr;
-use rustc_codegen_ssa::base::codegen_global_asm;
+use rustc_codegen_ssa::base::{codegen_global_asm, collect_debugger_visualizers_transitive};
 use rustc_codegen_ssa::mir::naked_asm::codegen_naked_asm;
 use rustc_codegen_ssa::back::lto::ThinModule;
 use rustc_codegen_ssa::back::write::{
@@ -21,13 +21,16 @@ use rustc_codegen_ssa::traits::{ExtraBackendMethods, WriteBackendMethods};
 use rustc_codegen_ssa::{CachedModuleCodegen, CompiledModule, ModuleCodegen};
 use rustc_data_structures::profiling::SelfProfilerRef;
 use rustc_errors::DiagCtxt;
+use rustc_attr_ir::DebuggerVisualizerType;
 use rustc_middle::dep_graph::IncrCompSession;
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::mono::{MonoItem, MonoItemData, Visibility};
 use rustc_middle::ty::{self, Instance, TyCtxt, Unnormalized};
 use rustc_session::Session;
-use rustc_session::config::{EntryFnType, OptLevel};
+use rustc_structures::CrateType;
+use rustc_session::config::{DebugInfo, EntryFnType, OptLevel};
 use rustc_session::output::OutputType;
+use rustc_span::def_id::LOCAL_CRATE;
 use rustc_span::{DUMMY_SP, Symbol};
 use rustc_symbol_mangling::mangle_internal_symbol;
 
@@ -57,6 +60,22 @@ fn disassemble(objects: &[&PathBuf], to: &Path) -> Result<(), String> {
 /// Name of a codegen unit as part of a symbol.
 fn symbol_part(name: &str) -> String {
     name.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
+}
+
+/// Tells GDB which scripts show the types of the standard library and of this program's crates.
+fn gdb_scripts(tcx: TyCtxt<'_>) -> Vec<u8> {
+    let mut out = vec![];
+    // Libraries would all repeat the same.
+    if !tcx.crate_types().iter().all(|t| matches!(t, CrateType::Rlib | CrateType::ProcMacro)) {
+        out.extend_from_slice(b"\x01gdb_load_rust_pretty_printers.py\0");
+        let name = tcx.crate_name(LOCAL_CRATE);
+        for (i, v) in collect_debugger_visualizers_transitive(tcx, DebuggerVisualizerType::GdbPrettyPrinter).iter().enumerate() {
+            out.extend_from_slice(format!("\x04pretty-printer-{name}-{i}\n").as_bytes());
+            out.extend_from_slice(&v.src);
+            out.push(0);
+        }
+    }
+    out
 }
 
 fn lower_cgu(tcx: TyCtxt<'_>, name: Symbol) -> Module {
@@ -106,6 +125,9 @@ fn lower_cgu(tcx: TyCtxt<'_>, name: Symbol) -> Module {
             }
             MonoItem::GlobalAsm(id) => codegen_global_asm(&mut cx, id),
         }
+    }
+    if tcx.sess.opts.debuginfo != DebugInfo::None && tcx.sess.target.emit_debug_gdb_scripts {
+        cx.m.gdb_scripts = gdb_scripts(tcx);
     }
     // The C entry point goes next to the user's main, or in the primary unit if main is imported.
     if let Some((main, EntryFnType::Main { sigpipe })) = tcx.entry_fn(()) {
@@ -196,7 +218,7 @@ impl WriteBackendMethods for GpuDriver {
         let dcx = DiagCtxt::new(Box::new(emitter.clone()));
         let m = &module.module_llvm;
         let path = cgcx.output_filenames.temp_path_for_cgu(OutputType::Object, &module.name);
-        let res = gpu::compile(Input { ops: &m.ops, locals: &m.locals, funcs: &m.funcs })
+        let res = gpu::compile(Input { ops: &m.ops, locals: &m.locals, funcs: &m.funcs, want_slots: m.debug.as_ref().is_some_and(|d| !d.variables.is_empty()) })
             .map(|code| {
                 let _t = Timer::new("object file");
                 if m.linux { elf::write(m, &code) } else { coff::write(m, &code) }

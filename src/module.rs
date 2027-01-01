@@ -93,6 +93,8 @@ pub struct Module {
     pub data: Vec<Data>,
     /// Where the code comes from, if debug info was requested.
     pub debug: Option<crate::debug::Debug>,
+    /// Linux: names and contents of scripts that GDB should run.
+    pub gdb_scripts: Vec<u8>,
     /// Assembly that goes into an object file of its own.
     pub asm: String,
     /// Rust source that goes into the same object file: calls to rare LLVM intrinsics.

@@ -76,11 +76,12 @@ pub fn request(m: Input) -> Option<R<Code>> {
         send(&mut s, m.ops)?;
         send(&mut s, m.locals)?;
         send(&mut s, m.funcs)?;
+        send(&mut s, &[m.want_slots as u8])?;
         let error = receive::<u8>(&mut s)?;
         if !error.is_empty() {
             return Ok(Err(String::from_utf8_lossy(&error).into_owned()));
         }
-        Ok(Ok(Code { bytes: receive(&mut s)?, relocs: receive(&mut s)?, op_offsets: receive(&mut s)?, funcs: receive(&mut s)? }))
+        Ok(Ok(Code { bytes: receive(&mut s)?, relocs: receive(&mut s)?, op_offsets: receive(&mut s)?, funcs: receive(&mut s)?, slots: receive(&mut s)? }))
     };
     let code = talk().ok()?;
     IDLE.lock().unwrap().push(s);
@@ -115,13 +116,15 @@ fn serve(mut s: TcpStream, secret: u64) -> Io<()> {
     batch::prepare();
     loop {
         let (ops, locals, funcs) = (receive(&mut s)?, receive(&mut s)?, receive(&mut s)?);
-        match batch::compile(Input { ops: &ops, locals: &locals, funcs: &funcs }) {
+        let want_slots = receive::<u8>(&mut s)? == [1];
+        match batch::compile(Input { ops: &ops, locals: &locals, funcs: &funcs, want_slots }) {
             Ok(c) => {
                 send::<u8>(&mut s, &[])?;
                 send(&mut s, &c.bytes)?;
                 send(&mut s, &c.relocs)?;
                 send(&mut s, &c.op_offsets)?;
                 send(&mut s, &c.funcs)?;
+                send(&mut s, &c.slots)?;
             }
             Err(e) => send(&mut s, e.as_bytes())?,
         }

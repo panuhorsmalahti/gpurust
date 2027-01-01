@@ -143,6 +143,9 @@ pub struct Code {
     pub op_offsets: Vec<u32>,
     /// The functions, with the frame layout filled in.
     pub funcs: Vec<Func>,
+    /// If requested: the offset of each slot from rbp, or from rsp in functions that align it, or its
+    /// register if the number is that small.
+    pub slots: Vec<u32>,
 }
 
 impl Code {
@@ -157,4 +160,6 @@ pub struct Input<'a> {
     pub ops: &'a [Op],
     pub locals: &'a [Local],
     pub funcs: &'a [Func],
+    /// Whether to return where the slots are.
+    pub want_slots: bool,
 }

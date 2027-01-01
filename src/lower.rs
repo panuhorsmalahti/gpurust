@@ -27,6 +27,8 @@ use rustc_target::spec::{HasTargetSpec, Os, PanicStrategy, StackProtector, Targe
 
 use crate::abi::{Assign, Conv, Loc, SYSV, WIN64};
 use crate::asm::{AsmOperand, RegOperand, symbol_ref};
+use crate::debug::{Piece, Static, Value, Variable};
+use crate::types::Scope;
 use crate::{gmir::{self, *}, module::*};
 
 /// A stack slot plus byte offset.
@@ -106,6 +108,9 @@ pub struct ModCx<'tcx> {
     asm_count: u32,
     /// Naked functions that only this unit uses.
     pub private_naked: Vec<u32>,
+    /// Types in the debug info, and those that are still to be described.
+    pub type_ids: FxHashMap<Ty<'tcx>, u32>,
+    pub type_todo: Vec<(Ty<'tcx>, u32)>,
 }
 
 impl<'tcx> LayoutOfHelpers<'tcx> for ModCx<'tcx> {
@@ -160,7 +165,7 @@ impl<'tcx> ModCx<'tcx> {
             stack_sizes: options.emit_stack_sizes,
             ..Default::default()
         };
-        ModCx { tcx, m, unwinds, names: Default::default(), allocs: Default::default(), todo: vec![], asm_count: 0, private_naked: vec![] }
+        ModCx { tcx, m, unwinds, names: Default::default(), allocs: Default::default(), todo: vec![], asm_count: 0, private_naked: vec![], type_ids: Default::default(), type_todo: vec![] }
     }
 
     pub fn sym(&mut self, name: &str) -> u32 {
@@ -354,10 +359,45 @@ impl<'tcx> ModCx<'tcx> {
         if let Ok(alloc) = self.tcx.eval_static_initializer(def) {
             self.define_data(sym, alloc.inner(), section);
             self.m.data.last_mut().unwrap().retain = attrs.flags.contains(CodegenFnAttrFlags::USED_LINKER);
+            self.debug_static(def, sym);
         }
     }
 
+    /// Describes a static variable to debuggers.
+    fn debug_static(&mut self, def: DefId, sym: u32) {
+        let tcx = self.tcx;
+        if !self.m.debug.as_ref().is_some_and(|d| d.full) || matches!(tcx.def_kind(def), DefKind::Static { nested: true, .. }) {
+            return;
+        }
+        let i = Instance::mono(tcx, def);
+        let ty = self.type_id(i.ty(tcx, env()));
+        let name = tcx.item_name(def).to_string();
+        let linkage = tcx.symbol_name(i).name;
+        let d = self.m.debug.as_mut().unwrap();
+        let Some((file, line, _)) = d.locate(tcx, tcx.def_span(def)) else { return };
+        let scope = Scope::Namespace(d.types.namespace(tcx, tcx.parent(def)));
+        let linkage = (name != linkage).then(|| linkage.to_owned());
+        d.statics.push(Static { sym, name, linkage, scope, ty, file, line });
+    }
+
+    /// The number of a function in the debug info.
+    fn subject(&mut self, i: Instance<'tcx>) -> u32 {
+        let tcx = self.tcx;
+        let d = self.m.debug.as_mut().unwrap();
+        let full = d.full;
+        let (s, new) = d.subject(tcx, i);
+        if new && full {
+            let scope = self.function_scope(i);
+            let outer = tcx.typeck_root_def_id(i.def_id());
+            let params = self.type_params(outer, i.args.truncate_to(tcx, tcx.generics_of(outer)));
+            let x = &mut self.m.debug.as_mut().unwrap().subjects[s as usize];
+            (x.scope, x.params) = (scope, params);
+        }
+        s
+    }
+
     pub fn finish(mut self) -> Module {
+        self.describe_types();
         let mut shared: FxHashMap<(Vec<u8>, u32, Vec<(u32, u32)>), usize> = Default::default();
         while let Some(id) = self.todo.pop() {
             let sym = self.allocs[&id];
@@ -1017,7 +1057,8 @@ pub struct Fx<'a, 'tcx> {
     moved: Vec<bool>,
     caller_loc: Option<V<'tcx>>,
     span: Span,
-    inline_sites: FxHashMap<mir::SourceScope, u32>,
+    /// The inlined call or block in the debug info for each source scope.
+    sites: Vec<u32>,
 }
 
 impl<'a, 'tcx> std::ops::Deref for Fx<'a, 'tcx> {
@@ -1057,20 +1098,26 @@ pub fn lower_fn<'tcx>(cx: &mut ModCx<'tcx>, instance: Instance<'tcx>, linkage: L
     let abi = cx.fn_abi_of_instance(instance, ty::List::empty());
     let mut r = Raw::begin(cx, sym);
     let blocks = mir.basic_blocks.iter().map(|_| r.label()).collect();
+    let returns = abi.ret.layout.ty;
     let mut fx = Fx {
-        guard: false, r, tcx, instance, mir, abi, blocks, locals: vec![], ret_ptr: None, exc: None, pads: vec![], saved: None, arg_ptrs: vec![], arg_area: 0, tail: false, moved: vec![], in_cleanup: false, caller_loc: None, span: mir.span, inline_sites: Default::default(),
+        guard: false, r, tcx, instance, mir, abi, blocks, locals: vec![], ret_ptr: None, exc: None, pads: vec![], saved: None, arg_ptrs: vec![], arg_area: 0, tail: false, moved: vec![], in_cleanup: false, caller_loc: None, span: mir.span, sites: vec![],
     };
     let info = SourceInfo::outermost(mir.span);
+    fx.debug_sites();
     fx.mark_line(info);
     if fx.prologue() {
+        fx.debug_variables();
         fx.place_guard();
         fx.body();
     }
     fx.r.end();
     if cx.m.debug.is_some() {
         let f = cx.m.funcs.len() as u32 - 1;
+        let name = cx.subject(instance);
+        let full = cx.m.debug.as_ref().unwrap().full;
+        let ret = (full && !returns.is_unit()).then(|| cx.type_id(returns));
         let d = cx.m.debug.as_mut().unwrap();
-        let name = d.subject(tcx, instance);
+        d.subjects[name as usize].ret = ret;
         d.names.insert(f, name);
     }
 }
@@ -2322,28 +2369,145 @@ impl<'a, 'tcx> Fx<'a, 'tcx> {
             return;
         }
         let span = rustc_span::hygiene::walk_chain_collapsed(info.span, self.mir.span);
-        let site = self.inline_site(info.scope);
+        let site = self.sites[info.scope.index()];
         let (tcx, op) = (self.tcx, self.r.cx.m.ops.len() as u32);
         self.r.cx.m.debug.as_mut().unwrap().mark(tcx, op, span, site);
     }
 
-    /// The inlined call that a scope belongs to, for debug info.
-    fn inline_site(&mut self, scope: mir::SourceScope) -> u32 {
-        let data = &self.mir.source_scopes[scope];
-        let Some((callee, call)) = data.inlined else {
-            return data.inlined_parent_scope.map_or(0, |s| self.inline_site(s));
-        };
-        if let Some(&s) = self.inline_sites.get(&scope) {
-            return s;
+    /// Whether to tell debuggers where variables are. The optimizer does not keep track of them.
+    fn has_variables(&self) -> bool {
+        self.r.cx.m.linux && self.tcx.sess.opts.optimize == rustc_session::config::OptLevel::No && self.r.cx.m.debug.as_ref().is_some_and(|d| d.full)
+    }
+
+    /// Finds the inlined call, or the block with variables, that each scope belongs to.
+    fn debug_sites(&mut self) {
+        if self.r.cx.m.debug.is_none() {
+            return;
         }
-        let parent = data.parent_scope.map_or(0, |s| self.inline_site(s));
-        let (tcx, callee) = (self.tcx, self.mono(callee));
-        let call = rustc_span::hygiene::walk_chain_collapsed(call, self.mir.span);
+        let (tcx, mir) = (self.tcx, self.mir);
+        let mut blocks = vec![false; mir.source_scopes.len()];
+        if self.has_variables() {
+            for v in &mir.var_debug_info {
+                blocks[v.source_info.scope.index()] = true;
+            }
+        }
+        // Scopes come after those around them.
+        for (s, data) in mir.source_scopes.iter_enumerated() {
+            let parent = data.parent_scope.map_or(0, |p| self.sites[p.index()]);
+            let site = if let Some((callee, call)) = data.inlined {
+                let callee = self.mono(callee);
+                let call = rustc_span::hygiene::walk_chain_collapsed(call, mir.span);
+                let callee = self.r.cx.subject(callee);
+                self.r.cx.m.debug.as_mut().unwrap().inlined(tcx, callee, call, parent)
+            } else if blocks[s.index()] && data.parent_scope.is_some() {
+                let span = rustc_span::hygiene::walk_chain_collapsed(data.span, mir.span);
+                self.r.cx.m.debug.as_mut().unwrap().block(tcx, span, parent)
+            } else {
+                parent
+            };
+            self.sites.push(site);
+        }
+    }
+
+    /// Keeps a slot in memory while the function runs, where debuggers find it.
+    fn keep_in_memory(&mut self, s: u32) {
+        let l = &mut self.r.cx.m.locals;
+        l[s as usize].width = 0;
+        if l[s as usize].glued != 0 {
+            l[s as usize - 1].width = 0;
+        } else if let Some(n) = l.get_mut(s as usize + 1).filter(|n| n.glued != 0) {
+            n.width = 0;
+        }
+    }
+
+    /// Tells debuggers where the variables are.
+    fn debug_variables(&mut self) {
+        if !self.has_variables() {
+            return;
+        }
+        let mir = self.mir;
+        let mut known: FxHashMap<(rustc_span::Symbol, mir::SourceScope, Ty<'tcx>), usize> = Default::default();
+        for v in &mir.var_debug_info {
+            let (place, projection) = match &v.value {
+                mir::VarDebugInfoContents::Place(p) => (self.locals[p.local.index()], p.projection.as_slice()),
+                mir::VarDebugInfoContents::Const(c) => {
+                    let c = self.operand(&Operand::Constant(Box::new(*c)));
+                    match c.k {
+                        Kind::Mem(p) => (p, &[][..]),
+                        Kind::Imm(x) => {
+                            let p = Place { base: Base::Slot(u32::MAX), off: 0, meta: None, layout: c.layout };
+                            let bytes = x.to_le_bytes()[..c.layout.size.bytes() as usize].to_vec();
+                            self.debug_variable(v, p.layout, Value::Bytes(bytes), &mut known);
+                            continue;
+                        }
+                    }
+                }
+            };
+            let (slot, mut offsets) = match place.base {
+                Base::Slot(s) => (s, vec![place.off]),
+                Base::Ptr(s) => (s.0, vec![s.1 as i64, place.off]),
+            };
+            let mut l = place.layout;
+            for p in projection {
+                match *p {
+                    mir::ProjectionElem::Deref => {
+                        offsets.push(0);
+                        l = self.layout(l.ty.builtin_deref(true).unwrap());
+                    }
+                    mir::ProjectionElem::Field(f, _) => {
+                        *offsets.last_mut().unwrap() += l.fields.offset(f.index()).bytes() as i64;
+                        l = self.field_layout(l, f.index());
+                    }
+                    mir::ProjectionElem::Downcast(_, x) => l = l.for_variant(&*self.r.cx, x),
+                    mir::ProjectionElem::ConstantIndex { offset, .. } => {
+                        *offsets.last_mut().unwrap() += l.fields.offset(offset as usize).bytes() as i64;
+                        l = self.field_layout(l, 0);
+                    }
+                    _ => unreachable!("{p:?} in debug info"),
+                }
+            }
+            self.keep_in_memory(slot);
+            self.debug_variable(v, l, Value::Slot(slot, offsets), &mut known);
+        }
+    }
+
+    /// Notes one variable, or a part of it, of which `l` describes the value.
+    fn debug_variable(&mut self, v: &mir::VarDebugInfo<'tcx>, l: TyAndLayout<'tcx>, value: Value, known: &mut FxHashMap<(rustc_span::Symbol, mir::SourceScope, Ty<'tcx>), usize>) {
+        let mut piece = Piece { at: 0, size: None, value };
+        let ty = match &v.composite {
+            None => l.ty,
+            Some(c) => {
+                let ty = self.mono(c.ty);
+                let mut whole = self.layout(ty);
+                let size = whole.size;
+                for p in &c.projection {
+                    let mir::ProjectionElem::Field(f, _) = p else { unreachable!("{p:?} in debug info") };
+                    piece.at += whole.fields.offset(f.index()).bytes() as u32;
+                    whole = self.field_layout(whole, f.index());
+                }
+                if whole.size.bytes() == 0 {
+                    return;
+                }
+                if whole.size != size {
+                    piece.size = Some(whole.size.bytes() as u32);
+                }
+                ty
+            }
+        };
+        let key = (v.name, v.source_info.scope, ty);
+        if piece.size.is_some() && let Some(&at) = known.get(&key) {
+            self.r.cx.m.debug.as_mut().unwrap().variables[at].pieces.push(piece);
+            return;
+        }
+        let span = rustc_span::hygiene::walk_chain_collapsed(v.source_info.span, self.mir.span);
+        let whole_local = matches!(&v.value, mir::VarDebugInfoContents::Place(p) if p.projection.is_empty());
+        let ty = self.r.cx.type_id(ty);
+        let (func, site) = (self.r.fidx as u32, self.sites[v.source_info.scope.index()]);
         let d = self.r.cx.m.debug.as_mut().unwrap();
-        let callee = d.subject(tcx, callee);
-        let site = d.inlined(tcx, callee, call, parent);
-        self.inline_sites.insert(scope, site);
-        site
+        let (file, line, _) = d.locate(self.tcx, span).unwrap_or((0, 0, 0));
+        known.insert(key, d.variables.len());
+        let argument = v.argument_index.is_some() && v.composite.is_none() && whole_local;
+        d.variables.push(Variable { func, site, name: v.name.to_string(), ty, argument, file, line, pieces: vec![piece] });
     }
 
     fn lower_block(&mut self, bb: BasicBlock, data: &'tcx mir::BasicBlockData<'tcx>) {

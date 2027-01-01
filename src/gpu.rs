@@ -28,7 +28,7 @@ fn compile_cpu(m: Input) -> Code {
         let mut relocs = vec![Reloc::default(); rl as usize];
         cpu_emit(m.ops.as_ptr(), n as u32, funcs.as_ptr(), uses.as_ptr(), off.as_ptr(), op_off.as_ptr(),
             rel_idx.as_ptr(), bytes.as_mut_ptr(), relocs.as_mut_ptr());
-        Code { bytes, relocs, op_offsets: op_off, funcs }
+        Code { bytes, relocs, op_offsets: op_off, funcs, slots: if m.want_slots { off } else { vec![] } }
     }
 }
 
