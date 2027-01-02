@@ -6,8 +6,8 @@
 
 <p align="center">
   <a href="architecture.md">Architecture</a> &middot;
-  <a href="architecture.md#10-milestones">Milestones</a> &middot;
-  <a href="architecture.md#15-current-implementation">Current state</a>
+  <a href="architecture.md#9-milestones">Milestones</a> &middot;
+  <a href="architecture.md#14-current-implementation">Current state</a>
 </p>
 
 ---
@@ -147,8 +147,8 @@ flowchart LR
 - [x] GPU code generation for ordinary `std` programs
 - [x] `gpurust` and `cargo gpurust` commands
 - [x] Linux code generation, tested in CI
-- [ ] Linux on a real NVIDIA GPU ([plan](architecture.md#16-platforms)), the current top priority
-- [x] Rust's own [test suites](architecture.md#11-testing): every test that reaches code generation and does not need LLVM passes on Windows and Linux
+- [ ] Linux on a real NVIDIA GPU ([plan](architecture.md#15-platforms)), the current top priority
+- [x] Rust's own [test suites](architecture.md#10-testing): every test that reaches code generation and does not need LLVM passes on Windows and Linux
 - [x] Code coverage with `-Cinstrument-coverage` and LLVM's tools
 - [x] Unwinding, thread-locals, SIMD and inline assembly
 - [x] Popular crates such as `serde`, `tokio`, `regex` and `rayon`

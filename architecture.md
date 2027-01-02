@@ -1,6 +1,6 @@
 # A Rust compiler on the GPU: architecture plan
 
-Status: M1 is in progress. Ordinary `std` programs compile with GPU-generated machine code (section 15). Performance statements are hypotheses until a milestone gate confirms them.
+Status: M1 is in progress. Ordinary `std` programs compile with GPU-generated machine code (section 14). Performance statements are hypotheses until a milestone gate confirms them.
 
 ## 1. Summary
 
@@ -135,7 +135,7 @@ Each pass is local to a function, except inlining, which only reads already fini
 
 Small recursive functions are inlined into themselves twice, so that one call does several levels. Private functions and constants that nothing uses any more are dropped.
 
-Last, blocks are ordered so that loops test their condition at the end and code that panics is out of the way, and variables get registers. Unlike the allocator for debug builds (section 15), this one knows exactly when each variable is needed. It also uses registers that calls change, for variables that no call interrupts, and vector registers for floating point and 16-byte vectors. Array indexes become part of the address, and divisions by constants become multiplications or shifts. Variables that stay in memory share it with others that are never needed at the same time.
+Last, blocks are ordered so that loops test their condition at the end and code that panics is out of the way, and variables get registers. Unlike the allocator for debug builds (section 14), this one knows exactly when each variable is needed. It also uses registers that calls change, for variables that no call interrupts, and vector registers for floating point and 16-byte vectors. Array indexes become part of the address, and divisions by constants become multiplications or shifts. Variables that stay in memory share it with others that are never needed at the same time.
 
 **On the GPU, these passes need another design.** They walk through a function from start to end, so the simple port is one GPU thread per function. A prototype of one pass, on the 34,301 functions (1.7 million records) of a release build of `tests/crates`, took on a GTX 1060:
 
@@ -483,29 +483,7 @@ The optimizations were developed with these six programs, so they look better he
 
 **Best fit:** large clean builds with many monomorphized functions. **Poor fit:** small incremental edits, where little parallel work exists.
 
-## 9. Development environment
-
-The current machine constrains the project:
-
-| Item | Found | Impact |
-|---|---|---|
-| GPU | GTX 1060 3 GB (compute capability 6.1) | Usable for correctness work, not for performance claims |
-| CUDA | No `nvcc` found | NVRTC 12.9 in `.toolchain/` compiles the kernels at runtime, so no toolkit install is needed. CUDA 13 dropped this GPU generation |
-| Rust | Stable 1.98.1 | Needs a pinned nightly for `rustc_private` |
-| OS | Windows 11, WSL2 not wanted | Develop natively; run Linux programs in CI (section 16) |
-
-At gpucc's density of about 20 warps per SM, this card offers roughly 180 workers, against about 1,600 on an RTX 3090. It may well lose to the local CPU. Benchmarks need a rented or newer GPU with at least 12 GB.
-
-This GPU also predates independent thread scheduling, so locks between lanes of one warp can deadlock. Use lock-free structures only.
-
-### CUDA and GPU support policy
-
-- Kernels must build with both **CUDA 12.x and 13.x**.
-- The minimum architecture is **`sm_61`** (Pascal) for now, so development works on the current machine. CUDA 13 builds start at `sm_75` (Turing).
-- Newer hardware features are optional fast paths, never requirements.
-- If Pascal support becomes a burden, raise the minimum to `sm_75`, which is also gpucc's stated minimum.
-
-## 10. Milestones
+## 9. Milestones
 
 Each milestone ends in a gate. If a gate fails, stop and reconsider rather than continuing.
 
@@ -521,7 +499,7 @@ Each milestone ends in a gate. If a gate fails, stop and reconsider rather than 
 
 **M2 is the main go/no-go point.** M5 is the main research risk. M0-M3 remain a useful product if M5 fails.
 
-## 11. Testing
+## 10. Testing
 
 **Final acceptance gate:** pass the tests in [`rust-lang/rust/tests`](https://github.com/rust-lang/rust/tree/main/tests). Suites that inspect another backend's internals, such as `codegen-llvm`, cannot apply to any non-LLVM backend. Every exclusion must be listed with a reason, and nothing may be skipped silently. 
 **Status on 2027-01-01:** met, in CPU mode on Linux and Windows. All tests that apply pass. For the executable tests in `tests/ui`:
@@ -568,7 +546,7 @@ The other suites do not apply:
 - **Determinism:** build twice with different worker counts and require identical objects.
 - **Fallback rate:** track it as a headline metric, so silent CPU work cannot flatter results.
 
-## 12. Main risks
+## 11. Main risks
 
 | Risk | Mitigation |
 |---|---|
@@ -579,22 +557,22 @@ The other suites do not apply:
 | Miscompilation | Differential testing and fuzzing from M1 |
 | Export and copy cost cancels gains | Measure the exporter in M0; write GMIR directly into pinned memory |
 
-## 13. Decisions
+## 12. Decisions
 
 1. **Goal:** practical faster builds of real crates, not a research demonstration on a Rust subset.
-2. **Vendor support:** NVIDIA only for now. Apple GPUs may follow after Linux (section 16).
+2. **Vendor support:** NVIDIA only for now. Apple GPUs may follow after Linux (section 15).
 3. **Performance measurement:** deferred. M0 and M1 can proceed on the current GPU. The M2 gate still needs a newer GPU with at least 12 GB; the card is not chosen yet.
-4. **CUDA versions:** 12.x and 13.x, with `sm_61` as the initial minimum (section 9).
+4. **CUDA versions:** 12.x and 13.x, with `sm_61` as the initial minimum.
 
-## 14. Next steps
+## 13. Next steps
 
 The measurements in section 8 fail the gate for debug builds: the stages planned next (M2, M4) cover 5% and 0.2% of the time. Release builds gain the most. The order of what follows:
 
 1. **Better release builds** (section 5.2): more inlining, smaller stack frames, and a data-parallel design for the passes.
 2. **Type checking** (M5), which is where most of the time goes. High risk.
-3. **Linux support** (section 16): test on a Linux machine with an NVIDIA GPU. This needs hardware.
+3. **Linux support** (section 15): test on a Linux machine with an NVIDIA GPU. This needs hardware.
 
-## 15. Current implementation
+## 14. Current implementation
 
 | Path | Role |
 |---|---|
@@ -648,7 +626,7 @@ Threads exchange records within a block before encoding, so that neighbouring la
 
 **Usage:** see [README.md](README.md). `gpurust` and `cargo gpurust` wrap `rustc` and `cargo` with the backend flags. `GPURUST_BACKEND` selects `gpu` (default), `cpu`, or `verify`, which runs both and requires identical output. `tests/run.sh` compares program behaviour with LLVM builds.
 
-## 16. Platforms
+## 15. Platforms
 
 **Linux on x86-64 with NVIDIA is the top priority.** Windows and Linux both stay supported.
 
