@@ -547,3 +547,13 @@ mod open {
     }
     fn stops() { let a = { return; }; }
 }
+// Assignments to patterns
+mod taken {
+    struct At { x: u16, list: [u8; 2] }
+    fn swap(mut a: u32, mut b: u32) -> u32 { (a, b) = (b, a % b); [a, b] = [1, 2]; a }
+    fn late() -> (u8, i64) { let p; let q; (p, ..) = (1, "x", 2); (.., q) = ("y", 2.5f32, 3); (p, q) }
+    fn nested(s: &mut At, v: &mut Vec<u64>) { let c; ((s.x, _), [v[0], ..], c, (v[1])) = ((1, 2), [3, 4, 5], 'c', 6); [s.list[1], _] = [7, 8]; _ = v.len(); _ = (1, c); }
+    fn generic<T: Iterator>(mut i: T) -> Option<T::Item> { let (mut n, mut last) = (0, None); loop { let x = i.next(); if x.is_none() { return last } (n, last) = (n + 1, x); } }
+    fn constant(x: u32) -> u32 { (const { 3 + 4 }) + x + const { let y = 5; y } }
+    fn text(s: &str) -> u8 { match s.to_lowercase().as_ref() { "upper" => 1, "camel" | "kebab" => 2, _ => 3 } }
+}

@@ -571,7 +571,13 @@ impl<'v> rustc_hir::intravisit::Visitor<'v> for Typed {
             if e.span.desugaring_kind().is_some() && !from.call_site.from_expansion() { self.list.push((false, e.hir_id, e.span.with_ctxt(from.call_site.ctxt()))) }
             return self.visit_expr(value)
         }
+        // (a, b) = c is { let (x, y) = c; a = x; b = y; }, where the assignments have the places of a and b.
+        if let rustc_hir::ExprKind::Assign(place, ..) = e.kind && place.span == e.span { return self.visit_expr(place) }
         self.list.push((false, e.hir_id, e.span)); rustc_hir::intravisit::walk_expr(self, e)
+    }
+    fn visit_local(&mut self, l: &'v rustc_hir::LetStmt<'v>) {
+        if let rustc_hir::LocalSource::AssignDesugar = l.source { return l.init.into_iter().for_each(|e| self.visit_expr(e)) }
+        rustc_hir::intravisit::walk_local(self, l)
     }
     fn visit_pat(&mut self, p: &'v rustc_hir::Pat<'v>) { self.list.push((true, p.hir_id, p.span)); rustc_hir::intravisit::walk_pat(self, p) }
 }
@@ -725,6 +731,8 @@ impl Compare {
                 let Some(t) = results.node_type_opt(id) else { continue };
                 let file = source.lookup_source_file(span.lo());
                 let Some(start) = file.src.as_ref().and_then(|s| files.get(s.as_bytes())) else { continue };
+                // A literal for $n:tt has the place of $n in the macro.
+                if source.span_to_snippet(span).is_ok_and(|s| s.starts_with('$')) { continue }
                 let at = |p: rustc_span::BytePos| start + (p - file.start_pos).0;
                 let special = t.walk().any(|a| matches!(a.kind(), ty::GenericArgKind::Type(t) if matches!(t.kind(), ty::FnDef(..) | ty::Closure(..) | ty::Coroutine(..) | ty::CoroutineClosure(..) | ty::CoroutineWitness(..)) || t.ty_adt_def().is_some_and(|d| Some(d.did()) == tcx.lang_items().resume_ty())));
                 let text = (!special).then(|| { let t = other.ty(tcx, root.to_def_id(), tcx.erase_and_anonymize_regions(t)); other.text(tcx, t) });
@@ -769,7 +777,7 @@ impl Compare {
                     _ => {
                         open += 1;
                         incomplete.insert(*body);
-                        if std::env::var_os("OPEN").is_some() { println!("open: {} ({t})", String::from_utf8_lossy(&world.text.bytes[key.1 as usize..key.2 as usize]).chars().take(90).collect::<String>()) }
+                        if std::env::var_os("OPEN").is_some() { println!("open: {kind} {} ({t})", String::from_utf8_lossy(&world.text.bytes[key.1 as usize..key.2 as usize]).chars().take(90).collect::<String>()) }
                     }
                 }
             }

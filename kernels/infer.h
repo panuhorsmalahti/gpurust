@@ -13,7 +13,7 @@ struct Flat {
 };
 
 // How a type is expected. The value is only converted to it with HAS. HINT: for `as`. LIKE: a type without a size, behind a reference
-enum Expect : u32 { NOTHING, HINT, LIKE, HAS };
+enum Expect : u32 { NOTHING, HINT, LIKE, HAS, TAKES /* (a, b) in (a, b) = c */ };
 
 enum Mode : u32 { MOVE, BY_REF, BY_REF_MUT, ANY_MODE /* not known */ };
 
@@ -750,10 +750,11 @@ struct Infer : Solver {
         Frame_& g = frames[depth - 1];
         const u32 k = kind(g.node);
         if (is_pattern(k)) { pattern(g, k); return; }
+        if (g.how == TAKES) { takes(g, k); return; }
         switch (k) {
         case E_LITERAL: leave(g, literal(f->from(g.node), g.how == NOTHING ? NONE : known(g.expect))); return;
         case E_PATH: { const u32 x = value(g.node); leave(g, x); return; }
-        case E_PAREN: one(g); return;
+        case E_PAREN: case E_CONST_BLOCK: one(g); return;
         case E_TUPLE: case E_ARRAY: case E_REPEAT: list(g, k); return;
         case E_BINARY: binary(g); return;
         case E_UNARY: unary(g); return;
@@ -1046,14 +1047,44 @@ struct Infer : Solver {
         }
         }
     }
+    // What is left of = in an assignment, if it is not a place: a pattern made of places, for a value of the expected type
+    LX_NOINLINE void takes(Frame_& g, u32 k) {
+        switch (g.line) {
+        case 0:
+            g.c = kids(g.node);
+            g.x = known(g.expect);
+            if (k == E_UNDERSCORE) { leave(g, g.x); return; }
+            if (k != E_TUPLE && k != E_ARRAY && k != E_PAREN) { // the fields of a struct
+                ignore(g.node); spoil(g.x);
+                leave(g, 0);
+                return;
+            }
+            g.y = NONE; // where .. is
+            g.z = 0;
+            for (u32 c = g.c; c != NONE; c = tree.next[c], g.z++) if (rest_of(c)) g.y = g.z;
+            if (k == E_TUPLE && open_var(g.x) && g.y == NONE) { const u32 x = term(TY_TUPLE, 0, g.z); for (u32 i = 0; i < g.z; i++) { const u32 v = fresh(); a[t[x].first + i] = v; } equal(g.x, x); g.x = x; }
+            if (k == E_TUPLE ? t[g.x].kind != TY_TUPLE : k == E_ARRAY && t[g.x].kind != TY_ARRAY && t[g.x].kind != TY_SLICE) { spoil(g.x); g.x = 0; }
+            for (; g.c != NONE; NEXT(g.c), g.merged++) {
+                if (g.merged == NONE) g.merged = 0;
+                if (rest_of(g.c)) continue;
+                if (place_expr(g.c)) {
+                    VISIT(g.c, NONE, NOTHING);
+                    coerce(part_of(g, k), plain(g.c));
+                } else VISIT(g.c, part_of(g, k), TAKES);
+            }
+            leave(g, g.x);
+        }
+    }
+    LX bool rest_of(u32 c) const { return kind(c) == E_RANGE && kids(c) == NONE; }
+    LX u32 part_of(const Frame_& g, u32 k) const { return k == E_PAREN ? g.x : !g.x ? 0 : k == E_ARRAY ? arg(g.x, 0) : element(g.x, g.merged, g.y, g.z); }
     LX_NOINLINE void assign(Frame_& g, u32 k) {
         switch (g.line) {
         case 0:
             g.c = kids(g.node);
             g.x = op_at(after(g.c));
             if (k == E_ASSIGN && !place_expr(g.c)) { // (a, b) = c
-                ignore(g.node);
-                g.ends = 1;
+                VISIT(tree.next[g.c], NONE, NOTHING);
+                VISIT(g.c, plain(tree.next[g.c]), TAKES);
                 leave(g, term(TY_TUPLE, 0, 0));
                 return;
             }
@@ -1726,7 +1757,8 @@ struct Infer : Solver {
                 const u8* p = f->s + f->w[f->from(g.node)].start;
                 const bool text = *p == '"' || ((*p == 'b' || *p == 'r' || *p == 'c') && (p[1] == '"' || p[1] == '#' || (p[1] == 'r' && (p[2] == '"' || p[2] == '#'))));
                 const u32 x = text ? known(g.expect) : peel(g); // texts are references themselves
-                if (number(x) || open_var(x)) {
+                if (text && is_ref(x) && open_var(arg(x, 0))) equal(literal(f->from(g.node), NONE), x); // what .as_ref() gives
+                else if (number(x) || open_var(x)) {
                     bool all = true; // `A..=9` has a constant in it
                     for (u32 i = f->from(g.node); i < f->to(g.node); i++) if (is_literal(i)) equal(literal(i, NONE), x); else all &= at(i) == '-' || at(i) == '.' || at(i) == '=' || invisible(at(i));
                     if (!all) spoil(x);
