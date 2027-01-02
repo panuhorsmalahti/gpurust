@@ -48,3 +48,4 @@ rejects() { # name, file, edition
     echo "$2: $(wc -l < "$out/$name.found") errors, as expected"
 }
 rejects names_errors tests/names/errors.rs 2021
+rejects names_twice tests/names/twice.rs 2021

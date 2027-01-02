@@ -1,5 +1,5 @@
 // Each line with an error says which, and no others can have one.
-#![feature(associated_const_underscore)]
+#![feature(associated_const_underscore, negative_impls)]
 use std::fmt::{self, Debug, Display};
 use std::ops::{Add, Deref};
 
@@ -84,7 +84,7 @@ impl<T> Add<T> for Box<T> { type Output = u8; fn add(self, t: T) -> u8 { 1 } } /
 impl<T> fmt::Binary for T { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { Ok(()) } } //~ E0210
 impl Vec<u8> { fn own() {} } //~ E0116
 impl u8 { fn own() {} } //~ E0390
-impl<T> T { fn own() {} } //~ E0118
+impl<T> T { fn all() {} } //~ E0118
 impl dyn Own<u8> { fn own() {} }
 
 // Parameters
@@ -106,5 +106,49 @@ pub fn bare(a: Vec) {} //~ E0107
 pub fn bound<T: Own>(t: T) {} //~ E0107
 pub fn iterates<T: Iterator<u8>>(t: T) {} //~ E0107
 pub fn adds<T: Add>(t: T) {}
+
+// Not used
+pub struct Unused<T> { a: u8 } //~ E0392
+pub struct Lived<'a, T>(T); //~ E0392
+pub enum Chosen<T, U> { A(T), B } //~ E0392
+pub struct Where<T>(u8) where T: Copy; //~ E0392
+pub struct Through<T, I: Deref<Target = T>>(I::Target) where I: Own<T>;
+pub struct Number<const N: usize>;
+pub struct Marked<'a, T>(std::marker::PhantomData<&'a T>);
+
+// Two impls for one type
+pub trait Needs {}
+impl Needs for u8 {}
+pub trait Exact<T = u8> {}
+impl<T> Exact<T> for Vec<T> {}
+impl Exact<u8> for Vec<u8> {} //~ E0119
+impl Exact<u16> for Vec<u8> {}
+pub trait Every {}
+impl<T: Needs> Every for T {}
+impl Every for u8 {} //~ E0119
+impl Every for u16 {}
+impl Every for Square {}
+pub trait Later {}
+impl<T> Later for T where T: Iterator<Item = u8> {}
+impl Later for Many {} //~ E0119
+impl Later for Cloned {}
+impl Later for Square {}
+impl Later for Vec<u32> {} //~ E0119
+pub struct Cloned;
+impl Iterator for Cloned { type Item = u16; fn next(&mut self) -> Option<u16> { None } }
+pub trait Pairs {}
+impl<A: Needs> Pairs for (A, u8) {}
+impl<B: Needs> Pairs for (u8, B) {} //~ E0119
+pub trait Sides {}
+impl<A: Needs> Sides for (A, u8) {}
+impl<B: Needs> Sides for (u16, B) {}
+impl Two<u8, u8> {
+    fn here() {}
+    fn twice() {} //~ E0592
+}
+impl Two<u8, u16> { fn here() {} }
+impl<T> Two<u8, T> where T: Clone { fn twice() {} }
+impl<T> !Send for Holds<T> {}
+unsafe impl<T> Send for Holds<T> {} //~ E0751
 
 fn main() {}

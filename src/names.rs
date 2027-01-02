@@ -268,7 +268,7 @@ static NAMES: Program = Program {
         ("macros.h", include_str!("../kernels/macros.h")), ("resolve.h", include_str!("../kernels/resolve.h")), ("bodies.h", include_str!("../kernels/bodies.h")), ("types.h", include_str!("../kernels/types.h")), ("solve.h", include_str!("../kernels/solve.h")), ("infer.h", include_str!("../kernels/infer.h")), ("checks.h", include_str!("../kernels/checks.h")), ("inputs.h", include_str!("../kernels/inputs.h")), ("chain.h", include_str!("../kernels/chain.h")), SCAN],
     kernels: &["l_exits", "l_files", "l_roots", "l_places", "l_follow", "l_entries", "l_starts", "l_list", "i_next", "i_real", "i_items",
         "n_steps", "n_in_modules", "n_in_bodies", "n_blocks", "n_is_item", "n_items", "n_ends", "n_largest", "n_around", "n_is_scope", "n_scopes", "n_visible", "n_collect", "n_lists", "n_definitions", "n_macros", "n_resolve", "n_answer", "n_calls", "b_parents", "b_owners", "b_constants", "b_bindings", "b_answers", "t_is_param", "t_params", "t_bounds", "t_order", "t_lower", "t_write", "s_hides", "s_count", "s_fill", "s_sort", "s_tables", "s_check",
-        "i_sizes", "i_group", "i_link", "i_tree", "i_count", "i_fill", "i_traits", "i_member_group", "i_trait_group", "i_check", "c_outer", "c_check",
+        "i_sizes", "i_group", "i_link", "i_tree", "i_count", "i_fill", "i_traits", "i_member_group", "i_trait_group", "i_check", "c_outer", "c_check", "c_overlaps",
         "k_scan_reduce", "k_scan_totals", "k_scan_apply"],
 };
 
@@ -518,11 +518,21 @@ impl GpuNames {
                     (o.trait_head, o.trait_next) = list(trait_group, traits, o.trait_buckets as usize, 0)?;
                     g.upload(oi, &[o])?;
                     const ERRORS: usize = 4096;
-                    let (errors, error_list) = (g.zeros(1)?, g.alloc(size_of::<Checked>() * ERRORS)?);
+                    const CHECKERS: usize = 1024;
+                    let (errors, error_list) = (g.zeros(2)?, g.alloc(size_of::<Checked>() * ERRORS)?);
                     let outer = none(nodes)?;
                     g.run("c_outer", nodes, &[input, known, b, t, si, outer])?;
                     let (item_head, item_next) = list(outer, nodes, nodes, key)?;
                     g.run("c_check", nodes, &[input, known, b, t, si, oi, errors, error_list, ERRORS as u64, item_head, item_next])?;
+                    let jobs_of = impls - f.impls.len() + members;
+                    g.with_memory(CHECKERS * check_room(2), |rooms| {
+                        for from in (0..jobs_of).step_by(8192) {
+                            g.upload(errors + 4, &[from as u32])?;
+                            g.run("c_overlaps", CHECKERS, &[input, known, b, t, si, oi, errors, error_list, ERRORS as u64, impls as u64, members as u64, (from + 8192).min(jobs_of) as u64, rooms, CHECKERS as u64])?;
+                            g.download::<u32>(errors, 1)?;
+                        }
+                        Ok(())
+                    })?;
                     found = g.download(error_list, (g.download::<u32>(errors, 1)?[0] as usize).min(ERRORS))?;
                     let (left, out, stride) = (g.alloc(4 * count.max(1))?, g.alloc(size_of::<Checked>() * nodes)?, INFER + check_room(INFER_ROOM));
                     const BODIES: usize = 1024;

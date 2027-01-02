@@ -347,7 +347,7 @@ static void check_bodies(Infer& x, const Flatten& r, const World& world, const u
         }
     }
 }
-static void infer_types(const LocalFacts& facts, const World& world, const Asked& o) {
+static void infer_types(const LocalFacts& facts, const World& world, const Asked& o, u32 impl_count) {
     Flatten r;
     (LocalFacts&)r = facts;
     const u32 nodes = r.node_count;
@@ -384,6 +384,12 @@ static void infer_types(const LocalFacts& facts, const World& world, const Asked
     for (u32 j : items) { u32& h = item_head[r.outer_of(j)]; item_next[j] = h; h = j; }
     c.inside = {item_head.data(), item_next.data(), nullptr};
     for (u32 j = 0; j < nodes; j++) { c.check(j); for (u32 k = 0; k < c.n; k++) { const Checked y = {c.where[k], c.code[k], 0, {}, 0, 0}; o.keep(o.found_to, &y, 1); } }
+    std::vector<u32> memory(Room::words(SMALL_ROOM));
+    Room room;
+    room.place(memory.data(), SMALL_ROOM); // as on the GPU, so that both find the same
+    Overlaps q;
+    q.f = &r; q.m = &x.m; q.first_impl = o.impl_count; q.impl_count = impl_count; q.member_count = (u32)members.size();
+    for (u32 j = 0; j < q.jobs(); j++) { q.job(world, &room, j); if (q.code) { const Checked y = {q.node, q.code, 0, {}, 0, 0}; o.keep(o.found_to, &y, 1); } }
     std::vector<u32> jobs;
     for (u32 j = 0; j < nodes; j++) if (r.body_of(x.tree, j) != NONE) jobs.push_back(j);
     check_bodies(x, r, world, jobs.data(), (u32)jobs.size(), o.keep, o.typed_to, o.keep_parts, o.typed_parts_to);
@@ -457,7 +463,7 @@ static void check_types(const Types& types, const std::vector<Part>& written, co
             o.keep(o.to, &c, 1); o.keep_parts(o.parts_to, room.out, c.type_count);
         }
     }
-    infer_types(r, world, o);
+    infer_types(r, world, o, (u32)impls.size());
 }
 struct Lowered { const Asked* asked; const Info* info; const u32 *defaults, *supers; const Term* terms; u32 term_count, arg_count; const u32* args; u32* at; void* to; void (*keep)(void* to, const Part* out, u32 count); };
 static bool lower_types(const Bodies& b, const Answer* answers, const u32* node_of, const Lowered& o) {

@@ -456,3 +456,20 @@ extern "C" __global__ void c_check(const Input* in, const Meaning* known, const 
     c.check(j);
     for (u32 k = 0; k < c.n; k++) { const u32 at = atomicAdd(state, 1); if (at < room) out[at] = {c.where[k], c.code[k], 0, {}, 0, 0}; }
 }
+// See Overlaps. Each thread takes jobs until `end`. state: how many errors there are, and the next job
+extern "C" __global__ void c_overlaps(const Input* in, const Meaning* known, const BodiesInput* b, const TypesInput* x, const SolveInput* s, const InferInput* o, u32* state, Checked* out, u32 room_out,
+                                      u32 impl_count, u32 member_count, u32 end, u32* rooms, u32 workers) {
+    const u32 me = self();
+    if (me >= workers) return;
+    const Flatten r = flatten(*in, known, *b, *x, *s);
+    Room room;
+    room.place(rooms + me * Room::words(SMALL_ROOM), SMALL_ROOM);
+    Overlaps c;
+    c.f = &r; c.m = &o->m; c.first_impl = s->first_impl; c.impl_count = impl_count; c.member_count = member_count;
+    for (;;) {
+        const u32 j = atomicAdd(&state[1], 1);
+        if (j >= end) return;
+        c.job(s->world, &room, j);
+        if (c.code) { const u32 at = atomicAdd(state, 1); if (at < room_out) out[at] = {c.node, c.code, 0, {}, 0, 0}; }
+    }
+}

@@ -13,7 +13,7 @@ enum {
     TY_ASYNC,             // a block. args: only the result
 };
 enum FactFlags : u32 { W_INT = 1, W_FLOAT = 2, W_STR = 4, W_STRUCT = 8, W_ADT = 16, W_PHANTOM = 32, W_EXTERN_TYPE = 64, W_TRAIT = 128, W_AUTO = 256, W_TRAIT_ALIAS = 512, W_DERIVE = 1024 /* value: the trait */, W_OPAQUE = 2048, W_ASYNC = 4096,
-    W_VARIANT = 8192 /* value: the enum */, W_VALUE = 16384 /* functions, constants and so on. value: their type */, W_UNION = 32768, W_CONST = 65536, W_ALIAS = 131072 /* value: what it is */, W_FUNDAMENTAL = 262144 /* Box and Pin, which count as what is in them */ };
+    W_VARIANT = 8192 /* value: the enum */, W_VALUE = 16384 /* functions, constants and so on. value: their type */, W_UNION = 32768, W_CONST = 65536, W_ALIAS = 131072 /* value: what it is */, W_FUNDAMENTAL = 262144 /* Box and Pin, which count as what is in them, and traits such as Fn, for which a new impl is a breaking change */ };
 // Traits and others that the language knows, by their place in World::lang
 enum Lang : u32 { L_SIZED, L_META_SIZED, L_POINTEE_SIZED, L_COPY, L_CLONE, L_FN_ONCE, L_FN_MUT, L_FN, L_OUTPUT, L_TUPLE, L_POINTEE, L_METADATA, L_DISCRIMINANT_KIND, L_DISCRIMINANT, L_DESTRUCT,
     L_UNSIZE, L_FN_PTR, L_FUTURE, L_FUTURE_OUTPUT, L_USIZE, L_U8,
@@ -102,6 +102,7 @@ struct Solver {
     u64 unsized_params, no_size; // of the item whose bounds count: those with ?Sized, and those with PointeeSized
     bool over, unsure;   // over: too much for the room. unsure: has something in it that is not known here
     bool infer;          // whether _ is a new variable
+    bool coherence;      // whether what other crates could add counts
     u32 alias, alias_term; // while reading the bounds of an associated type or `impl Trait`: itself
     u32 around, around_term; // the one that it is an associated type of, if that has the bounds
     u32 steps;
@@ -111,7 +112,7 @@ struct Solver {
         nt = 1; na = SPARE_ARGS; t[0] = {TY_NONE, 0, 0, 0};
         early = false;
         nv = trail = goal_count = cand_count = bound_count = equal_count = env_bounds = env_equals = steps = 0;
-        from = alias = around = NONE; unsized_params = no_size = 0; over = unsure = infer = false;
+        from = alias = around = NONE; unsized_params = no_size = 0; over = unsure = infer = coherence = false;
     }
     // --- terms ---
     LX u32 term(u32 kind, u32 value, u32 count) {
@@ -632,6 +633,20 @@ struct Solver {
         for (u32 d = depth; open && d; d--) { const u32 o = r->goals[r->frames[d].goal].term; if (t[o].kind == TY_BOUND && t[o].value == t[x].value && alike(x, o, r->frames[d].snap.trail)) return true; }
         return false;
     }
+    // For coherence: whether this crate knows all impls that there can be for a bound. Crates that use this one have their own types, and
+    // the crates of a trait and a type can add an impl without that being a breaking change.
+    LX bool knowable(u32 b) const {
+        const u32 trait = t[b].value;
+        bool ours = trait >= w.foreign || w.fact(trait).flags & W_FUNDAMENTAL;
+        for (u32 k = 0; k < t[b].count; k++) {
+            u32 x = shallow(arg(b, k));
+            while ((t[x].kind == TY_REF || t[x].kind == TY_REF_MUT || (t[x].kind == TY_THING && w.fact(t[x].value).flags & W_FUNDAMENTAL)) && t[x].count) x = shallow(arg(x, 0));
+            if (t[x].kind == TY_VAR && !r->var_kind[t[x].value]) return false;
+            if (t[x].kind == TY_THING && t[x].value >= w.foreign) ours = true;
+            if (t[x].kind == TY_DYN) for (u32 i = 0; i < t[x].count; i++) ours |= t[shallow(arg(x, i))].value >= w.foreign;
+        }
+        return ours;
+    }
     LX u32 select(u32 gi, u32& first) {
         const Goal g = r->goals[gi];
         const bool projects = t[g.term].kind == TY_PROJECTION;
@@ -642,6 +657,7 @@ struct Solver {
         from = gi;
         if (k == TY_NONE || k == TY_CONST || (k == TY_OPAQUE && t[self].value == NONE)) { unsure = true; return R_MAYBE; }
         if (k == TY_VAR && !r->var_kind[t[self].value]) return R_MAYBE;
+        if (coherence && !knowable(b)) return R_MAYBE;
         if (!projects) {
             const u32 x = known(gi);
             if (x != NONE) return x;

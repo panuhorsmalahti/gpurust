@@ -297,6 +297,7 @@ impl Other {
             DefKind::Trait | DefKind::TraitAlias => {
                 f.flags = 128 | if kind == DefKind::TraitAlias { 512 } else if tcx.trait_is_auto(id) { 256 } else { 0 };
                 f.value = self.def(tcx, id);
+                if tcx.trait_def(id).is_fundamental { f.flags |= 262144 }
                 // Its items, see TraitItem in kernels/checks.h
                 let mut items = vec![];
                 for i in tcx.associated_items(id).in_definition_order() {

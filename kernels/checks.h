@@ -226,10 +226,63 @@ struct Checks : Flatten {
         return Parser::path_name(at(i)) && !w[i].mark ? i : NONE; // names from a `macro` can be different ones
     }
 
+    // --- names that are there twice ---
+    // The pattern that node j is in: the outermost node of it
+    LX u32 whole_pattern(u32 j) const {
+        for (u32 p = parent[j]; p != NONE && (is_pattern(kind(p)) || kind(p) == N_GROUP); p = parent[p]) if (kind(p) != N_GROUP) j = p;
+        return j;
+    }
+    LX bool around_node(u32 p, u32 j) const { while (j != NONE && j != p) j = parent[j]; return j != NONE; }
+    // Whether two nodes are on different sides of a |
+    LX bool sides(u32 a, u32 b) const {
+        for (u32 p = parent[a]; p != NONE; p = parent[p]) if (around_node(p, b)) return kind(p) == P_OR || (kind(p) == N_GROUP && parent[p] != NONE && kind(parent[p]) == P_OR);
+        return true;
+    }
+    LX_NOINLINE void twice(u32 j) {
+        const Binding& x = bindings[j];
+        if (x.kind == B_NONE || x.kind == B_LABEL || text(x.word, "_")) return;
+        const bool local = x.kind == B_LOCAL;
+        const u32 whole = local ? whole_pattern(j) : NONE, p = local ? up(whole) : up(j);
+        if (p == NONE || (local && kind(j) != P_IDENT)) return;
+        for (u32 b = binding_head[binding_bucket(x.item, x.name)]; b != NONE; b = binding_next[b]) {
+            const Binding& y = bindings[b];
+            if (b == j || y.name != x.name || y.item != x.item || y.word >= x.word || w[y.word].mark != w[x.word].mark) continue;
+            if (!local) {
+                const bool lifetime = x.kind == B_LIFETIME;
+                if (kind(j) == N_GENERIC && kind(b) == N_GENERIC && y.kind != B_LOCAL && y.kind != B_LABEL && lifetime == (y.kind == B_LIFETIME) && up(b) == p && generics_of(x.word) == generics_of(y.word)) { report(403, j); return; }
+                continue;
+            }
+            if (y.kind != B_LOCAL || kind(b) != P_IDENT) continue;
+            const u32 other = whole_pattern(b);
+            if (other == whole) { if (!sides(j, b)) { report(kind(p) == N_PARAM ? 415 : 416, j); return; } }
+            else if (kind(p) == N_PARAM && up(other) != NONE && kind(up(other)) == N_PARAM && up(up(other)) == up(p)) { report(415, j); return; }
+        }
+        // Those of a method and those of its impl or trait
+        if (x.kind != B_TYPE && x.kind != B_CONST) return;
+        const u32 out = kind(p) == N_ITEM ? outer(p) : NONE;
+        if (out == NONE || kind(j) != N_GENERIC) return;
+        for (u32 b = binding_head[binding_bucket(out, x.name)]; b != NONE; b = binding_next[b]) {
+            const Binding& y = bindings[b];
+            if (kind(b) == N_GENERIC && y.name == x.name && y.item == out && up(b) == out && (y.kind == B_TYPE || y.kind == B_CONST) && w[y.word].mark == w[x.word].mark) { report(403, j); return; }
+        }
+    }
+    // A parameter of a type that is in none of its fields. One in a bound of another can be in the associated types of that one.
+    LX_NOINLINE void unused(u32 j) {
+        const u32 p = up(j);
+        if (p == NONE || kind(p) != N_ITEM || !(bindings[j].kind == B_TYPE || bindings[j].kind == B_LIFETIME)) return;
+        const u32 i = item_kind(p);
+        if (i != I_STRUCT && i != I_ENUM && i != I_UNION) return;
+        if (at(generics_of(bindings[j].word) - 1) == K_FOR) return;
+        for (u32 k = from(p); k < to(p); k++) if (at(k) == '!' || (k != bindings[j].word && at(k) == at(bindings[j].word) && hash(k) == bindings[j].name && (at(k + 1) != ':' || path_sep(k + 1)))) return;
+        report(392, j);
+    }
+
     LX_NOINLINE void check(u32 j) {
         n = 0; left = false;
         const u32 k = kind(j);
         if (k == Y_PATH || k == N_BOUND) { arguments_of(j); return; }
+        if (k == P_IDENT || k == N_GENERIC) twice(j);
+        if (k == N_GENERIC) unused(j);
         if (k == N_VARIANT) { fields_of(j); return; }
         if (k != N_ITEM || which[j] == NONE) return;
         const u32 i = item_kind(j);
@@ -244,5 +297,107 @@ struct Checks : Flatten {
             if (at(word_before(trait)) == '!') return;
         } else owner_of_impl(j, NONE);
         items_of_impl(j, trait == NONE ? NONE : bound_trait(trait));
+    }
+};
+
+// Two impls that could be for the same type: of one trait, or without a trait and with functions of the same name.
+// The solver says when they cannot, so what it does not know is not an error.
+struct Overlaps : Solver {
+    const Flatten* f; const Members* m; u32 first_impl, impl_count, member_count;
+    u32 code, node; // what was found. code: or 0
+
+    // The attributes of an item have this word in them.
+    LX bool marked(u32 item, const char* name) const {
+        for (u32 i = f->around.items[item].start; i > 2;) {
+            const u32 c = f->at(i - 1);
+            if (c == W_DOC || c == G_ITEM) { i--; continue; }
+            const u32 open = c == ']' ? f->w[i - 1].partner : NONE;
+            if (open == NONE || !open || f->at(open - 1) != '#') return false;
+            for (u32 k = open + 1; k < i - 1; k++) if (f->text(k, name)) return true;
+            i = open - 1;
+        }
+        return false;
+    }
+    // With specialization some impls can overlap.
+    LX static bool has_feature(const Flatten& f) {
+        for (u32 k = f.shift; k + 2 < f.n; k++) {
+            if (f.at(k) == W_DOC || invisible(f.at(k))) continue;
+            if (f.at(k) != '#' || f.at(k + 1) != '!' || f.w[k + 2].partner == NONE) return false;
+            const u32 end = f.w[k + 2].partner;
+            for (k += 3; k < end; k++) if (f.text(k, "specialization") || f.text(k, "min_specialization")) return true;
+        }
+        return false;
+    }
+    // Functions and objects can be about any lifetime, or about one. Those are different types, and lifetimes are not known here.
+    LX bool has_binder(u32 at) const {
+        if (at == NONE) return false;
+        for (u32 left = 1; left; left--, at++) {
+            const Part& p = w.parts[at];
+            if ((p.kind == TY_FN && p.count > 1) || p.kind == TY_DYN) return true;
+            left += p.count;
+        }
+        return false;
+    }
+    LX bool possible() { return run() != R_NO && !over && !unsure; }
+    LX_NOINLINE bool both(const Impl& x, const Impl& y) {
+        u32 p, q;
+        start(w, r); coherence = true;
+        const u32 a_ = impl_header(x, p), b_ = impl_header(y, q);
+        if (!unify(a_, b_) || over || unsure) return false;
+        require(w.facts[x.fact], p, a_, x.bound == NONE);
+        require(w.facts[y.fact], q, b_, y.bound == NONE);
+        return possible();
+    }
+    LX u32 impl_of(const Member& x) const { return f->outer(f->node_of_thing(x.thing)); }
+    LX_NOINLINE bool both(const Member& x, const Member& y) {
+        u32 p[2], self[2];
+        const Member* z[2] = {&x, &y};
+        start(w, r); coherence = true;
+        for (u32 i = 0; i < 2; i++) {
+            const Fact& c = w.facts[f->fact_of(impl_of(*z[i]))];
+            p[i] = slice(c.params);
+            for (u32 k = 0; k < c.params; k++) { const u32 v = fresh(); a[p[i] + k] = v; }
+            u32 at = z[i]->self;
+            self[i] = read(at, p[i]);
+        }
+        if (!unify(self[0], self[1]) || over || unsure) return false;
+        for (u32 i = 0; i < 2; i++) require(w.facts[f->fact_of(impl_of(*z[i]))], p[i], NONE, false);
+        return possible();
+    }
+    LX u32 jobs() const { return impl_count - first_impl + member_count; }
+    LX_NOINLINE void job(const World& world, Room* room, u32 j) {
+        code = 0;
+        w = world; r = room;
+        if (j < impl_count - first_impl) trait_impl(first_impl + j); else member(j - (impl_count - first_impl));
+    }
+    LX_NOINLINE void trait_impl(u32 i) {
+        const Impl x = w.impls[i];
+        if (x.trait == NONE || has_binder(x.bound) || (x.trait < f->t.foreign && !x.key)) return; // the last one is E0210
+        const u32 number = x.fact - f->t.foreign;
+        for (u32 k = w.trait_head[impl_bucket(x.trait, 0, w.buckets)]; k != NONE; k = w.trait_next[k]) {
+            const Impl& y = w.impls[k];
+            if (k == i || y.trait != x.trait || (x.key && y.key && x.key != y.key) || (x.negative && y.negative)) continue;
+            // The later one has the error.
+            if (y.fact >= f->t.foreign && (y.fact > x.fact || (y.fact == x.fact && k > i))) continue;
+            if ((y.negative && y.fact < f->t.foreign) || has_binder(y.bound) || !both(x, y)) continue;
+            const u32 trait = x.trait >= f->t.foreign ? f->node_of_thing(x.trait) : NONE;
+            if ((trait != NONE && marked(f->which[trait], "marker")) || has_feature(*f)) return;
+            code = x.negative != y.negative ? 751 : 119; node = f->l.node_of[number];
+            return;
+        }
+    }
+    LX_NOINLINE void member(u32 i) {
+        const Member& x = m->list[i];
+        if (x.thing < f->t.foreign || x.of != NONE || has_binder(x.self)) return;
+        const u32 in = impl_of(x), here = f->node_of_thing(x.thing);
+        for (u32 k = m->head[bucket(0, x.name, m->buckets)]; k != NONE; k = m->next[k]) {
+            const Member& y = m->list[k];
+            if (k == i || y.name != x.name || y.of != NONE || y.thing < f->t.foreign || (x.key && y.key && x.key != y.key)) continue;
+            // The first one has the error.
+            const u32 name = f->around.items[f->which[here]].name, other = f->around.items[f->which[f->node_of_thing(y.thing)]].name;
+            if (impl_of(y) == in || f->w[name].mark != f->w[other].mark || f->from(f->node_of_thing(y.thing)) < f->from(here) || has_binder(y.self) || f->text(name, "_") || !both(x, y)) continue;
+            code = 592; node = here;
+            return;
+        }
     }
 };
