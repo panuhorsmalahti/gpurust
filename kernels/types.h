@@ -712,7 +712,8 @@ struct Types : Bodies {
         main(TY_VALUE, (u32)v);
     }
 
-    LX static bool has_signature(u32 k) { return k == N_ITEM || k == N_FIELD || k == N_BOUND; }
+    // Also the types in bodies, see infer.h
+    LX static bool has_signature(u32 k) { return k == N_ITEM || k == N_FIELD || k == N_BOUND || (k >= Y_SLICE && k <= Y_VARIADIC); }
     // extra: the first of its other terms
     LX static u32 signature(u32 k, u32 main, u32 extra) { return k == N_BOUND ? extra : main; }
     // The terms of node j: its main one, and as many others as it needs

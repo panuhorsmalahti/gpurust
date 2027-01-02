@@ -1,6 +1,7 @@
 //! `gpurust-resolve [--cpu] <folder>/<name> <standard library>`: resolves the imports of a crate, and compares the names in all its modules
 //! with those that rustc finds. The folder has the arguments and `cfg` of every rustc as .args and .cfg files.
 //! Names that only derive macros and other proc macros make are missing. `MISSING` is how many there can be.
+//! `OPEN` is how many types in bodies can be left open. Without it, they are only counted.
 #![feature(rustc_private)]
 extern crate rustc_ast;
 extern crate rustc_data_structures;
@@ -205,6 +206,18 @@ impl Other {
         out.into_iter().map(|t| self.place(t)).collect()
     }
     fn list(&mut self, v: Vec<u32>) -> (u32, u32) { let l = &mut self.types.world.lists; l.extend(&v); ((l.len() - v.len()) as u32, v.len() as u32) }
+    /// The types of fields, and then the hashes of their names. The number is only that of the fields.
+    fn fields<'a>(&mut self, tcx: TyCtxt, of: DefId, fields: impl Iterator<Item = &'a ty::FieldDef>) -> (u32, u32) {
+        let (mut types, mut names) = (vec![], vec![]);
+        for x in fields {
+            let t = self.ty(tcx, of, tcx.type_of(x.did).skip_binder());
+            types.push(self.place(t));
+            let h = if x.vis.is_public() { name_hash(x.name.as_str()) } else { 0 }; // others cannot be used here
+            names.extend([h as u32, (h >> 32) as u32]);
+        }
+        let count = types.len() as u32;
+        (self.list([types, names].concat()).0, count)
+    }
     fn fact(&mut self, tcx: TyCtxt, res: Res<!>) -> Fact {
         let mut f = Fact::default();
         let (kind, id) = match res {
@@ -220,6 +233,33 @@ impl Other {
             }
             return f
         }
+        // What stands for a value
+        if matches!(kind, DefKind::Fn | DefKind::AssocFn | DefKind::Ctor(..) | DefKind::Const { .. } | DefKind::AssocConst { .. } | DefKind::Static { .. } | DefKind::Variant) {
+            let mut of = id;
+            while matches!(tcx.def_kind(of), DefKind::Ctor(..) | DefKind::Variant) { of = tcx.parent(of) }
+            let params: Vec<_> = all_params(tcx, of).into_iter().filter(|p| !is_lifetime(p)).collect();
+            f.params = params.len() as u32;
+            for (k, p) in params.iter().enumerate().take(32) { if matches!(p.kind, ty::GenericParamDefKind::Const { .. }) { f.consts |= 1 << k } }
+            if kind == DefKind::Variant {
+                f.flags = 8192;
+                f.value = self.def(tcx, of);
+                let v = tcx.adt_def(of).variant_with_id(id);
+                (f.list, f.list_count) = self.fields(tcx, of, v.fields.iter());
+                return f
+            }
+            f.flags = 16384 | if matches!(kind, DefKind::Const { .. } | DefKind::AssocConst { .. }) { 65536 } else { 0 };
+            let function = matches!(kind, DefKind::Fn | DefKind::AssocFn | DefKind::Ctor(_, CtorKind::Fn));
+            let t = if function { self.signature(tcx, of, tcx.fn_sig(id).skip_binder().skip_binder()) } else { self.ty(tcx, of, tcx.type_of(id).skip_binder()) };
+            f.value = self.place(t);
+            // Every function has a type of its own.
+            if function { self.types.world.parts[f.value as usize].value |= 1 << 31 }
+            let clauses: Vec<ty::Clause> = tcx.explicit_clauses_of(of).clauses.iter().map(|c| c.0).collect();
+            let may_not = tcx.generics_of(of).own_params.iter().filter(|p| matches!(p.kind, ty::GenericParamDefKind::Type { .. })).map(|p| Ty::new_param(tcx, p.index, p.name)).collect();
+            let c = self.conditions(tcx, of, &clauses, may_not);
+            (f.conds, f.cond_count) = self.list(c);
+            if matches!(kind, DefKind::AssocFn | DefKind::AssocConst { .. }) { f.parent = self.def(tcx, tcx.parent(id)) }
+            return f
+        }
         if !matches!(kind, DefKind::Struct | DefKind::Enum | DefKind::Union | DefKind::Trait | DefKind::TraitAlias | DefKind::AssocTy | DefKind::OpaqueTy | DefKind::Impl { .. } | DefKind::ForeignTy) { return f }
         let params: Vec<_> = all_params(tcx, id).into_iter().filter(|p| !is_lifetime(p)).collect();
         f.params = params.len() as u32;
@@ -233,9 +273,9 @@ impl Other {
         match kind {
             DefKind::Struct | DefKind::Enum | DefKind::Union => {
                 let d = tcx.adt_def(id);
-                f.flags = 16 | if kind == DefKind::Struct { 8 } else { 0 } | if d.is_phantom_data() { 32 } else { 0 };
-                let fields = d.all_fields().map(|x| { let t = self.ty(tcx, id, tcx.type_of(x.did).skip_binder()); self.place(t) }).collect();
-                (f.list, f.list_count) = self.list(fields);
+                f.value = self.def(tcx, id);
+                f.flags = 16 | match kind { DefKind::Struct => 8, DefKind::Union => 32768, _ => 0 } | if d.is_phantom_data() { 32 } else { 0 };
+                (f.list, f.list_count) = self.fields(tcx, id, d.all_fields());
             }
             DefKind::Trait | DefKind::TraitAlias => {
                 f.flags = 128 | if kind == DefKind::TraitAlias { 512 } else if tcx.trait_is_auto(id) { 256 } else { 0 };
@@ -272,6 +312,16 @@ impl Other {
         for id in [l.sized_trait(), l.meta_sized_trait(), l.pointee_sized_trait(), l.copy_trait(), l.clone_trait(), l.fn_once_trait(), l.fn_mut_trait(), l.fn_trait(), l.fn_once_output(), l.tuple_trait(), l.pointee_trait(), l.metadata_type(),
             l.discriminant_kind_trait(), l.discriminant_type(), l.destruct_trait(), l.unsize_trait(), l.fn_ptr_trait(), l.future_trait(), l.future_output()] { let t = id.map_or(NONE, |id| self.def(tcx, id)); self.types.world.lang.push(t) }
         for t in [tcx.types.usize, tcx.types.u8] { let t = self.ty(tcx, CRATE_DEF_ID.to_def_id(), t); let t = self.types.terms[t as usize].value; self.types.world.lang.push(t) }
+        let t = &tcx.types;
+        for t in [t.bool, t.char, t.str_, t.i8, t.i16, t.i32, t.i64, t.i128, t.isize, t.u16, t.u32, t.u64, t.u128, t.f16, t.f32, t.f64, t.f128] { let t = self.ty(tcx, CRATE_DEF_ID.to_def_id(), t); let t = self.types.terms[t as usize].value; self.types.world.lang.push(t) }
+        let assoc = |of: Option<DefId>, name: &str| of.and_then(|of| tcx.associated_item_def_ids(of).iter().copied().find(|a| tcx.opt_item_name(*a).is_some_and(|n| n.as_str() == name) && tcx.def_kind(*a) == DefKind::AssocTy));
+        let (iterator, into) = (tcx.get_diagnostic_item(rustc_span::sym::Iterator), tcx.get_diagnostic_item(rustc_span::sym::IntoIterator));
+        let (try_, neg, not) = (l.branch_fn().map(|f| tcx.parent(f)), l.neg_trait(), l.not_trait());
+        let mut list = vec![l.deref_trait(), l.deref_target(), l.index_trait(), assoc(l.index_trait(), "Output"), iterator, assoc(iterator, "Item"), into, assoc(into, "IntoIter"), try_, assoc(try_, "Output"), neg, assoc(neg, "Output"), not, assoc(not, "Output"),
+            l.partial_eq_trait(), l.partial_ord_trait(), l.range_struct(), l.range_from_struct(), l.range_to_struct(), l.range_full_struct(), l.range_inclusive_struct(), l.range_to_inclusive_struct()];
+        for o in [l.add_trait(), l.sub_trait(), l.mul_trait(), l.div_trait(), l.rem_trait(), l.bitxor_trait(), l.bitand_trait(), l.bitor_trait(), l.shl_trait(), l.shr_trait()] { list.extend([o, assoc(o, "Output")]) }
+        list.extend([l.add_assign_trait(), l.sub_assign_trait(), l.mul_assign_trait(), l.div_assign_trait(), l.rem_assign_trait(), l.bitxor_assign_trait(), l.bitand_assign_trait(), l.bitor_assign_trait(), l.shl_assign_trait(), l.shr_assign_trait()]);
+        for id in list { let t = id.map_or(NONE, |id| self.def(tcx, id)); self.types.world.lang.push(t) }
         for (of, assoc) in questions(tcx) { let q = Question { of: self.def(tcx, of), assoc: assoc.map_or(NONE, |a| self.def(tcx, a)) }; self.types.world.questions.push(q) }
     }
     /// What signatures need to know about each thing
@@ -452,6 +502,20 @@ fn same_checks(a: &Resolved, b: &Resolved) -> bool {
 
 struct Compare { cpu: bool, base: PathBuf, library: Vec<PathBuf>, result: i32 }
 
+/// All expressions and patterns of a body, without those of closures, which have bodies of their own
+struct Typed { list: Vec<(bool, rustc_hir::HirId, rustc_span::Span)> } // whether it is a pattern
+impl<'v> rustc_hir::intravisit::Visitor<'v> for Typed {
+    fn visit_expr(&mut self, e: &'v rustc_hir::Expr<'v>) {
+        // x? is a `match` with patterns that are not in the source.
+        if let rustc_hir::ExprKind::Match(value, _, rustc_hir::MatchSource::TryDesugar(_)) = e.kind {
+            let from = e.span.ctxt().outer_expn_data();
+            if e.span.desugaring_kind().is_some() && !from.call_site.from_expansion() { self.list.push((false, e.hir_id, e.span.with_ctxt(from.call_site.ctxt()))) }
+            return self.visit_expr(value)
+        }
+        self.list.push((false, e.hir_id, e.span)); rustc_hir::intravisit::walk_expr(self, e)
+    }
+    fn visit_pat(&mut self, p: &'v rustc_hir::Pat<'v>) { self.list.push((true, p.hir_id, p.span)); rustc_hir::intravisit::walk_pat(self, p) }
+}
 impl rustc_driver::Callbacks for Compare {
     fn after_expansion<'tcx>(&mut self, _: &rustc_interface::interface::Compiler, tcx: TyCtxt<'tcx>) -> rustc_driver::Compilation {
         self.result = self.compare(tcx);
@@ -578,6 +642,81 @@ impl Compare {
         for t in &only_here { println!("trait only here: {t}") }
         println!("{types} types with {yes} traits, {not_done} types and {unsure} answers left open, {limits} of them because of limits: {} only by rustc, {} only here", only_rustc.len(), only_here.len());
         only_rustc.len().max(only_here.len())
+    }
+    /// Compares the types of all expressions and patterns in bodies, by their place in the source. place: the kind, and where a node starts and ends
+    fn bodies(&self, tcx: TyCtxt, other: &mut Other, world: &World, r: &Resolved, place: &dyn Fn(u32) -> (u32, u32, u32), text: &dyn Fn(&[Part]) -> String) -> usize {
+        if r.typed.is_empty() { return 0 }
+        // Where the text of each file is
+        let mut files: HashMap<&[u8], u32> = HashMap::new();
+        for (k, s) in world.text.starts.iter().enumerate() {
+            let end = world.text.starts.get(k + 1).map_or(world.text.bytes.len(), |e| *e as usize);
+            files.insert(&world.text.bytes[*s as usize..end - 1], *s);
+        }
+        let source = tcx.sess.source_map();
+        let mut theirs: BTreeMap<(bool, u32, u32), Vec<Option<String>>> = BTreeMap::new();
+        for owner in tcx.hir_body_owners() {
+            let root = tcx.typeck_root_def_id_local(owner);
+            if matches!(tcx.def_kind(owner), DefKind::AnonConst) { continue }
+            let results = tcx.typeck(owner);
+            let mut all = Typed { list: vec![] };
+            rustc_hir::intravisit::Visitor::visit_body(&mut all, tcx.hir_body_owned_by(owner));
+            for (pattern, id, span) in all.list {
+                if span.from_expansion() || span.is_dummy() { continue }
+                let Some(t) = results.node_type_opt(id) else { continue };
+                let file = source.lookup_source_file(span.lo());
+                let Some(start) = file.src.as_ref().and_then(|s| files.get(s.as_bytes())) else { continue };
+                let at = |p: rustc_span::BytePos| start + (p - file.start_pos).0;
+                let special = t.walk().any(|a| matches!(a.kind(), ty::GenericArgKind::Type(t) if matches!(t.kind(), ty::FnDef(..) | ty::Closure(..) | ty::Coroutine(..) | ty::CoroutineClosure(..) | ty::CoroutineWitness(..)) || t.ty_adt_def().is_some_and(|d| Some(d.did()) == tcx.lang_items().resume_ty())));
+                let text = (!special).then(|| { let t = other.ty(tcx, root.to_def_id(), tcx.erase_and_anonymize_regions(t)); other.text(tcx, t) });
+                theirs.entry((pattern, at(span.lo()), at(span.hi()))).or_default().push(text);
+            }
+        }
+        let (mut same, mut open, mut different, mut special, mut left) = (0, 0, 0, 0, 0);
+        let mut kinds: BTreeMap<u32, [u32; 2]> = BTreeMap::new();
+        let mut why = BTreeMap::new();
+        let mut ours: HashMap<(bool, u32, u32), Vec<(u32, String)>> = HashMap::new();
+        for c in &r.typed {
+            let (kind, from, to) = place(c.node);
+            if c.part > 0 { left += 1; *why.entry(c.part).or_insert(0u32) += 1 }
+            let parts = &r.typed_parts[c.types as usize..(c.types + c.type_count) as usize];
+            // Not known, or constants that are not evaluated
+            let known = !parts.is_empty() && !parts.iter().any(|p| matches!(p.kind, 0 | 18 | 20));
+            ours.entry(((70..90).contains(&kind) || kind == 93, from, to)).or_default().push((kind, if known { text(parts) } else { String::new() }));
+        }
+        for (key, list) in &theirs {
+            for t in list {
+                let Some(t) = t else { special += 1; continue };
+                let mine = ours.get(key);
+                let kind = mine.and_then(|m| m.first()).map_or(0, |m| m.0);
+                let k = kinds.entry(kind).or_default();
+                k[0] += 1;
+                match mine {
+                    Some(m) if m.iter().any(|m| m.1 == *t) => { same += 1; k[1] += 1 }
+                    Some(m) if m.iter().all(|m| !m.1.is_empty()) => {
+                        different += 1;
+                        let words = String::from_utf8_lossy(&world.text.bytes[key.1 as usize..key.2 as usize]).split_whitespace().collect::<Vec<_>>().join(" ");
+                        let (k, s) = world.text.starts.iter().enumerate().take_while(|s| *s.1 <= key.1).last().unwrap();
+                        let line = world.text.bytes[*s as usize..key.1 as usize].iter().filter(|b| **b == b'\n').count() + 1;
+                        println!("type of {} (file {k}, line {line}): {}, or {t} by rustc", words.chars().take(90).collect::<String>(), m[0].1);
+                        if std::env::var_os("LINES").is_some() {
+                            let text = &world.text.bytes[..key.1 as usize];
+                            let mut a = text.len();
+                            for _ in 0..4 { a = text[..a].iter().rposition(|b| *b == b'\n').unwrap_or(0) }
+                            println!("  | {}", String::from_utf8_lossy(&world.text.bytes[a..(key.2 as usize + 60).min(world.text.bytes.len())]).replace('\n', "\n  | "));
+                        }
+                    }
+                    _ => {
+                        open += 1;
+                        if std::env::var_os("OPEN").is_some() { println!("open: {} ({t})", String::from_utf8_lossy(&world.text.bytes[key.1 as usize..key.2 as usize]).chars().take(90).collect::<String>()) }
+                    }
+                }
+            }
+        }
+        if std::env::var_os("KINDS").is_some() { for (k, [all, good]) in kinds { println!("kind {k}: {good} of {all}") }; for (line, n) in why { println!("given up at line {line} of infer.h: {n}") } }
+        println!("{same} of {} types of expressions and patterns found (only by the CPU build so far), {open} left open, {different} different; {special} are of closures or functions, and {left} in bodies that did not fit", same + open + different);
+        let allowed = std::env::var("OPEN").ok().and_then(|m| m.parse().ok()).unwrap_or(usize::MAX);
+        if open > allowed { println!("DIFFERENT: only {allowed} types can be left open") }
+        different + usize::from(open > allowed)
     }
     fn compare(&self, tcx: TyCtxt) -> i32 {
         // What rustc found
@@ -829,6 +968,7 @@ impl Compare {
         for (j, n) in nodes.iter().enumerate() {
             let (a, b) = (r.signature_at[j] as usize, r.signature_at[j + 1] as usize);
             if a == b { continue }
+            if (50..70).contains(&n.kind) { continue } // types in bodies
             if n.kind == 101 {
                 let all = &r.signatures[a..b];
                 let i = r.bodies.len().min(j);
@@ -915,7 +1055,12 @@ impl Compare {
             let n = nodes[node as usize];
             if n.kind == 94 { "field".into() } else { item_name(item_of[&(n.start + from as u32)]) }
         });
-        let wrong_types = wrong_traits + only_rustc.len().max(only_here.len()) + conditions_bad;
+        let wrong_bodies = self.bodies(tcx, &mut other, &world, &r, &|j| { let n = nodes[j as usize]; 
+            let (bytes, last) = (&world.text.bytes, parsed.0[n.end as usize - 1]);
+            // In x.0.1, the word is 0.1.
+            let end = if n.kind == 23 && bytes[last.start as usize] == b'.' { let w = parsed.0[n.end as usize]; w.start + bytes[w.start as usize..].iter().position(|b| *b == b'.').unwrap() as u32 } else { last.end };
+            (n.kind, world.words[n.start as usize + from].start, end) }, &|t: &[Part]| show(t, &mut 0, &called_here));
+        let wrong_types = wrong_bodies + wrong_traits + only_rustc.len().max(only_here.len()) + conditions_bad;
         let (mut ours, mut also): (Listed, BTreeSet<(String, String)>) = Default::default();
         for ((m, name), (a, several)) in asked.iter().zip(&r.answers) {
             for s in 0..3 {

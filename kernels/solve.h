@@ -8,17 +8,22 @@ enum {
     TY_VAR = TY_WITH + 1, // value: its number. Not known yet
     TY_RIGID,             // like TY_PROJECTION, where nothing more is known: T::Item
 };
-enum FactFlags : u32 { W_INT = 1, W_FLOAT = 2, W_STR = 4, W_STRUCT = 8, W_ADT = 16, W_PHANTOM = 32, W_EXTERN_TYPE = 64, W_TRAIT = 128, W_AUTO = 256, W_TRAIT_ALIAS = 512, W_DERIVE = 1024 /* value: the trait */, W_OPAQUE = 2048, W_ASYNC = 4096 };
+enum FactFlags : u32 { W_INT = 1, W_FLOAT = 2, W_STR = 4, W_STRUCT = 8, W_ADT = 16, W_PHANTOM = 32, W_EXTERN_TYPE = 64, W_TRAIT = 128, W_AUTO = 256, W_TRAIT_ALIAS = 512, W_DERIVE = 1024 /* value: the trait */, W_OPAQUE = 2048, W_ASYNC = 4096,
+    W_VARIANT = 8192 /* value: the enum */, W_VALUE = 16384 /* functions, constants and so on. value: their type */, W_UNION = 32768, W_CONST = 65536 };
 // Traits and others that the language knows, by their place in World::lang
 enum Lang : u32 { L_SIZED, L_META_SIZED, L_POINTEE_SIZED, L_COPY, L_CLONE, L_FN_ONCE, L_FN_MUT, L_FN, L_OUTPUT, L_TUPLE, L_POINTEE, L_METADATA, L_DISCRIMINANT_KIND, L_DISCRIMINANT, L_DESTRUCT,
-    L_UNSIZE, L_FN_PTR, L_FUTURE, L_FUTURE_OUTPUT, L_USIZE, L_U8, L_COUNT };
+    L_UNSIZE, L_FN_PTR, L_FUTURE, L_FUTURE_OUTPUT, L_USIZE, L_U8,
+    L_BOOL, L_CHAR, L_STR, L_I8, L_I16, L_I32, L_I64, L_I128, L_ISIZE, L_U16, L_U32, L_U64, L_U128, L_F16, L_F32, L_F64, L_F128,
+    L_DEREF, L_DEREF_TARGET, L_INDEX, L_INDEX_OUTPUT, L_ITERATOR, L_ITERATOR_ITEM, L_INTO_ITERATOR, L_INTO_ITER, L_TRY, L_TRY_OUTPUT, L_NEG, L_NEG_OUTPUT, L_NOT, L_NOT_OUTPUT, L_EQ, L_ORD,
+    L_RANGE, L_RANGE_FROM, L_RANGE_TO, L_RANGE_FULL, L_RANGE_INCLUSIVE, L_RANGE_TO_INCLUSIVE,
+    L_ADD, L_ADD_OUTPUT, L_ADD_ASSIGN = L_ADD + 20 /* the operators are in the order of Op, in infer.h */, L_COUNT = L_ADD_ASSIGN + 10 };
 // What is known of a struct, trait, function, impl and so on. Types are places in World::parts, and lists are in World::lists.
 struct Fact {
     u32 flags, params;       // params: with those of the impl or trait around it
     u32 consts;              // a bit for each parameter that is a constant
     u32 parent;              // the fact of the impl or trait around it, or NONE
     u32 conds, cond_count;   // TY_CONDITION. For associated types, what is known of them
-    u32 list, list_count;    // the fields of a type. For impls, pairs of an associated type and what it is
+    u32 list, list_count;    // the fields of a type. In other crates, the hashes of their names follow. For impls, pairs of an associated type and what it is
     u32 value;               // what an associated type is by default. For traits, their thing
 };
 // bound: the place of its TY_BOUND. NONE for derived ones, where fact is that of the type
@@ -178,7 +183,7 @@ struct Solver {
         if (t[x].kind == TY_VAR) {
             const u32 other = r->var_kind[t[x].value];
             if (kind && other && kind != other) return false;
-        } else if (kind) { if (t[x].kind != TY_THING || !(w.fact(t[x].value).flags & (kind == 1 ? W_INT : W_FLOAT))) return false; }
+        } else if (kind) { if (t[x].kind != TY_NONE && (t[x].kind != TY_THING || !(w.fact(t[x].value).flags & (kind == 1 ? W_INT : W_FLOAT)))) return false; }
         else if (occurs(k, x)) return false;
         if (trail == r->vars()) { over = true; return false; }
         r->bind[k] = x; r->trail[trail++] = k;
@@ -424,6 +429,25 @@ struct Solver {
         t[x].first = p.first; t[x].count = p.count;
         return unify(g.target, x);
     }
+    // Adds the conditions of something with these parameters as goals. derived: for an impl that #[derive] makes, for the type in `header`
+    LX void require(const Fact& f, u32 params, u32 header, bool derived) {
+        u64 may_not = 0, no_meta = 0;
+        for (u32 k = 0; k < f.cond_count; k++) {
+            u32 at = w.lists[f.conds + k];
+            const Part p = w.parts[at++], bound = w.parts[at], s = w.parts[at + 1];
+            if (p.kind != TY_CONDITION || bound.kind != TY_BOUND) { unsure = true; continue; }
+            const u32 size = about_size(p, bound);
+            if (size) { if (s.kind == TY_PARAM && s.value < 64) { may_not |= 1ull << s.value; if (size == 2) no_meta |= 1ull << s.value; } continue; }
+            goal(read(at, params), NONE);
+            for (u32 i = 1; i < p.count; i++) { at++; const u32 left = read(at, params, true), right = read(at, params); goal(left, right); }
+        }
+        for (u32 k = 0; k < f.params; k++) {
+            if (k < 32 && f.consts >> k & 1) continue;
+            const u32 type = a[params + k];
+            if (!(k < 64 && no_meta >> k & 1)) { const u32 s = term(TY_BOUND, w.lang[k < 64 && may_not >> k & 1 ? L_META_SIZED : L_SIZED], 1); a[t[s].first] = type; goal(s, NONE); }
+            if (derived) need(header, type, true);
+        }
+    }
     LX bool commit(u32 gi, const Cand& c) {
         const Goal g = r->goals[gi];
         const bool projects = t[g.term].kind == TY_PROJECTION;
@@ -440,22 +464,7 @@ struct Solver {
         const u32 header = impl_header(x, params);
         if (!unify(b, header)) return false;
         if (x.negative) return false;
-        u64 may_not = 0, no_meta = 0;
-        for (u32 k = 0; k < f.cond_count; k++) {
-            u32 at = w.lists[f.conds + k];
-            const Part p = w.parts[at++], bound = w.parts[at], s = w.parts[at + 1];
-            if (p.kind != TY_CONDITION || bound.kind != TY_BOUND) { unsure = true; continue; }
-            const u32 size = about_size(p, bound);
-            if (size) { if (s.kind == TY_PARAM && s.value < 64) { may_not |= 1ull << s.value; if (size == 2) no_meta |= 1ull << s.value; } continue; }
-            goal(read(at, params), NONE);
-            for (u32 i = 1; i < p.count; i++) { at++; const u32 left = read(at, params, true), right = read(at, params); goal(left, right); }
-        }
-        for (u32 k = 0; k < f.params; k++) {
-            if (k < 32 && f.consts >> k & 1) continue;
-            const u32 type = a[params + k];
-            if (!(k < 64 && no_meta >> k & 1)) { const u32 s = term(TY_BOUND, w.lang[k < 64 && may_not >> k & 1 ? L_META_SIZED : L_SIZED], 1); a[t[s].first] = type; goal(s, NONE); }
-            if (x.bound == NONE) need(header, type, true);
-        }
+        require(f, params, header, x.bound == NONE);
         if (x.bound == NONE) for (u32 k = 0; k < f.list_count; k++) { // fields with T::Name in them
             u32 at = w.lists[f.list + k], end = at;
             for (skip(end); at < end;) {
@@ -781,7 +790,7 @@ struct LocalFacts : Types {
         f.params = all_params(j);
         for (u32 i = 0; i < own; i++) { const u32 p = from(l.param_at[l.rank[first(j)] + i]); if (before + i < 32 && p && at(p - 1) == K_CONST) f.consts |= 1u << (before + i); }
         f.parent = fact_of(outer(j));
-        if (has_fields(k)) f.flags = W_ADT | (k == I_STRUCT ? (u32)W_STRUCT : 0u);
+        if (has_fields(k)) f.flags = W_ADT | (k == I_STRUCT ? (u32)W_STRUCT : k == I_UNION ? (u32)W_UNION : 0u);
         if (is_trait(j)) { f.flags = W_TRAIT | (k == I_TRAIT_ALIAS ? (u32)W_TRAIT_ALIAS : 0u); f.value = thing_of_item(j); }
         if (k == I_TRAIT) for (u32 i = around.items[which[j]].start; i < around.items[which[j]].name; i++) if (at(i) == K_AUTO) f.flags |= W_AUTO;
         if (k == I_TYPE && is_trait(outer(j)) && written[written_at[j]].kind != TY_NONE) f.value = place(j);

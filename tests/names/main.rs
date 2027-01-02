@@ -122,3 +122,10 @@ mod around { pub mod core { pub struct Hidden; } mod inside { use core::mem::swa
 trait WithNames { type macros; fn f() { use macros::inner::dep as in_trait; in_trait!(made_in_trait); made_in_trait() } }
 macro_rules! after_block { ($b:block) => { fn with_block() { fn g() $b use names_dep::dep_items as after; after!(made_after); made_after() } }; }
 after_block!({ });
+
+// `mut` in patterns: until 2024, it makes a copy
+pub fn copies(o: &Option<u8>, p: &mut (u8, char)) {
+    if let Some(mut a) = o { let b = a; }
+    let (mut c, d) = p;
+    let e = c;
+}

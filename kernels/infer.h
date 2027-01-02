@@ -1,0 +1,1256 @@
+// The types of expressions and patterns in bodies. Follows the order of rustc_hir_typeck, since types can depend on it.
+// What is not done here yet has the type TY_NONE. That spreads to all variables that it meets, so that nothing is guessed from
+// incomplete knowledge. Without recursion: each node that is being checked has a frame, and functions continue where they were.
+#pragma once
+#include "solve.h"
+
+#define FN_ITEM (1u << 31) // added to the value of TY_FN, for the type that each function has of its own
+
+// The syntax tree without N_GROUP: what is in them belongs to the node around them
+struct Flat {
+    const u32 *head, *next; // the first node inside, and the next one after each
+    const u32* named;       // for words that are the name of a variant: its node
+};
+
+// How a type is expected. The value is only converted to it with HAS. HINT: for `as`. LIKE: a type without a size, behind a reference
+enum Expect : u32 { NOTHING, HINT, LIKE, HAS };
+enum Mode : u32 { MOVE, BY_REF, BY_REF_MUT, ANY_MODE /* not known */ };
+
+struct Infer : Solver {
+    struct Frame_ {
+        u32 node, line, expect, how; // for patterns: the type of the value, and its Mode
+        u32 c, x, y, z;
+        u32 merged, pushed;          // for what several values can become: what they have in common, and how many there were
+        u32 ends;                    // whether what comes after this is never reached. 0: it is, 1: maybe, 2: it is not
+    };
+    enum { DEEP_NODES = 256 };
+    const LocalFacts* f;
+    Flat tree;
+    u32 *type_of, *seen;  // for each node: its type, and the one seen before it
+    u32* type_of_word;    // for the names of variables
+    u32 last_seen, depth, item, result;
+    u32 broken;           // where something did not fit, so that nothing is known, or 0
+    Frame_ frames[DEEP_NODES];
+
+    LX void fail(u32 line) { if (!broken) broken = line; }
+    // --- terms ---
+    LX u32 look(u32 x) const { return shallow(x); }
+    LX u32 kind_of(u32 x) const { return t[shallow(x)].kind; }
+    LX u32 make(u32 kind, u32 value = 0) { return term(kind, value, 0); }
+    LX u32 make(u32 kind, u32 value, u32 x) { const u32 m = term(kind, value, 1); if (m) a[t[m].first] = x; return m; }
+    LX u32 language(u32 l) { return w.lang[l] == NONE ? 0 : make(TY_THING, w.lang[l]); }
+    LX bool is(u32 x, u32 l) const { const Term& p = t[look(x)]; return p.kind == TY_THING && p.value == w.lang[l]; }
+    LX u32 flags_of(u32 x) const { const Term& p = t[look(x)]; return p.kind == TY_THING ? w.fact(p.value).flags : 0; }
+    LX bool unknown(u32 x) const { return kind_of(x) == TY_NONE; }
+    LX bool is_ref(u32 x) const { const u32 k = kind_of(x); return k == TY_REF || k == TY_REF_MUT; }
+    LX bool open_var(u32 x) const { const u32 y = look(x); return t[y].kind == TY_VAR && !r->var_kind[t[y].value]; }
+    LX u32 number(u32 x) const { const u32 y = look(x); return t[y].kind == TY_VAR ? r->var_kind[t[y].value] : 0; } // 1: integer, 2: float
+    // Like shallow, but solves what is waiting if that is needed
+    LX u32 known(u32 x) { x = look(x); if (open_var(x) && waiting()) { solve(); x = look(x); } return x; }
+    LX bool waiting() const { for (u32 k = 0; k < goal_count; k++) if (!r->goals[k].done) return true; return false; }
+    // Nothing more can be said about the variables in x.
+    LX void spoil(u32 x) {
+        u32 stack[128], n = 0;
+        if (x == NONE) return;
+        for (stack[n++] = x; n;) {
+            x = look(stack[--n]);
+            if (t[x].kind == TY_VAR) { r->bind[t[x].value] = 0; if (trail == r->vars()) { over = true; return; } r->trail[trail++] = t[x].value; continue; }
+            if (n + t[x].count > 128) { fail(__LINE__); return; }
+            for (u32 k = 0; k < t[x].count; k++) stack[n++] = arg(x, k);
+        }
+    }
+    // --- goals ---
+    LX void solve() {
+        const bool before = unsure;
+        from = NONE; steps = 0; cand_count = 0; forget_bounds();
+        const u32 x = run();
+        if (x == R_NO || over) fail(__LINE__);
+        unsure = before;
+        // Those that are done are not needed any more.
+        u32 n = 0;
+        for (u32 k = 0; k < goal_count; k++) if (!r->goals[k].done) { r->goals[n] = r->goals[k]; r->goals[n++].parent = NONE; }
+        goal_count = n; from = NONE;
+        // What an associated type is will never be known if something in the goal is not.
+        for (bool more = true; more && !broken;) {
+            more = false;
+            for (u32 k = 0; k < goal_count; k++) if (r->goals[k].target != NONE && open_var(r->goals[k].target) && has_unknown(r->goals[k].term)) { spoil(r->goals[k].target); more = true; }
+        }
+    }
+    LX bool has_unknown(u32 x) const {
+        u32 stack[128], n = 0;
+        for (stack[n++] = x; n;) { x = look(stack[--n]); if (t[x].kind == TY_NONE || n + t[x].count > 128) return true; for (u32 k = 0; k < t[x].count; k++) stack[n++] = arg(x, k); }
+        return false;
+    }
+    // An associated type of a trait, or NONE if the type does not have the trait, or 0
+    LX u32 associated(u32 trait, u32 name, u32 type, u32 other = NONE) {
+        if (w.lang[trait] == NONE || w.lang[name] == NONE) return 0;
+        const u32 first = goal_count, b = term(TY_BOUND, w.lang[trait], other == NONE ? 1 : 2), p = make(TY_PROJECTION, w.lang[name], b);
+        if (!b || !p) return 0;
+        a[t[b].first] = type;
+        if (other != NONE) a[t[b].first + 1] = other;
+        const Snap s = snap();
+        from = NONE; steps = 0; cand_count = 0; forget_bounds();
+        const bool before = unsure;
+        const u32 v = project(p), x = run(first);
+        const bool sure = !unsure;
+        unsure = before; from = NONE;
+        if (over) { fail(__LINE__); return 0; }
+        if (x == R_NO) { undo(s); return NONE; }
+        if (x == R_MAYBE || !sure) { undo(s); return 0; }
+        goal_count = first;
+        return look(v);
+    }
+    // The same, but it can wait. Returns a variable.
+    LX u32 later(u32 trait, u32 name, u32 type, u32 other = NONE) {
+        if (w.lang[trait] == NONE || w.lang[name] == NONE) return 0;
+        const u32 b = term(TY_BOUND, w.lang[trait], other == NONE ? 1 : 2), p = make(TY_PROJECTION, w.lang[name], b);
+        if (!b || !p) return 0;
+        a[t[b].first] = type;
+        if (other != NONE) a[t[b].first + 1] = other;
+        from = NONE;
+        return project(p);
+    }
+
+    // --- conversions ---
+    LX bool try_unify(u32 x, u32 y) { const Snap s = snap(); const bool before = unsure,
+        ok = (unsure = false, unify(x, y)), part = unsure; unsure = before; if (!ok) undo(s); else if (part) { spoil(x); spoil(y); } return ok; }
+    LX void equal(u32 x, u32 y) { if (!try_unify(x, y)) { spoil(x); spoil(y); } }
+    // What * gives. NONE: nothing, 0: not known
+    LX u32 deref(u32 x) {
+        x = known(x);
+        const u32 k = t[x].kind;
+        if (k == TY_REF || k == TY_REF_MUT) return look(arg(x, 0));
+        if (k == TY_NONE || k == TY_VAR || k == TY_OPAQUE) return number(x) ? NONE : 0;
+        if (k != TY_THING && k != TY_PARAM && k != TY_RIGID) return NONE;
+        if (k == TY_THING && !(w.fact(t[x].value).flags & W_ADT)) return NONE;
+        return associated(L_DEREF, L_DEREF_TARGET, x);
+    }
+    LX static bool is_pointer(u32 k) { return k == TY_REF || k == TY_REF_MUT || k == TY_POINTER || k == TY_POINTER_MUT; }
+    // Converts a value of type x to type e where the language does that, and returns what it is then
+    LX u32 coerce(u32 x, u32 e) {
+        x = look(x); e = known(e);
+        const u32 k = t[x].kind, to = t[e].kind;
+        if (k == TY_NONE || to == TY_NONE) { spoil(x); spoil(e); return e; }
+        if (k == TY_NEVER) return e;
+        if (k == TY_FN && t[x].value & FN_ITEM) {
+            if (to == TY_FN && t[x].count == t[e].count) { for (u32 i = 0; i < t[x].count; i++) equal(arg(x, i), arg(e, i)); return e; }
+            spoil(x); spoil(e);
+            return to == TY_VAR ? 0 : e;
+        }
+        if (k == TY_VAR || to == TY_VAR) { equal(x, e); return e; }
+        if (is_pointer(k) && is_pointer(to)) {
+            u32 from_ = look(arg(x, 0));
+            const u32 want = look(arg(e, 0)), fk = t[from_].kind, wk = t[want].kind;
+            if (wk == TY_SLICE && fk == TY_ARRAY) { equal(arg(from_, 0), arg(want, 0)); return e; }
+            if (wk == TY_DYN && !open_var(from_) && fk != TY_NONE) { if (fk != TY_DYN) { if (fk != TY_VAR) spoil(from_); spoil(want); } else if (!try_unify(from_, want)) { spoil(from_); spoil(want); } return e; }
+            if (try_unify(from_, want)) return e;
+            if (to == TY_REF || to == TY_REF_MUT) for (u32 n = 0; n < 16; n++) {
+                from_ = deref(from_);
+                if (from_ == NONE || !from_) break;
+                if (try_unify(from_, want)) return e;
+            }
+            spoil(x); spoil(e);
+            return e;
+        }
+        equal(x, e);
+        return e;
+    }
+    // Adds a value of type x to what the node becomes
+    LX void merge(Frame_& g, u32 x) {
+        x = look(x);
+        if (!g.pushed++) { g.merged = coerce(x, g.y); return; }
+        if (t[x].kind == TY_FN && t[x].value & FN_ITEM) {
+            const u32 m = look(g.merged);
+            if (t[m].kind == TY_FN && !(t[m].value & FN_ITEM)) { coerce(x, m); return; }
+            spoil(x); x = 0;
+        }
+        if (t[x].kind == TY_NEVER) return;
+        const u32 m = look(g.merged);
+        if (unknown(x) || unknown(m)) { spoil(x); spoil(m); g.merged = 0; return; }
+        if (try_unify(x, m)) return;
+        if (is_ref(x) && is_ref(m)) { coerce(x, m); return; }
+        spoil(x); spoil(m); g.merged = 0;
+    }
+    // What the values of a node are converted to
+    LX u32 target(const Frame_& g) { return g.how == HAS ? g.expect : fresh(); }
+
+    // --- paths ---
+    LX u32 at(u32 i) const { return f->at(i); }
+    LX u32 kids(u32 j) const { return tree.head[j]; }
+    LX u32 kind(u32 j) const { return j == NONE ? NONE : f->kind(j); }
+    LX static bool is_type(u32 k) { return k >= Y_SLICE && k <= Y_VARIADIC; }
+    LX static bool is_pattern(u32 k) { return k >= P_WILD && k <= P_MACRO; }
+    LX static bool is_expr(u32 k) { return k < Y_SLICE; }
+    LX u32 written_type(u32 y, bool holes = true) { // as it is in the program
+        u32 p = f->place(y);
+        infer = holes; from = NONE;
+        const u32 x = read(p, NONE);
+        infer = false;
+        return x;
+    }
+    // The parameters of a thing with this fact, as in `f::<A, B>` at node j
+    LX u32 parameters(u32 j, const Fact& x) {
+        u32 written[32], n = 0;
+        bool good = true;
+        if (j != NONE) for (u32 c = kids(j); c != NONE; c = tree.next[c]) {
+            const u32 k = kind(c);
+            if (k == N_LIFETIME) continue;
+            if (k == E_LITERAL || k == E_BLOCK || k == E_UNARY) { if (kind(j) == E_STRUCT && !before_fields(c)) break; }
+            if (!is_type(k) && !(k == E_LITERAL || k == E_BLOCK || k == N_BLOCK || k == E_UNARY)) break;
+            if (n == 32) good = false; else written[n++] = is_type(k) ? written_type(c) : make(TY_CONST);
+        }
+        const u32 s = slice(x.params);
+        for (u32 k = 0; k < x.params; k++) a[s + k] = good && n == x.params ? written[k] : n ? 0 : x.consts >> (k & 31) & 1 && k < 32 ? fresh() : fresh();
+        return s;
+    }
+    LX u32 enum_of(u32 variant) const { u32 p = f->parent[variant]; while (p != NONE && f->kind(p) == N_GROUP) p = f->parent[p]; return p; }
+    LX u32 field_type(u32 field) const { for (u32 c = kids(field); c != NONE; c = tree.next[c]) if (is_type(kind(c))) return c; return NONE; }
+    // A struct or variant: the type that it makes, and where its fields are
+    struct Shape { u32 type, node, fact; };
+    LX Shape shape(u32 j, u32 thing) { // node j has the path
+        const u32 foreign = w.foreign;
+        if (thing >= foreign) {
+            const u32 word = (thing - foreign) / 2;
+            u32 v = f->node_of_thing(foreign + 2 * word), owner = v;
+            if (v == NONE) { v = tree.named[word]; if (v == NONE) return {0, NONE, NONE}; owner = enum_of(v); }
+            if (owner == NONE || kind(owner) != N_ITEM || !f->has_fields(f->item_kind(owner))) return {0, NONE, NONE};
+            const u32 adt = f->thing_of_item(owner);
+            const Fact& x = w.fact(adt);
+            const u32 args = parameters(j, x), type = make(TY_THING, adt);
+            t[type].first = args; t[type].count = x.params;
+            from = NONE; require(x, args, 0, false);
+            return {type, v, NONE};
+        }
+        const Fact& x = w.facts[thing];
+        if (!(x.flags & (W_ADT | W_VARIANT)) || x.value == NONE) return {0, NONE, NONE};
+        const u32 args = parameters(j, x), type = make(TY_THING, x.value);
+        t[type].first = args; t[type].count = x.params;
+        from = NONE; require(w.facts[x.value], args, 0, false);
+        return {type, NONE, thing};
+    }
+    LX u32 read_at(u32 place, u32 params) { u32 p = place; from = NONE; return read(p, params); }
+    // The type of field number k, or with this name (for a number as well, if it is in the source). NONE: there is none, 0: not known
+    LX u32 field(const Shape& s, u32 k, u64 name) {
+        const u32 args = t[look(s.type)].first;
+        if (s.node != NONE) {
+            for (u32 c = kids(s.node), n = 0; c != NONE; c = tree.next[c]) {
+                if (kind(c) != N_FIELD) continue;
+                const u32 y = field_type(c);
+                if (y == NONE) return 0;
+                const u32 colon = f->word_before(y);
+                const bool has_name = at(colon) == ':';
+                if (k == NONE ? has_name && f->hash(colon - 1) == name : n == k && !(name && has_name)) return read_at(f->place(c), args);
+                n++;
+            }
+            return NONE;
+        }
+        if (s.fact == NONE) return 0;
+        const Fact& x = w.facts[s.fact];
+        for (u32 n = 0; n < x.list_count; n++) {
+            const u32* h = w.lists + x.list + x.list_count + 2 * n;
+            if (name ? (h[0] | (u64)h[1] << 32) == name : n == k) return read_at(w.lists[x.list + n], args);
+        }
+        return NONE;
+    }
+    LX u32 field_count(const Shape& s) const {
+        if (s.node == NONE) return s.fact == NONE ? 0 : w.facts[s.fact].list_count;
+        u32 n = 0;
+        for (u32 c = kids(s.node); c != NONE; c = tree.next[c]) n += kind(c) == N_FIELD;
+        return n;
+    }
+    // The type of a struct whose value has this type
+    LX Shape shape_of(u32 x) const {
+        x = look(x);
+        if (t[x].kind != TY_THING) return {x, NONE, NONE};
+        const u32 thing = t[x].value, fl = w.fact(thing).flags;
+        if (!(fl & W_ADT)) return {x, NONE, NONE};
+        return {x, thing < w.foreign ? NONE : f->node_of_thing(thing), thing < w.foreign ? thing : NONE};
+    }
+    LX bool has_fields(const Shape& s) const { return s.node != NONE || s.fact != NONE; }
+    // A function from its fields to it, or the type alone if it has none
+    LX u32 constructor(const Shape& s, bool call) {
+        if (!s.type) return 0;
+        if (!call) return s.type;
+        const u32 n = field_count(s), x = term(TY_FN, FN_ITEM, n + 1);
+        if (!x) return 0;
+        for (u32 k = 0; k < n; k++) { const u32 y = field(s, k, 0); a[t[x].first + k] = y == NONE ? 0 : y; }
+        a[t[x].first + n] = s.type;
+        return x;
+    }
+    LX bool tuple_like(u32 node) const { for (u32 c = kids(node); c != NONE; c = tree.next[c]) if (kind(c) == N_FIELD) { const u32 y = field_type(c); return y != NONE && at(f->word_before(y)) != ':'; } return false; }
+    // Conditions of a function, and of the impl or trait around it
+    LX void conditions_of(u32 fact, u32 params) {
+        for (u32 k = fact; k != NONE; k = w.facts[k].parent) {
+            const Fact& x = w.facts[k];
+            from = NONE;
+            require(x, params, 0, false);
+            if (x.flags & W_TRAIT) { const u32 b = term(TY_BOUND, x.value, x.params); for (u32 i = 0; i < x.params; i++) a[t[b].first + i] = a[params + i]; goal(b, NONE); }
+        }
+    }
+    // The type of a path that stands for a value
+    LX u32 value(u32 j) {
+        const Answer& p = f->answers[j];
+        if (p.rest) return 0;
+        if (p.kind == A_LOCAL) return type_of_word[p.value] == NONE ? 0 : type_of_word[p.value];
+        if (p.kind == A_SELF_CTOR) {
+            const Shape s = shape_of(self_type(p.value));
+            return has_fields(s) && s.node != NONE ? constructor(s, tuple_like(s.node)) : 0;
+        }
+        if (p.kind != A_THING) return 0;
+        const u32 thing = p.value, foreign = w.foreign;
+        if (thing < foreign) {
+            const Fact& x = w.facts[thing];
+            if (!(x.flags & W_VALUE) || x.value == NONE) return 0;
+            const u32 args = parameters(j, x), y = read_at(x.value, args);
+            conditions_of(thing, args);
+            return y;
+        }
+        const u32 word = (thing - foreign) / 2, node = f->node_of_thing(foreign + 2 * word);
+        if ((thing - foreign) & 1 || node == NONE) { const Shape s = shape(j, thing & ~0u); return s.type ? constructor(s, tuple_like(s.node)) : 0; }
+        const u32 k = f->item_kind(node);
+        if (k == I_CONST || k == I_STATIC) return f->outer(node) == NONE ? read_at(f->place(node), NONE) : 0;
+        if (k != I_FN) return 0;
+        const u32 fact = w.fact_at[word], args = parameters(j, w.facts[fact]), x = read_at(f->place(node), args);
+        conditions_of(fact, args);
+        if (t[x].kind != TY_FN) return 0;
+        t[x].value |= FN_ITEM;
+        return x;
+    }
+    LX u32 self_type(u32 number) {
+        const u32 node = f->l.node_of[number];
+        if (node == NONE) return 0;
+        u32 p = f->place(node);
+        if (w.parts[p].kind == TY_IMPL) p++;
+        else if (w.parts[p].kind != TY_THING) return 0;
+        return read_at(p, NONE);
+    }
+    // For Name { .. }
+    LX Shape shape_at(u32 j) {
+        const Answer& p = f->answers[j];
+        if (p.kind == A_SELF && !p.rest) return shape_of(self_type(p.value));
+        return p.kind == A_THING && !p.rest ? shape(j, p.value) : Shape{0, NONE, NONE};
+    }
+    LX u64 name_of_field(u32 c) const { const u32 k = f->word_before(c); return at(k) == ':' ? f->hash(k - 1) : f->hash(kind(c) == P_IDENT ? f->name_of(c) : f->from(c)); }
+    LX u32 number_of_field(u32 i) const { return number_in(f->w[i].start, f->w[i].end); } // for x.0 and Name { 0: .. }
+    LX u32 number_in(u32 from_, u32 to) const {
+        u32 v = 0;
+        for (u32 p = from_; p < to; p++) { if (f->s[p] < '0' || f->s[p] > '9') return NONE; v = v * 10 + f->s[p] - '0'; }
+        return v;
+    }
+
+    // --- visiting ---
+    LX void enter(u32 node, u32 expect, u32 how) {
+        if (depth == DEEP_NODES) { fail(__LINE__); return; }
+        frames[depth++] = {node, 0, expect, how, NONE, 0, 0, 0, NONE, 0, 0};
+    }
+    LX void note(u32 node, u32 type) { if (type_of[node] == NONE) { seen[node] = last_seen; last_seen = node; } type_of[node] = type; }
+    LX void leave(Frame_& g, u32 type) {
+        note(g.node, type);
+        const u32 n = kind(g.node), k = kind_of(type);
+        // What is not known could be `!`, except for these.
+        const bool value = n == E_PATH || n == E_FIELD || n == E_INDEX || n == E_BINARY || n == E_UNARY || n == E_ADDR_OF || n == E_LITERAL || n == E_CAST || n == E_STRUCT || n == E_CLOSURE;
+        if (is_expr(n)) { if (k == TY_NEVER) g.ends = 2; else if (k == TY_NONE && !g.ends && !value) g.ends = 1; }
+        pass(g);
+    }
+    LX void pass(Frame_& g) { depth--; if (depth && frames[depth - 1].ends < g.ends) frames[depth - 1].ends = g.ends; }
+    LX static u32 both(u32 x, u32 y) { return x < y ? x : y; }
+    LX static u32 either(u32 x, u32 y) { return x < y ? y : x; }
+    LX u32 got(u32 c) const { return type_of[c]; }
+    // The type of a value for what does not know functions
+    LX u32 plain(u32 c) { const u32 x = look(type_of[c]); if (t[x].kind == TY_FN && t[x].value & FN_ITEM) { spoil(x); return 0; } return x; }
+    // This is not checked: what it uses can be anything.
+    LX void ignore(u32 node) {
+        for (u32 c = node;;) {
+            if (kind(c) == E_PATH && f->answers[c].kind == A_LOCAL && type_of_word[f->answers[c].value] != NONE) spoil(type_of_word[f->answers[c].value]);
+            if (kids(c) != NONE) { c = kids(c); continue; }
+            while (c != node && tree.next[c] == NONE) { c = up(c); }
+            if (c == node) return;
+            c = tree.next[c];
+        }
+    }
+    LX u32 up(u32 c) const { c = f->parent[c]; while (c != NONE && f->kind(c) == N_GROUP) c = f->parent[c]; return c; }
+    LX u32 after(u32 j) const { u32 k = f->to(j); 
+        const Near near = {f->s, f->w, f};
+        for (;; k++) {
+            if (invisible(at(k))) continue;
+            // A macro that is a value can have one at its end, which does not count.
+            if (at(k) == ';' && at(k + 1) == G_RESULT + 1 && !made_statements(near, f->w[k + 1].partner)) continue;
+            return k;
+        }
+    }
+    struct Near { const u8* s; const Word* w; const LocalFacts* f; LX u32 at(u32 k) const { return f->at(k); } LX bool dots(u32 k) const { return at(k) == '.' && at(k + 1) == '.' && w[k].end == w[k + 1].start; } };
+    LX bool pair(u32 k, u32 x, u32 y) const { return at(k) == x && at(k + 1) == y && f->w[k].end == f->w[k + 1].start; }
+
+#define VISIT(node, type, how) do { g.line = __LINE__; enter(node, type, how); return; case __LINE__:; } while (0)
+#define PATTERN(node, type, mode) VISIT(node, type, mode)
+#define NEXT(c) (c = tree.next[c])
+
+    LX void step() {
+        Frame_& g = frames[depth - 1];
+        const u32 k = kind(g.node);
+        if (is_pattern(k)) { pattern(g, k); return; }
+        switch (k) {
+        case E_LITERAL: leave(g, literal(g)); return;
+        case E_PATH: { const u32 x = value(g.node); leave(g, x); return; }
+        case E_PAREN: one(g); return;
+        case E_TUPLE: case E_ARRAY: case E_REPEAT: list(g, k); return;
+        case E_BINARY: binary(g); return;
+        case E_UNARY: unary(g); return;
+        case E_ADDR_OF: address(g); return;
+        case E_ASSIGN: case E_ASSIGN_OP: assign(g, k); return;
+        case E_CALL: call(g); return;
+        case E_STRUCT: structure(g); return;
+        case E_FIELD: select_field(g); return;
+        case E_INDEX: index(g); return;
+        case E_CAST: cast(g); return;
+        case E_RANGE: range(g); return;
+        case E_TRY: question(g); return;
+        case E_BLOCK: block(g); return;
+        case N_BLOCK: statements(g); return;
+        case N_LOCAL: local(g); return;
+        case E_IF: branch(g); return;
+        case E_LET: condition(g); return;
+        case E_MATCH: matching(g); return;
+        case N_ARM: arm(g); return;
+        case E_LOOP: case E_WHILE: case E_FOR: loop(g, k); return;
+        case E_RETURN: case E_BREAK: case E_CONTINUE: jump(g, k); return;
+        case E_METHOD: case E_AWAIT: unknown_value(g); return;
+        case E_BUILTIN: formatted(g); return;
+        }
+        ignore(g.node);
+        if (g.expect != NONE) spoil(g.expect);
+        g.ends = 1;
+        leave(g, 0);
+    }
+    // Something whose type is not found yet, but whose parts are
+    LX void unknown_value(Frame_& g) {
+        switch (g.line) {
+        case 0:
+            for (g.c = kids(g.node); g.c != NONE; NEXT(g.c)) {
+                if (!is_expr(kind(g.c))) continue;
+                g.x++;
+                VISIT(g.c, g.x == 1 ? NONE : 0, g.x == 1 ? NOTHING : HAS);
+                spoil(got(g.c));
+            }
+            if (g.expect != NONE) spoil(g.expect);
+            leave(g, 0);
+        }
+    }
+    LX void formatted(Frame_& g) {
+        switch (g.line) {
+        case 0:
+            for (g.c = kids(g.node); g.c != NONE; NEXT(g.c)) if (is_expr(kind(g.c))) VISIT(g.c, NONE, NOTHING);
+            leave(g, 0);
+        }
+    }
+    LX void one(Frame_& g) {
+        switch (g.line) {
+        case 0:
+            g.c = kids(g.node);
+            VISIT(g.c, g.expect, g.how);
+            leave(g, got(g.c));
+        }
+    }
+
+    // --- values ---
+    LX u32 literal(const Frame_& g) {
+        const u32 i = f->from(g.node);
+        const u8 *p = f->s + f->w[i].start, *end = f->s + f->w[i].end;
+        if (f->text(i, "true") || f->text(i, "false")) return language(L_BOOL);
+        const bool digits = *p >= '0' && *p <= '9';
+        if (!digits) {
+            if (*p == '\'') return language(L_CHAR);
+            if (*p == 'b' && p[1] == '\'') return language(L_U8);
+            if (*p == '"' || *p == 'r') return make(TY_REF, 0, language(L_STR));
+            return 0;
+        }
+        // The type after the number
+        const bool hex = *p == '0' && end - p > 1 && p[1] == 'x';
+        for (const u8* q = p + 1; q < end; q++) {
+            if (!(*q == 'u' || *q == 'i' || (*q == 'f' && !hex))) continue;
+            static const struct { char name[6]; u8 size, l; } names[] = {{"i8", 2, L_I8}, {"i16", 3, L_I16}, {"i32", 3, L_I32}, {"i64", 3, L_I64}, {"i128", 4, L_I128}, {"isize", 5, L_ISIZE},
+                {"u8", 2, L_U8}, {"u16", 3, L_U16}, {"u32", 3, L_U32}, {"u64", 3, L_U64}, {"u128", 4, L_U128}, {"usize", 5, L_USIZE}, {"f16", 3, L_F16}, {"f32", 3, L_F32}, {"f64", 3, L_F64}, {"f128", 4, L_F128}};
+            for (const auto& x : names) {
+                if (end - q != x.size) continue;
+                u32 n = 0;
+                while (n < x.size && q[n] == (u8)x.name[n]) n++;
+                if (n == x.size) return language(x.l);
+            }
+        }
+        bool is_float = false;
+        if (!hex) for (const u8* q = p; q < end; q++) is_float |= *q == '.' || ((*q | 32) == 'e');
+        const u32 e = g.how == NOTHING ? NONE : known(g.expect);
+        if (e != NONE) {
+            if (unknown(e)) return 0;
+            const u32 x = flags_of(e), kind = number(e);
+            if (is_float) { if (x & W_FLOAT || kind == 2) return e; }
+            else {
+                if (x & W_INT || kind == 1) return e;
+                if (is(e, L_CHAR)) return language(L_U8);
+                const u32 k = kind_of(e);
+                if (k == TY_POINTER || k == TY_POINTER_MUT || k == TY_FN) return language(L_USIZE);
+            }
+        }
+        return fresh(is_float ? 2 : 1);
+    }
+    LX void list(Frame_& g, u32 k) {
+        switch (g.line) {
+        case 0:
+            g.z = g.how == NOTHING ? NONE : known(g.expect);
+            if (k == E_TUPLE) {
+                for (g.c = kids(g.node); g.c != NONE; NEXT(g.c)) g.x++;
+                g.y = term(TY_TUPLE, 0, g.x);
+                g.x = 0;
+                for (g.c = kids(g.node); g.c != NONE; NEXT(g.c)) {
+                    if (g.z != NONE && (unknown(g.z) || (g.how == HAS && t[g.z].kind == TY_TUPLE && g.x < t[g.z].count))) {
+                        VISIT(g.c, unknown(g.z) ? 0 : arg(g.z, g.x), HAS);
+                        const u32 e = unknown(g.z) ? 0 : arg(g.z, g.x);
+                        coerce(got(g.c), e);
+                        a[t[g.y].first + g.x++] = e;
+                    } else { VISIT(g.c, NONE, NOTHING); a[t[g.y].first + g.x++] = plain(g.c); }
+                }
+                leave(g, g.y);
+                return;
+            }
+            // The type of the elements
+            if (g.z != NONE && unknown(g.z)) { g.y = 0; g.z = HAS; }
+            else if (g.z != NONE && (t[g.z].kind == TY_ARRAY || t[g.z].kind == TY_SLICE)) { g.y = arg(g.z, 0); g.z = HAS; }
+            else { g.y = fresh(); g.z = NOTHING; }
+            if (k == E_REPEAT) {
+                g.c = kids(g.node);
+                VISIT(g.c, g.y, HAS);
+                { const u32 e = coerce(plain(g.c), g.y), x = term(TY_ARRAY, 0, 2); a[t[x].first] = e; a[t[x].first + 1] = length(tree.next[g.c]); leave(g, x); }
+                return;
+            }
+            for (g.c = kids(g.node); g.c != NONE; NEXT(g.c)) { VISIT(g.c, g.z == HAS ? g.y : NONE, g.z); merge(g, got(g.c)); g.x++; }
+            { const u32 x = term(TY_ARRAY, 0, 2); a[t[x].first] = g.pushed ? g.merged : g.y; a[t[x].first + 1] = make(TY_VALUE, g.x); leave(g, x); }
+        }
+    }
+    LX u32 length(u32 c) {
+        if (c == NONE || kind(c) != E_LITERAL) return make(TY_CONST);
+        const u32 i = f->from(c);
+        u32 v = 0;
+        for (u32 p = f->w[i].start; p < f->w[i].end; p++) { const u8 x = f->s[p]; if (x == '_') continue; if (x < '0' || x > '9' || v > 100000000) return make(TY_CONST); v = v * 10 + x - '0'; }
+        return make(TY_VALUE, v);
+    }
+    enum Op : u32 { O_ADD, O_SUB, O_MUL, O_DIV, O_REM, O_BIT_XOR, O_BIT_AND, O_BIT_OR, O_SHL, O_SHR, O_LAZY, O_EQUAL, O_ORDER, O_NONE };
+    LX Op op_at(u32 k) const {
+        if (pair(k, '<', '<')) return O_SHL;
+        if (pair(k, '>', '>')) return O_SHR;
+        if (pair(k, '&', '&') || pair(k, '|', '|')) return O_LAZY;
+        if (pair(k, '=', '=') || pair(k, '!', '=')) return O_EQUAL;
+        switch (at(k)) { case '+': return O_ADD; case '-': return O_SUB; case '*': return O_MUL; case '/': return O_DIV; case '%': return O_REM; case '^': return O_BIT_XOR; case '&': return O_BIT_AND; case '|': return O_BIT_OR; }
+        return at(k) == '<' || at(k) == '>' ? O_ORDER : O_NONE;
+    }
+    LX u32 without_ref(u32 x) const { x = look(x); return is_ref(x) ? look(arg(x, 0)) : x; }
+    LX bool whole(u32 x) const { return flags_of(x) & W_INT || number(x) == 1; }
+    LX bool floating(u32 x) const { return flags_of(x) & W_FLOAT || number(x) == 2; }
+    LX bool scalar(u32 x) const { const u32 k = kind_of(x); return whole(x) || floating(x) || is(x, L_BOOL) || is(x, L_CHAR) || k == TY_POINTER || k == TY_POINTER_MUT || k == TY_FN; }
+    LX bool builtin_op(u32 x, u32 y, u32 op) const {
+        x = without_ref(x); y = without_ref(y);
+        if (op >= O_EQUAL) return scalar(x) && scalar(y);
+        if (op == O_SHL || op == O_SHR) return whole(x) && whole(y);
+        if (whole(x) && whole(y)) return true;
+        return op < O_BIT_XOR ? floating(x) && floating(y) : is(x, L_BOOL) && is(y, L_BOOL);
+    }
+    LX void binary(Frame_& g) {
+        switch (g.line) {
+        case 0:
+            g.c = kids(g.node);
+            g.x = op_at(after(g.c));
+            if (g.x == O_NONE) { fail(__LINE__); return; }
+            if (g.x == O_LAZY) {
+                VISIT(g.c, language(L_BOOL), HAS);
+                coerce(got(g.c), language(L_BOOL));
+                g.y = g.ends;
+                VISIT(tree.next[g.c], language(L_BOOL), HAS);
+                coerce(got(tree.next[g.c]), language(L_BOOL));
+                g.ends = g.y;
+                leave(g, language(L_BOOL));
+                return;
+            }
+            VISIT(g.c, NONE, NOTHING);
+            {
+                const u32 x = known(plain(g.c));
+                g.y = fresh(); // the other side
+                if (t[x].kind == TY_NEVER || unknown(x) || open_var(x)) { spoil(x); g.z = 0; g.y = 0; }
+                else if (g.x >= O_EQUAL) {
+                    const u32 trait = w.lang[g.x == O_EQUAL ? L_EQ : L_ORD], b = term(TY_BOUND, trait, 2);
+                    a[t[b].first] = x; a[t[b].first + 1] = g.y;
+                    from = NONE; goal(b, NONE);
+                    g.z = language(L_BOOL);
+                } else g.z = later(L_ADD + 2 * g.x, L_ADD + 2 * g.x + 1, x, g.y);
+            }
+            VISIT(tree.next[g.c], g.y, HAS);
+            {
+                const u32 n = tree.next[g.c];
+                coerce(plain(n), g.y);
+                const u32 x = known(plain(g.c)), y = known(g.y);
+                if (unknown(x) || unknown(y)) { spoil(x); spoil(y); spoil(g.z); leave(g, g.x >= O_EQUAL ? language(L_BOOL) : 0); return; }
+                if (builtin_op(x, y, g.x)) {
+                    const u32 p = without_ref(x), q = without_ref(y);
+                    if (g.x != O_SHL && g.x != O_SHR) equal(p, q);
+                    if (g.x < O_LAZY) { equal(g.z, p); leave(g, p); return; }
+                }
+                leave(g, g.x >= O_EQUAL ? language(L_BOOL) : g.z);
+            }
+        }
+    }
+    LX void unary(Frame_& g) {
+        switch (g.line) {
+        case 0:
+            g.c = kids(g.node);
+            g.x = at(f->from(g.node));
+            if (g.x == '*') {
+                VISIT(g.c, NONE, NOTHING);
+                u32 x = known(plain(g.c));
+                const u32 k = t[x].kind;
+                x = k == TY_POINTER || k == TY_POINTER_MUT ? look(arg(x, 0)) : deref(x);
+                if (x == NONE) x = 0;
+                if (!x) spoil(got(g.c));
+                leave(g, x);
+                return;
+            }
+            VISIT(g.c, g.expect, g.how);
+            {
+                const u32 x = known(plain(g.c));
+                if (unknown(x) || open_var(x)) { spoil(x); leave(g, 0); }
+                else if (whole(x) || (g.x == '-' ? floating(x) : is(x, L_BOOL))) leave(g, x);
+                else if (t[x].kind == TY_NEVER) leave(g, x);
+                else leave(g, later(g.x == '-' ? L_NEG : L_NOT, g.x == '-' ? L_NEG_OUTPUT : L_NOT_OUTPUT, x));
+            }
+        }
+    }
+    LX bool place_expr(u32 c) const { while (kind(c) == E_PAREN) c = kids(c); const u32 k = kind(c); return k == E_PATH || k == E_FIELD || k == E_INDEX || (k == E_UNARY && at(f->from(c)) == '*'); }
+    LX static bool no_size(u32 kind) { return kind == TY_SLICE || kind == TY_DYN; }
+    LX void address(Frame_& g) {
+        switch (g.line) {
+        case 0: {
+            g.c = kids(g.node);
+            g.x = g.how == NOTHING ? NONE : known(g.expect); g.y = NOTHING;
+            if (g.x != NONE) {
+                if (unknown(g.x)) g.y = HAS;
+                else if (g.how == HAS && is_pointer(t[g.x].kind)) {
+                    g.x = look(arg(g.x, 0));
+                    g.y = !place_expr(g.c) && (no_size(t[g.x].kind) || flags_of(g.x) & W_STR) ? LIKE : HAS;
+                } else g.x = NONE;
+            }
+            VISIT(g.c, g.x, g.y);
+            const u32 i = f->from(g.node) + 1;
+            bool raw = false, mut_ = at(i) == K_MUT;
+            if (f->text(i, "raw") && (at(i + 1) == K_MUT || at(i + 1) == K_CONST)) { raw = true; mut_ = at(i + 1) == K_MUT; }
+            leave(g, make(raw ? mut_ ? TY_POINTER_MUT : TY_POINTER : mut_ ? TY_REF_MUT : TY_REF, 0, plain(g.c)));
+        }
+        }
+    }
+    LX void assign(Frame_& g, u32 k) {
+        switch (g.line) {
+        case 0:
+            g.c = kids(g.node);
+            g.x = op_at(after(g.c));
+            if (k == E_ASSIGN && !place_expr(g.c)) { // (a, b) = c
+                ignore(g.node);
+                g.ends = 1;
+                leave(g, term(TY_TUPLE, 0, 0));
+                return;
+            }
+            VISIT(g.c, NONE, NOTHING);
+            if (k == E_ASSIGN) {
+                VISIT(tree.next[g.c], plain(g.c), HAS);
+                coerce(got(tree.next[g.c]), plain(g.c));
+            } else {
+                {
+                    const u32 x = known(plain(g.c));
+                    if (unknown(x) || open_var(x)) { spoil(x); g.y = 0; }
+                    else {
+                        g.y = fresh();
+                        if (w.lang[L_ADD_ASSIGN + g.x] != NONE) { const u32 b = term(TY_BOUND, w.lang[L_ADD_ASSIGN + g.x], 2); a[t[b].first] = x; a[t[b].first + 1] = g.y; from = NONE; goal(b, NONE); }
+                    }
+                }
+                VISIT(tree.next[g.c], g.y, HAS);
+                coerce(plain(tree.next[g.c]), g.y);
+                const u32 x = known(plain(g.c)), y = known(g.y);
+                if (unknown(y)) spoil(x);
+                if (g.x != O_SHL && g.x != O_SHR && builtin_op(x, y, g.x)) equal(without_ref(x), without_ref(y));
+            }
+            leave(g, term(TY_TUPLE, 0, 0));
+        }
+    }
+    // What the arguments have to be if the result is what is expected, as new terms at the end of `a`: only a hint, which changes nothing
+    LX u32 expected_args(const Frame_& g, u32 fn, u32 n) {
+        if (g.how != HAS || open_var(g.expect)) return NONE;
+        if (unknown(g.expect)) return NONE;
+        const Snap s = snap();
+        const bool before = unsure;
+        u32 size = 0, where[32];
+        bool ok = n <= 32 && unify(g.expect, arg(fn, n)) && !over;
+        for (u32 k = 0; k < n && ok; k++) { where[k] = size; const u32 x = write(arg(fn, k), r->out + size, r->out_room() - size); ok = x && !over; size += x; }
+        undo(s); unsure = before;
+        if (over) { over = false; return NONE; }
+        if (!ok) return NONE;
+        const u32 list = slice(n);
+        const Part* parts = w.parts;
+        w.parts = r->out;
+        for (u32 k = 0; k < n; k++) { u32 p = where[k]; infer = true; from = NONE; const u32 x = read(p, NONE, true); infer = false; a[list + k] = no_size(t[look(x)].kind) || flags_of(x) & W_STR || has_projection(x) ? NONE : x; }
+        w.parts = parts;
+        return list;
+    }
+    LX bool has_projection(u32 x) const { return kind_of(x) == TY_PROJECTION || kind_of(x) == TY_RIGID; }
+    // What argument number z of a call is expected to be
+    LX u32 argument(const Frame_& g) {
+        if (!g.x) return 0;
+        if (g.z + 1 >= t[g.x].count) return NONE;
+        const u32 e = g.y != NONE ? a[g.y + g.z] : NONE;
+        return e != NONE ? e : known(arg(g.x, g.z));
+    }
+    LX void call(Frame_& g) {
+        switch (g.line) {
+        case 0:
+            g.c = kids(g.node);
+            VISIT(g.c, NONE, NOTHING);
+            g.x = known(got(g.c));
+            if (t[g.x].kind != TY_FN) { spoil(g.x); g.x = 0; if (g.expect != NONE) spoil(g.expect); }
+            g.y = NONE; // what is expected of the arguments
+            g.z = 0;
+            if (g.x && g.how == HAS && unknown(known(g.expect))) spoil(arg(g.x, t[g.x].count - 1)); // what is expected of the arguments depends on it
+            if (g.x) g.y = expected_args(g, g.x, t[g.x].count - 1);
+            for (NEXT(g.c); g.c != NONE; NEXT(g.c)) {
+                if (!is_expr(kind(g.c))) continue;
+                VISIT(g.c, argument(g), g.x && g.z + 1 >= t[g.x].count ? NOTHING : HAS);
+                if (g.x && g.z + 1 < t[g.x].count) {
+                    const u32 e = g.y != NONE ? a[g.y + g.z] : NONE;
+                    const u32 x = e != NONE ? coerce(got(g.c), e) : got(g.c);
+                    coerce(x, arg(g.x, g.z));
+                } else if (!g.x) spoil(got(g.c));
+                g.z++;
+            }
+            leave(g, g.x ? known(arg(g.x, t[g.x].count - 1)) : 0);
+        }
+    }
+    LX void structure(Frame_& g) {
+        switch (g.line) {
+        case 0: {
+            { const Shape s = shape_at(g.node); g.x = s.type; g.y = s.node; g.z = s.fact; }
+            if (!g.x && g.expect != NONE) spoil(g.expect);
+            if (g.x && g.how == HAS) { const u32 e = known(g.expect); if (!open_var(e)) { const u32 kept = has_dyn(e) ? NONE : e; if (kept != NONE) try_unify(g.x, kept); } }
+            for (g.c = kids(g.node); g.c != NONE; NEXT(g.c)) {
+                if (!is_expr(kind(g.c)) || before_fields(g.c)) continue;
+                {
+                    const u32 i = f->word_before(g.c);
+                    const Shape q = {g.x, g.y, g.z};
+                    u32 e;
+                    if (at(i) == '.') e = g.x;
+                    else { const u32 k = at(i) == ':' ? number_of_field(i - 1) : NONE; e = g.x ? field(q, k, name_of_field(g.c)) : 0; if (e == NONE) e = 0; }
+                    g.merged = e;
+                }
+                VISIT(g.c, g.merged, HAS);
+                coerce(got(g.c), g.merged);
+            }
+            leave(g, g.x);
+        }
+        }
+    }
+    LX bool before_fields(u32 c) const { // a constant among the parameters in the path
+        for (u32 p = f->parent[c]; p != NONE && f->kind(p) == N_GROUP; p = f->parent[p]) if (f->nodes[p].end == IN_FIELD_VALUES) return false;
+        return true;
+    }
+    LX bool has_dyn(u32 x) {
+        u32 stack[128], n = 0;
+        for (stack[n++] = x; n;) { x = look(stack[--n]); if (t[x].kind == TY_DYN) return true; if (n + t[x].count > 128) return true; for (u32 k = 0; k < t[x].count; k++) stack[n++] = arg(x, k); }
+        return false;
+    }
+    LX void select_field(Frame_& g) {
+        switch (g.line) {
+        case 0:
+            g.c = kids(g.node);
+            VISIT(g.c, NONE, NOTHING);
+            {
+                const u32 i = f->to(g.node) - 1, next = f->to(g.c);
+                u32 from_ = f->w[i].start, to = f->w[i].end;
+                // In x.0.1, the word is 0.1. The first field ends in front of it.
+                const bool first = at(i) == '.', second = kind(g.c) == E_FIELD && at(next - 1) == '.' && next == i;
+                if (first) { from_ = f->w[i + 1].start; to = f->w[i + 1].end; }
+                if (first || second) { u32 p = from_; while (f->s[p] != '.') p++; if (first) to = p; else from_ = p + 1; }
+                const u32 k = number_in(from_, to);
+                const u64 name = name_hash(f->s, from_, to);
+                u32 x = known(plain(g.c));
+                for (u32 n = 0; n < 32; n++) {
+                    if (unknown(x) || open_var(x)) break;
+                    if (t[x].kind == TY_TUPLE) { if (k != NONE && k < t[x].count) { leave(g, look(arg(x, k))); return; } break; }
+                    const Shape s = shape_of(x);
+                    if (has_fields(s) && w.fact(t[x].value).flags & (W_STRUCT | W_UNION)) {
+                        const u32 y = field(s, k, name);
+                        if (y != NONE) { leave(g, known(y)); return; }
+                    }
+                    x = deref(x);
+                    if (x == NONE) x = 0;
+                }
+                spoil(got(g.c));
+                leave(g, 0);
+            }
+        }
+    }
+    LX void index(Frame_& g) {
+        switch (g.line) {
+        case 0:
+            g.c = kids(g.node);
+            VISIT(g.c, NONE, NOTHING);
+            VISIT(tree.next[g.c], NONE, NOTHING);
+            {
+                u32 x = known(plain(g.c));
+                const u32 n = tree.next[g.c], i = known(plain(n));
+                for (u32 k = 0; k < 32; k++) {
+                    if (unknown(x) || open_var(x) || unknown(i) || open_var(i)) break;
+                    const u32 kind = t[x].kind;
+                    if ((kind == TY_ARRAY || kind == TY_SLICE) && (is(i, L_USIZE) || number(i) == 1)) { equal(i, language(L_USIZE)); leave(g, look(arg(x, 0))); return; }
+                    u32 y = associated(L_INDEX, L_INDEX_OUTPUT, x, i);
+                    if (y == NONE && kind == TY_ARRAY) y = associated(L_INDEX, L_INDEX_OUTPUT, make(TY_SLICE, 0, arg(x, 0)), i);
+                    if (!y) break;
+                    if (y != NONE) { leave(g, y); return; }
+                    x = deref(x);
+                    if (x == NONE) break;
+                }
+                spoil(got(g.c)); spoil(got(n));
+                leave(g, 0);
+            }
+        }
+    }
+    LX void cast(Frame_& g) {
+        switch (g.line) {
+        case 0:
+            g.c = kids(g.node);
+            g.x = written_type(tree.next[g.c]);
+            VISIT(g.c, g.x, HINT);
+            if (open_var(g.x)) { spoil(g.x); spoil(got(g.c)); }
+            leave(g, g.x);
+        }
+    }
+    LX void range(Frame_& g) {
+        switch (g.line) {
+        case 0:
+            g.c = kids(g.node);
+            g.y = fresh();
+            {
+                const bool start = g.c != NONE && f->from(g.c) == f->from(g.node);
+                const u32 dots = start ? after(g.c) : f->from(g.node);
+                const bool inclusive = at(dots + 2) == '=' && f->w[dots + 1].end == f->w[dots + 2].start;
+                const bool end = start ? tree.next[g.c] != NONE : g.c != NONE;
+                g.x = start ? end ? inclusive ? L_RANGE_INCLUSIVE : L_RANGE : L_RANGE_FROM : end ? inclusive ? L_RANGE_TO_INCLUSIVE : L_RANGE_TO : L_RANGE_FULL;
+            }
+            for (; g.c != NONE; NEXT(g.c)) { VISIT(g.c, g.y, HAS); coerce(plain(g.c), g.y); }
+            leave(g, w.lang[g.x] == NONE ? 0 : g.x == L_RANGE_FULL ? language(g.x) : make(TY_THING, w.lang[g.x], g.y));
+        }
+    }
+    LX void question(Frame_& g) {
+        switch (g.line) {
+        case 0:
+            g.c = kids(g.node);
+            VISIT(g.c, NONE, NOTHING);
+            {
+                const u32 x = known(plain(g.c));
+                if (unknown(x) || open_var(x)) { spoil(x); if (g.expect != NONE) spoil(g.expect); leave(g, 0); return; }
+                const u32 y = later(L_TRY, L_TRY_OUTPUT, x);
+                if (!g.ends) g.ends = 0;
+                leave(g, known(y));
+            }
+        }
+    }
+
+    // --- control flow ---
+    LX bool is_unsafe_or_plain(u32 j) const { const u32 i = f->from(j); return at(i) == '{' || at(i) == K_UNSAFE || (at(i) & 0xFF) == T_LIFETIME || invisible(at(i)); }
+    LX void block(Frame_& g) {
+        switch (g.line) {
+        case 0:
+            g.c = kids(g.node);
+            if (g.c == NONE || kind(g.c) != N_BLOCK || !is_unsafe_or_plain(g.node)) { ignore(g.node); if (g.expect != NONE) spoil(g.expect); g.ends = 1; leave(g, 0); return; }
+            VISIT(g.c, g.expect, g.how);
+            leave(g, got(g.c));
+        }
+    }
+    LX bool has_semicolon(u32 c) const { return at(after(c)) == ';'; }
+    LX void statements(Frame_& g) {
+        switch (g.line) {
+        case 0:
+            g.y = target(g);
+            for (g.c = kids(g.node); g.c != NONE; NEXT(g.c)) {
+                if (kind(g.c) == N_LOCAL) { VISIT(g.c, NONE, NOTHING); continue; }
+                if (!is_expr(kind(g.c))) { if (kind(g.c) == N_MACRO_STATEMENT && !g.ends) g.ends = 1; continue; }
+                if (has_semicolon(g.c)) { VISIT(g.c, NONE, NOTHING); continue; }
+                if (tree.next[g.c] == NONE) {
+                    VISIT(g.c, g.expect, g.how);
+                    merge(g, got(g.c));
+                    g.x = 1;
+                    continue;
+                }
+                VISIT(g.c, term(TY_TUPLE, 0, 0), HAS);
+                coerce(got(g.c), term(TY_TUPLE, 0, 0));
+            }
+            {
+                u32 x;
+                if (!g.x && g.ends == 0) merge(g, term(TY_TUPLE, 0, 0));
+                if (g.pushed) x = g.merged;
+                else if (g.ends == 2) x = make(TY_NEVER);
+                else { spoil(g.y); x = 0; } // it can be () or !
+                if (g.z) g.ends = 0;     // `break` goes to the end
+                const u32 ends = g.ends;
+                note(g.node, x);
+                if (kind_of(x) == TY_NEVER) g.ends = 2; else g.ends = ends;
+                pass(g);
+            }
+        }
+    }
+    LX void local(Frame_& g) {
+        switch (g.line) {
+        case 0: {
+            g.c = kids(g.node); g.x = g.z = g.y = NONE;
+            for (u32 c = tree.next[g.c]; c != NONE; c = tree.next[c]) { if (is_type(kind(c))) g.y = c; else if (g.x == NONE && is_expr(kind(c))) g.x = c; else g.z = c; }
+            g.y = g.y == NONE ? fresh() : written_type(g.y);
+            if (g.x != NONE) { VISIT(g.x, g.y, HAS); g.y = coerce(got(g.x), g.y); }
+            PATTERN(g.c, g.y, MOVE);
+            if (g.z != NONE) { g.merged = g.ends; g.ends = 0; VISIT(g.z, make(TY_NEVER), HINT); g.ends = g.merged; }
+            note(g.node, 0);
+            pass(g);
+        }
+        }
+    }
+    LX void condition(Frame_& g) { // let pattern = value
+        switch (g.line) {
+        case 0:
+            g.c = kids(g.node);
+            g.y = fresh();
+            VISIT(tree.next[g.c], g.y, HAS);
+            g.y = coerce(plain(tree.next[g.c]), g.y);
+            PATTERN(g.c, g.y, MOVE);
+            leave(g, language(L_BOOL));
+        }
+    }
+    // Branches do not know of `as` around them, or of a type that is not known yet.
+    LX void adjust(Frame_& g) { if (g.how == HINT || (g.how != NOTHING && open_var(known(g.expect)))) g.how = NOTHING; }
+    LX void branch(Frame_& g) {
+        switch (g.line) {
+        case 0:
+            g.c = kids(g.node);
+            VISIT(g.c, language(L_BOOL), HAS);
+            coerce(got(g.c), language(L_BOOL));
+            NEXT(g.c);
+            g.x = g.ends; g.ends = 0;
+            adjust(g);
+            if (tree.next[g.c] == NONE) {
+                VISIT(g.c, term(TY_TUPLE, 0, 0), HAS);
+                coerce(got(g.c), term(TY_TUPLE, 0, 0));
+                g.ends = g.x;
+                leave(g, term(TY_TUPLE, 0, 0));
+                return;
+            }
+            g.y = target(g);
+            VISIT(g.c, g.how ? g.expect : NONE, g.how);
+            merge(g, got(g.c));
+            g.z = g.ends; g.ends = 0;
+            NEXT(g.c);
+            VISIT(g.c, g.how ? g.expect : NONE, g.how);
+            merge(g, got(g.c));
+            g.ends = either(g.x, both(g.z, g.ends));
+            finish_branches(g);
+        }
+    }
+    // The type does not tell whether the end is reached, where all branches do not get there but are converted.
+    LX void finish_branches(Frame_& g) {
+        const u32 ends = g.ends;
+        note(g.node, g.merged);
+        g.ends = kind_of(g.merged) == TY_NEVER ? 2 : ends;
+        pass(g);
+    }
+    LX void matching(Frame_& g) {
+        switch (g.line) {
+        case 0:
+            g.c = kids(g.node);
+            VISIT(g.c, NONE, NOTHING);
+            g.x = plain(g.c);
+            adjust(g);
+            g.y = target(g);
+            g.z = g.ends;
+            if (tree.next[g.c] == NONE) { g.ends = 2; leave(g, make(TY_NEVER)); return; }
+            // All patterns come first.
+            for (NEXT(g.c); g.c != NONE; NEXT(g.c)) PATTERN(kids(g.c), g.x, MOVE);
+            g.merged = 0;
+            g.ends = 2;
+            g.x = 2;
+            for (g.c = tree.next[kids(g.node)]; g.c != NONE; NEXT(g.c)) {
+                g.ends = 0;
+                VISIT(g.c, g.how ? g.expect : NONE, g.how);
+                merge(g, got(g.c));
+                g.x = both(g.x, g.ends);
+            }
+            g.ends = either(g.z, g.x);
+            finish_branches(g);
+        }
+    }
+    LX void arm(Frame_& g) {
+        switch (g.line) {
+        case 0:
+            g.c = tree.next[kids(g.node)];
+            if (tree.next[g.c] != NONE) { // if
+                VISIT(g.c, language(L_BOOL), HAS);
+                coerce(got(g.c), language(L_BOOL));
+                NEXT(g.c);
+                g.ends = 0;
+            }
+            VISIT(g.c, g.expect, g.how);
+            note(g.node, got(g.c));
+            pass(g);
+        }
+    }
+    LX void loop(Frame_& g, u32 k) {
+        switch (g.line) {
+        case 0:
+            g.c = kids(g.node);
+            g.y = k == E_LOOP ? target(g) : term(TY_TUPLE, 0, 0);
+            if (k == E_WHILE) { VISIT(g.c, language(L_BOOL), HAS); coerce(got(g.c), language(L_BOOL)); g.x = g.ends; NEXT(g.c); }
+            if (k == E_FOR) {
+                VISIT(tree.next[g.c], NONE, NOTHING);
+                g.x = g.ends;
+                {
+                    const u32 x = known(plain(tree.next[g.c]));
+                    if (unknown(x) || open_var(x)) { spoil(x); g.merged = 0; }
+                    else g.merged = known(later(L_ITERATOR, L_ITERATOR_ITEM, later(L_INTO_ITERATOR, L_INTO_ITER, x)));
+                }
+                PATTERN(g.c, g.merged, MOVE);
+                g.c = tree.next[tree.next[g.c]];
+            }
+            VISIT(g.c, term(TY_TUPLE, 0, 0), HAS);
+            coerce(got(g.c), term(TY_TUPLE, 0, 0));
+            if (k != E_LOOP) { g.ends = g.x; leave(g, term(TY_TUPLE, 0, 0)); return; }
+            // Only `break` ends it.
+            if (g.z == 0) { g.ends = 2; leave(g, make(TY_NEVER)); return; }
+            g.ends = 0;
+            note(g.node, g.merged);
+            pass(g);
+        }
+    }
+    LX void jump(Frame_& g, u32 k) {
+        switch (g.line) {
+        case 0:
+            g.c = kids(g.node);
+            while (g.c != NONE && !is_expr(kind(g.c))) NEXT(g.c);
+            if (k == E_RETURN) {
+                if (g.c != NONE) { VISIT(g.c, result, HAS); coerce(got(g.c), result); }
+            } else if (k == E_BREAK) {
+                {
+                    const Answer& p = f->answers[g.node];
+                    u32 i = depth - 1;
+                    while (i--) { const u32 n = frames[i].node, x = kind(n); if (p.kind == A_LABEL ? n == p.value : x == E_LOOP || x == E_WHILE || x == E_FOR) break; }
+                    if (i == NONE) { fail(__LINE__); return; }
+                    g.x = kind(frames[i].node) == E_BLOCK ? i + 1 : i; // the frame of its statements has what it becomes
+                    frames[g.x].z = 1;
+                }
+                if (g.c != NONE) { VISIT(g.c, frames[g.x].y, HAS); merge(frames[g.x], got(g.c)); }
+                else if (kind(frames[g.x].node) == E_LOOP || kind(frames[g.x].node) == N_BLOCK) merge(frames[g.x], term(TY_TUPLE, 0, 0));
+            }
+            leave(g, make(TY_NEVER));
+        }
+    }
+
+    // --- patterns ---
+    LX u32 peel(Frame_& g) { // references in front of what a pattern is about
+        u32 x = known(g.expect);
+        for (u32 n = 0; n < 32 && is_ref(x); n++) { g.how = g.how == BY_REF || t[x].kind == TY_REF ? BY_REF : g.how == ANY_MODE ? ANY_MODE : BY_REF_MUT; x = known(arg(x, 0)); }
+        if (unknown(x)) g.how = ANY_MODE;
+        return x;
+    }
+    LX void bind(u32 j, u32 type, u32 mode) {
+        u32 i = f->from(j);
+        bool mut_ = false;
+        while (at(i) == K_MUT || at(i) == K_REF) { if (at(i) == K_REF) mode = at(i + 1) == K_MUT ? BY_REF_MUT : BY_REF; else if (i == f->from(j)) mut_ = true; i++; }
+        if (mut_) mode = MOVE;
+        if (mode == ANY_MODE) { spoil(type); type = 0; mode = MOVE; }
+        const u32 x = mode == MOVE ? type : make(mode == BY_REF ? TY_REF : TY_REF_MUT, 0, type);
+        u32& of = type_of_word[f->answers[j].kind == A_LOCAL ? f->answers[j].value : f->name_of(j)];
+        if (of == NONE) of = x; else equal(of, x);
+        note(j, of);
+    }
+    // The name of a constant, or of a struct or variant without fields
+    LX void constant_pattern(Frame_& g) {
+        const Answer& p = f->answers[g.node];
+        const u32 v = value(g.node);
+        bool is_const = false; // these can be references themselves
+        if (p.kind == A_THING && p.value < w.foreign) is_const = w.facts[p.value].flags & W_CONST;
+        else if (p.kind == A_THING) { const u32 node = f->node_of_thing(w.foreign + ((p.value - w.foreign) & ~1u)); is_const = node != NONE && f->item_kind(node) == I_CONST; }
+        const u32 x = is_const ? known(g.expect) : peel(g);
+        if (v) equal(x, v); else spoil(x);
+        leave(g, v ? x : 0);
+    }
+    LX void pattern(Frame_& g, u32 k) {
+        switch (g.line) {
+        case 0:
+            g.c = kids(g.node);
+            if (k == P_WILD || k == P_REST || k == P_NEVER) { leave(g, g.expect); return; }
+            if (k == P_IDENT) {
+                if (f->constant[g.node]) { constant_pattern(g); return; }
+                bind(g.node, g.expect, g.how);
+                if (g.c != NONE) { // name @ pattern
+                    if (kind(g.c) == P_REST) { spoil(type_of_word[f->name_of(g.node)]); type_of_word[f->name_of(g.node)] = 0; note(g.node, 0); }
+                    else PATTERN(g.c, g.expect, g.how);
+                }
+                pass(g);
+                return;
+            }
+            if (k == P_PAREN || k == P_OR) {
+                for (; g.c != NONE; NEXT(g.c)) PATTERN(g.c, g.expect, g.how);
+                leave(g, g.expect);
+                return;
+            }
+            if (k == P_REF) {
+                {
+                    const u32 x = known(g.expect);
+                    const bool mut_ = at(f->from(g.node) + 1) == K_MUT;
+                    if (is_ref(x)) g.x = look(arg(x, 0));
+                    else if (open_var(x)) { g.x = fresh(); equal(x, make(mut_ ? TY_REF_MUT : TY_REF, 0, g.x)); }
+                    else { spoil(x); g.x = 0; }
+                }
+                PATTERN(g.c, g.x, MOVE);
+                leave(g, g.expect);
+                return;
+            }
+            if (k == P_TUPLE) {
+                g.x = peel(g);
+                g.y = NONE; // where .. is
+                g.z = 0;
+                for (u32 c = g.c; c != NONE; c = tree.next[c], g.z++) if (kind(c) == P_REST) g.y = g.z;
+                if (open_var(g.x) && g.y == NONE) { const u32 x = term(TY_TUPLE, 0, g.z); for (u32 i = 0; i < g.z; i++) { const u32 v = fresh(); a[t[x].first + i] = v; } equal(g.x, x); g.x = x; }
+                if (t[g.x].kind != TY_TUPLE) { spoil(g.x); g.x = 0; }
+                for (g.merged = 0; g.c != NONE; NEXT(g.c), g.merged++) {
+                    if (kind(g.c) == P_REST) continue;
+                    PATTERN(g.c, g.x ? element(g.x, g.merged, g.y, g.z) : 0, g.how);
+                }
+                leave(g, g.x);
+                return;
+            }
+            if (k == P_PATH) { constant_pattern(g); return; }
+            if (k == P_TUPLE_STRUCT) {
+                g.x = peel(g);
+                {
+                    u32 v = value(g.node);
+                    if (t[v].kind != TY_FN) v = 0;
+                    if (!v) spoil(g.x); else equal(g.x, arg(v, t[v].count - 1));
+                    g.y = NONE; g.z = 0;
+                    while (g.c != NONE && !is_pattern(kind(g.c))) NEXT(g.c);
+                    for (u32 c = g.c; c != NONE; c = tree.next[c], g.z++) if (kind(c) == P_REST) g.y = g.z;
+                    g.expect = v;
+                }
+                for (g.merged = 0; g.c != NONE; NEXT(g.c), g.merged++) {
+                    if (kind(g.c) == P_REST) continue;
+                    PATTERN(g.c, g.expect ? element(g.expect, g.merged, g.y, g.z, 1) : 0, g.how);
+                }
+                leave(g, g.expect ? look(g.x) : 0);
+                return;
+            }
+            if (k == P_STRUCT) {
+                g.x = peel(g);
+                {
+                    const Shape s = shape_at(g.node);
+                    if (s.type) equal(g.x, s.type); else spoil(g.x);
+                    g.expect = s.type; g.y = s.node; g.z = s.fact;
+                }
+                for (; g.c != NONE; NEXT(g.c)) {
+                    if (!is_pattern(kind(g.c)) || kind(g.c) == P_REST) continue;
+                    {
+                        const Shape s = {g.expect, g.y, g.z};
+                        const u32 i = f->word_before(g.c), n = at(i) == ':' ? number_of_field(i - 1) : NONE;
+                        u32 e = g.expect ? field(s, n, name_of_field(g.c)) : 0;
+                        g.merged = e == NONE ? 0 : e;
+                    }
+                    PATTERN(g.c, g.merged, g.how);
+                }
+                leave(g, g.expect ? look(g.x) : 0);
+                return;
+            }
+            if (k == P_SLICE) {
+                g.x = peel(g);
+                if (t[g.x].kind == TY_ARRAY || t[g.x].kind == TY_SLICE) g.y = arg(g.x, 0);
+                else { spoil(g.x); g.y = 0; }
+                for (; g.c != NONE; NEXT(g.c)) {
+                    if (kind(g.c) == P_REST) { note(g.c, t[g.x].kind == TY_SLICE ? g.x : 0); continue; }
+                    if (kind(g.c) == P_IDENT && !f->constant[g.c] && kids(g.c) != NONE && kind(kids(g.c)) == P_REST) { note(kids(g.c), t[g.x].kind == TY_SLICE ? g.x : 0); bind(g.c, t[g.x].kind == TY_SLICE ? g.x : 0, g.how); continue; }
+                    PATTERN(g.c, g.y, g.how);
+                }
+                leave(g, g.x);
+                return;
+            }
+            if (k == P_EXPR || k == P_RANGE) { // constants
+                const u8* p = f->s + f->w[f->from(g.node)].start;
+                const bool text = *p == '"' || ((*p == 'b' || *p == 'r' || *p == 'c') && (p[1] == '"' || p[1] == '#' || (p[1] == 'r' && (p[2] == '"' || p[2] == '#'))));
+                const u32 x = text ? known(g.expect) : peel(g); // texts are references themselves
+                if (number(x) || open_var(x)) spoil(x);
+                leave(g, x);
+                return;
+            }
+            spoil(g.expect);
+            leave(g, 0);
+        }
+    }
+    // The type for pattern i of n, where `..` at `rest` stands for any number of them
+    LX u32 element(u32 x, u32 i, u32 rest, u32 n, u32 more = 0) const {
+        const u32 all = t[x].count - more;
+        if (rest != NONE && i > rest) i = all + i - n;
+        return i < all ? arg(x, i) : 0;
+    }
+#undef VISIT
+#undef PATTERN
+#undef NEXT
+
+    // --- whole bodies ---
+    // Checks the body of an item. Its nodes are then in the list that starts at last_seen.
+    LX bool body(const World& world, Room* room, u32 j) {
+        const u32 k = f->item_kind(j);
+        u32 value = NONE;
+        for (u32 c = kids(j); c != NONE; c = tree.next[c]) if (k == I_FN ? kind(c) == N_BLOCK : (k == I_CONST || k == I_STATIC) && is_expr(kind(c))) value = c;
+        last_seen = NONE;
+        if (value == NONE) return false;
+        start(world, room);
+        environment(f->fact_of(j));
+        broken = over ? __LINE__ : 0; item = j; depth = 0;
+        u32 p = f->place(j);
+        from = NONE;
+        const u32 x = read(p, NONE);
+        result = x;
+        if (k == I_FN) {
+            if (t[x].kind != TY_FN) return false;
+            result = look(arg(x, t[x].count - 1));
+            // For `async`, this is what it is in the end.
+            if (t[result].kind == TY_OPAQUE) result = w.fact(t[result].value).flags & W_ASYNC ? look(arg(result, t[result].count - 1)) : 0;
+            if (has_opaque(result)) result = 0;
+            u32 n = 0;
+            for (u32 c = kids(j); c != NONE; c = tree.next[c]) {
+                if (kind(c) != N_PARAM) continue;
+                const u32 type = n + 1 < t[x].count ? arg(x, n) : 0, s = kids(c);
+                n++;
+                if (s != NONE && is_pattern(kind(s))) { enter(s, type, MOVE); go(0); }
+                else { u32 i = f->from(c); while (i < f->to(c) && at(i) != K_SELF) i++; type_of_word[i] = type; note(c, type); }
+            }
+        }
+        enter(value, result, HAS);
+        go(0);
+        coerce(type_of[value] == NONE ? 0 : type_of[value], result);
+        end();
+        return true;
+    }
+    LX bool has_opaque(u32 x) {
+        u32 stack[128], n = 0;
+        for (stack[n++] = x; n;) { x = look(stack[--n]); if (t[x].kind == TY_OPAQUE && t[x].value >= w.foreign) return true; if (n + t[x].count > 128) return true; for (u32 k = 0; k < t[x].count; k++) stack[n++] = arg(x, k); }
+        return false;
+    }
+    LX void go(u32 until) { while (depth > until && !broken && !over) step(); }
+    // Numbers without a type are i32 and f64. Where something is not known that could have given them one, they stay open.
+    LX void end() {
+        if (broken || over) { fail(__LINE__); return; }
+        unsure = false;
+        from = NONE; steps = 0; cand_count = 0; forget_bounds();
+        if (run() == R_NO || over) { fail(__LINE__); return; }
+        if (unsure) for (u32 k = 0; k < goal_count; k++) if (!r->goals[k].done) { spoil(r->goals[k].term); spoil(r->goals[k].target); }
+        const u32 whole_ = language(L_I32), floating_ = language(L_F64);
+        for (u32 v = 0; v < nv; v++) if (r->bind[v] == NONE && r->var_kind[v]) { r->bind[v] = r->var_kind[v] == 1 ? whole_ : floating_; if (trail < r->vars()) r->trail[trail++] = v; }
+        from = NONE; steps = 0; cand_count = 0;
+        if (run() == R_NO || over) { fail(__LINE__); return; }
+        for (u32 v = 0; v < nv; v++) if (r->bind[v] == NONE) r->bind[v] = 0;
+    }
+};

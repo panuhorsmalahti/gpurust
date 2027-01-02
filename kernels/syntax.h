@@ -56,6 +56,16 @@ enum { ANY, ASSIGN, RANGE, OR, AND, COMPARE, BIT_OR, BIT_XOR, BIT_AND, SHIFT, SU
 #define MAX_FRAMES 256u
 #define MAX_CHAIN 64u // of `else if`
 
+// Whether the call that became the result at word k was a statement, like m!(..); and m! {..}
+template <class T> LX bool made_statements(const T& p, u32 k) {
+    if (p.at(k) != G_RESULT || p.w[k].partner == NONE) return false;
+    u32 end = p.w[k].partner;
+    const u32 c = p.at(end + 1);
+    // The last one of another result can have its semicolon.
+    for (u32 x = end + 1; p.at(x) == G_RESULT + 1 || p.at(x) == G_STMT + 1; x++) if (p.at(x + 1) == ';') return true;
+    return c == ';' || (p.s[p.w[end].start - 1] == '}' && c != '?' && (c != '.' || p.dots(end + 1)));
+}
+
 struct Parser : Outline {
     const u8* s;
     u32 i;
@@ -791,7 +801,7 @@ struct Parser : Outline {
                 done(N_LOCAL, from, first);
                 continue;
             }
-            if (made_statements(i)) { group(IN_MADE_STATEMENTS); eat(';'); continue; }
+            if (made_statements(*this, i)) { group(IN_MADE_STATEMENTS); eat(';'); continue; }
             Item it;
             if (is(G_RESULT)) it.kind = I_NONE; else read(i, it);
             if (it.kind != I_UNKNOWN && it.kind != I_NONE && it.kind != I_CONST_BLOCK && it.kind != I_MACRO_CALL) { item_inside(it, true); continue; }
@@ -812,20 +822,11 @@ struct Parser : Outline {
         }
     }
 
-    // Whether the call that became this was a statement, like m!(..); and m! {..}
-    LX bool made_statements(u32 k) const {
-        if (at(k) != G_RESULT || w[k].partner == NONE) return false;
-        u32 end = w[k].partner;
-        const u32 c = at(end + 1);
-        // The last one of another result can have its semicolon.
-        for (u32 x = end + 1; at(x) == G_RESULT + 1 || at(x) == G_STMT + 1; x++) if (at(x + 1) == ';') return true;
-        return c == ';' || (s[w[end].start - 1] == '}' && c != '?' && (c != '.' || dots(end + 1)));
-    }
     // A statement without its semicolon
     LX void statement_in_group() {
         const u32 from = start(), first = node_count;
         skip_attributes();
-        if (made_statements(i)) { group(IN_MADE_STATEMENTS); return; }
+        if (made_statements(*this, i)) { group(IN_MADE_STATEMENTS); return; }
         if (is(K_LET)) { let_statement(); done(N_LOCAL, from, first); return; }
         Item it;
         read(i, it);

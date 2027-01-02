@@ -319,13 +319,14 @@ First collect all item signatures, then check bodies in parallel, one per warp:
 - [ ] The type behind `impl Trait`, and its auto traits (needs bodies)
 - [ ] Remembering answers per type: long searches, such as `Send` for the types of syn, still run on the CPU and take most of the time there
 - [ ] Evaluating constants in types, such as array lengths
-- [ ] Bodies: inference variables, literals, operators and patterns
-- [ ] Bodies: fields, method calls and automatic dereferencing
-- [ ] Bodies: coercions and casts
-- [ ] Bodies: closures, `async` and `?`
+- [x] Bodies: inference variables, literals, operators, patterns, fields, calls, `?` and control flow, in the CPU build of the kernels
+- [x] Comparing the types of all expressions and patterns with rustc's
+- [ ] Bodies: method calls, and functions and constants of types and traits (`Vec::new`)
+- [ ] Bodies: closures, `async` blocks, and functions as values of generic types
+- [ ] Bodies: what coercions to `dyn` and casts still need, and the type of values that are never made
+- [ ] Bodies on the GPU
 - [ ] Impls and bodies that derive macros and proc macros make
 - [ ] Checks that reject invalid code: missing trait items, overlapping impls, visibility, `unsafe`, exhaustive `match`
-- [ ] Comparing the types of all expressions with rustc's
 - [ ] Using the results in builds, with rustc for what exceeds a limit
 
 Borrow checking is separate ([6.5](#65-borrow-checking-and-const-evaluation)).
@@ -358,7 +359,9 @@ Nothing in the kernels may call itself: the compiler then reserves too little st
 
 `tests/names.sh` asks for every type in every signature which of 33 traits it has, such as `Copy`, `Send` and `Iterator`, and what its associated types are. For the 96 crates, the 2.7 million pairs of a type and a trait are the same as rustc's, on the GPU and on the CPU. 2,615 questions have no answer, 11 of them because of limits, and the others mostly since they depend on the type behind `impl Trait`. 895 types are left out, mostly because they have constants in them that need evaluating.
 
-Next are bodies.
+**Bodies** are checked in `kernels/infer.h`, so far only by the CPU build of the kernels. It follows the order of rustc, as types can depend on it: each node with its expected type, conversions at the same places, and goals for the solver that wait until enough is known. Nothing calls itself; each node being checked has a frame.
+
+What is not implemented yet gets the type "not known". That spreads to all variables that it meets, and an integer that could have got its type from there does not become `i32`. So a type is either what rustc finds or left open, and never a guess. Of the 570,533 types of expressions and patterns in the 96 crates that are written in the source (not those from macros, or of closures and functions), 408,099 (72%) are found, and the others are left open. None are different. Most of those left open come after a method call, which is next.
 
 Known dependencies between bodies: `impl Trait` return types, auto-trait leakage through them, and constants used in types. These need ordering or deferral.
 

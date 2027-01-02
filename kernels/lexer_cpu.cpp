@@ -1,6 +1,7 @@
 #include <cstring>
 // The lexer for the CPU, for differential testing.
-#include "solve.h"
+#include "infer.h"
+#include <algorithm>
 #include <vector>
 
 // Reads n bytes, the last of which ends a file. out has room for a token per byte.
@@ -303,6 +304,7 @@ struct BodiesInput { const Node* nodes; const u32* groups; u32 node_count, group
 // solve.h: the world of other crates, and questions about the types of this one
 struct Asked {
     const Part* parts; const Fact* facts; const u32* lists; const Impl* impls; const u32* lang; const Question* questions; u32 part_count, list_count, impl_count, question_count;
+    void *typed_to, *typed_parts_to; // of nodes in bodies
     void *to, *parts_to; void (*keep)(void* to, const Checked* c, u32 count); void (*keep_parts)(void* to, const Part* p, u32 count);
 };
 // Checks what s_check left. used: how many parts there are already
@@ -320,6 +322,43 @@ extern "C" void cpu_check(const World* world, const Question* questions, u32 que
         c.type_count = x.check(type, questions, question_count, c, room.out, room.out_room());
         c.types = used; used += c.type_count;
         keep_parts(parts_to, room.out, c.type_count);
+    }
+}
+// The types of everything in bodies
+static void infer_types(const LocalFacts& r, const World& world, const Asked& o) {
+    const u32 nodes = r.node_count;
+    std::vector<u32> up(nodes, NONE), order, head(nodes, NONE), next(nodes, NONE), named(r.n, NONE), type_of(nodes, NONE), seen(nodes, NONE), type_of_word(r.n, NONE);
+    for (u32 j = 0; j < nodes; j++) {
+        if (r.kind(j) == N_GROUP) continue;
+        u32 p = r.parent[j];
+        while (p != NONE && r.kind(p) == N_GROUP) p = r.parent[p];
+        up[j] = p; order.push_back(j);
+        if (r.kind(j) == N_VARIANT) for (u32 i = r.from(j); i < r.to(j); i++) { // after attributes and `pub`
+            const u32 c = r.at(i);
+            if (c == '#') { i = r.w[i + 1].partner; continue; }
+            if (c == G_VIS) { i = r.w[i].partner; continue; }
+            if (c == K_PUB) { if (r.at(i + 1) == '(') i = r.w[i + 1].partner; continue; }
+            if (Parser::path_name(c)) { named[i] = j; break; }
+        }
+    }
+    // In the order of the source
+    std::sort(order.begin(), order.end(), [&](u32 a, u32 b) { return r.from(a) != r.from(b) ? r.from(a) > r.from(b) : a > b; });
+    for (u32 j : order) if (up[j] != NONE) { next[j] = head[up[j]]; head[up[j]] = j; }
+    static Infer x;
+    enum { SIZE = 128 };
+    std::vector<u32> memory(Room::words(SIZE));
+    Room room;
+    room.place(memory.data(), SIZE);
+    x.f = &r; x.tree = {head.data(), next.data(), named.data()}; x.type_of = type_of.data(); x.seen = seen.data(); x.type_of_word = type_of_word.data();
+    u32 all = 0;
+    for (u32 j = 0; j < nodes; j++) {
+        if (r.kind(j) != N_ITEM || !x.body(world, &room, j)) continue;
+        for (u32 c = x.last_seen; c != NONE; c = seen[c]) {
+            Checked y = {c, x.broken, 0, {}, all, 0};
+            if (!x.broken) { const u32 v = x.look(type_of[c]); y.type_count = x.t[v].kind == TY_FN && x.t[v].value & FN_ITEM ? 0 : x.write(v, room.out, room.out_room()); }
+            all += y.type_count;
+            o.keep(o.typed_to, &y, 1); o.keep_parts(o.typed_parts_to, room.out, y.type_count);
+        }
     }
 }
 static void check_types(const Types& types, const std::vector<Part>& written, const u32* written_at, const Asked& o) {
@@ -383,6 +422,7 @@ static void check_types(const Types& types, const std::vector<Part>& written, co
             o.keep(o.to, &c, 1); o.keep_parts(o.parts_to, room.out, c.type_count);
         }
     }
+    infer_types(r, world, o);
 }
 struct Lowered { const Asked* asked; const Info* info; const u32 *defaults, *supers; const Term* terms; u32 term_count, arg_count; const u32* args; u32* at; void* to; void (*keep)(void* to, const Part* out, u32 count); };
 static bool lower_types(const Bodies& b, const Answer* answers, const u32* node_of, const Lowered& o) {

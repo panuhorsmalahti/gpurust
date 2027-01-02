@@ -99,7 +99,7 @@ pub struct Checked { pub node: u32, pub part: u32, pub flags: u32, pub bits: [u3
 pub struct ForeignWorld { pub parts: Vec<Part>, pub facts: Vec<Fact>, pub lists: Vec<u32>, pub impls: Vec<Impl>, pub lang: Vec<u32>, pub questions: Vec<Question> }
 #[repr(C)]
 struct Asked { parts: *const Part, facts: *const Fact, lists: *const u32, impls: *const Impl, lang: *const u32, questions: *const Question, part_count: u32, list_count: u32, impl_count: u32, question_count: u32,
-    to: *mut std::ffi::c_void, parts_to: *mut std::ffi::c_void, keep: extern "C" fn(*mut std::ffi::c_void, *const Checked, u32), keep_parts: extern "C" fn(*mut std::ffi::c_void, *const Part, u32) }
+    typed_to: *mut std::ffi::c_void, typed_parts_to: *mut std::ffi::c_void, to: *mut std::ffi::c_void, parts_to: *mut std::ffi::c_void, keep: extern "C" fn(*mut std::ffi::c_void, *const Checked, u32), keep_parts: extern "C" fn(*mut std::ffi::c_void, *const Part, u32) }
 extern "C" fn keep_checked(to: *mut std::ffi::c_void, c: *const Checked, count: u32) { unsafe { (*to.cast::<Vec<Checked>>()).extend_from_slice(std::slice::from_raw_parts(c, count as usize)) } }
 
 /// What the types in signatures need from other crates. info: for each thing
@@ -148,6 +148,8 @@ pub struct Resolved {
     pub signatures: Vec<Part>, pub signature_at: Vec<u32>,
     /// The answers to the questions of `ForeignWorld`
     pub checked: Vec<Checked>, pub checked_parts: Vec<Part>,
+    /// The types of expressions and patterns in bodies. Only on the CPU for now. part: where in infer.h the body was given up, or 0
+    pub typed: Vec<Checked>, pub typed_parts: Vec<Part>,
 }
 
 impl Resolved {
@@ -199,7 +201,7 @@ pub fn resolve_cpu(text: &Text, words: &[Word], from: usize, crates: &[Crate], f
     unsafe { cpu_lists(&names, head.as_mut_ptr(), next.as_mut_ptr(), globs.as_mut_ptr()) }
     let none = Meaning { res: [NONE; 3], vis: [NONE; 3] };
     let modules = scopes.iter().enumerate().skip(root as usize).filter(|s| s.1.thing != NONE).map(|(i, s)| (s.thing, i as u32)).collect();
-    let mut out = Resolved { modules, items, item_scope, own_scope, scopes, meanings: vec![none; entries.len()], entries, answers: vec![], rounds: 0, rules: vec![NONE; words.len()], bindings: vec![], bodies: vec![], signatures: vec![], signature_at: vec![], checked: vec![], checked_parts: vec![] };
+    let mut out = Resolved { modules, items, item_scope, own_scope, scopes, meanings: vec![none; entries.len()], entries, answers: vec![], rounds: 0, rules: vec![NONE; words.len()], bindings: vec![], bodies: vec![], signatures: vec![], signature_at: vec![], checked: vec![], checked_parts: vec![], typed: vec![], typed_parts: vec![] };
     let inside = Around { items: out.items.as_ptr(), around: around.as_ptr(), count: out.items.len() as u32, at: scope_at.as_ptr(), root };
     let run = |queries: &[Query], meanings: &mut [Meaning], rules: &mut [u32]| {
         let (mut answers, mut several) = (vec![none; queries.len()], vec![0; queries.len()]);
@@ -226,7 +228,7 @@ pub fn resolve_cpu(text: &Text, words: &[Word], from: usize, crates: &[Crate], f
         out.signature_at = vec![0; count + 1];
         let asked = types.filter(|t| !t.world.questions.is_empty()).map(|t| &t.world).map(|w| Asked { parts: w.parts.as_ptr(), facts: w.facts.as_ptr(), lists: w.lists.as_ptr(), impls: w.impls.as_ptr(), lang: w.lang.as_ptr(), questions: w.questions.as_ptr(),
             part_count: w.parts.len() as u32, list_count: w.lists.len() as u32, impl_count: w.impls.len() as u32, question_count: w.questions.len() as u32,
-            to: (&raw mut out.checked).cast(), parts_to: (&raw mut out.checked_parts).cast(), keep: keep_checked, keep_parts: keep });
+            typed_to: (&raw mut out.typed).cast(), typed_parts_to: (&raw mut out.typed_parts).cast(), to: (&raw mut out.checked).cast(), parts_to: (&raw mut out.checked_parts).cast(), keep: keep_checked, keep_parts: keep });
         let types = types.map(|t| Lowered { asked: asked.as_ref().map_or(std::ptr::null(), |a| a), info: t.info.as_ptr(), defaults: t.defaults.as_ptr(), supers: t.supers.as_ptr(), terms: t.terms.as_ptr(), term_count: t.terms.len() as u32,
             arg_count: t.args.len() as u32, args: t.args.as_ptr(), at: out.signature_at.as_mut_ptr(), to: (&raw mut out.signatures).cast(), keep });
         unsafe {
@@ -472,7 +474,7 @@ impl GpuNames {
             items: g.download(items, count)?, item_scope: g.download(item_scope, count)?, own_scope: g.download(own_scope, count)?,
             modules: scopes.iter().enumerate().skip(root).filter(|s| s.1.thing != NONE).map(|(i, s)| (s.thing, i as u32)).collect(), scopes,
             entries: g.download(entries, all)?, meanings: g.download(known, all)?,
-            answers: g.download::<Meaning>(answers, asked)?.into_iter().zip(g.download::<u32>(several, asked)?).collect(), rounds, bindings, bodies: stands, signatures, signature_at, checked, checked_parts,
+            answers: g.download::<Meaning>(answers, asked)?.into_iter().zip(g.download::<u32>(several, asked)?).collect(), rounds, bindings, bodies: stands, signatures, signature_at, checked, checked_parts, typed: vec![], typed_parts: vec![],
         }))
     }
 }

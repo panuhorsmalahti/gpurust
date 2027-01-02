@@ -24,13 +24,14 @@ compare() { # name, file, edition and other arguments
     printf '%s\n' "$here" "${args[@]}" > "$base.args"
     echo "$cfg" > "$base.cfg"
     "target/${GPURUST_BUILD:-debug}/gpurust-resolve" $flags "$base" "${std[@]}" > "$out/$name.txt" 2>&1 || { cat "$out/$name.txt"; echo "$2 is DIFFERENT"; exit 1; }
-    echo "$2: $(grep "names in" "$out/$name.txt"), $(grep " paths$" "$out/$name.txt"), $(grep " parts: " "$out/$name.txt")"
+    echo "$2: $(grep "names in" "$out/$name.txt"), $(grep " paths$" "$out/$name.txt"), $(grep " parts: " "$out/$name.txt"), $(grep "types of expressions" "$out/$name.txt")"
 }
 compare names_dep tests/names/dep.rs 2021 --crate-type=lib
 compare names_main tests/names/main.rs 2021 --extern "names_dep=$out/libnames_dep-1.rmeta"
 compare names_old tests/names/old.rs 2015 --extern "names_dep=$out/libnames_dep-1.rmeta"
 compare names_bodies tests/names/bodies.rs 2024
 compare names_types tests/names/types.rs 2024 --extern "names_dep=$out/libnames_dep-1.rmeta"
+OPEN=98 compare names_infer tests/names/infer.rs 2024 --crate-type=lib
 compare macros_dep tests/macros_dep.rs 2018 --crate-type=lib
 compare macros_user tests/macros_user.rs 2021 --extern "macros_dep=$out/libmacros_dep-1.rmeta"
 compare syntax tests/syntax.rs 2018
