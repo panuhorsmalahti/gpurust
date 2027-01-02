@@ -391,7 +391,7 @@ static void infer_types(const LocalFacts& r, const World& world, const Asked& o)
         if (r.kind(j) != N_ITEM || !x.body(world, &room, j)) continue;
         for (u32 c = x.last_seen; c != NONE; c = seen[c]) {
             Checked y = {c, x.broken, 0, {}, all, 0};
-            if (!x.broken) { const u32 v = x.look(type_of[c]); y.type_count = x.t[v].kind == TY_FN && x.t[v].value & FN_ITEM ? 0 : x.write(v, room.out, room.out_room()); }
+            if (!x.broken) { const u32 v = x.look(type_of[c]); y.type_count = x.write(v, room.out, room.out_room()); }
             all += y.type_count;
             o.keep(o.typed_to, &y, 1); o.keep_parts(o.typed_parts_to, room.out, y.type_count);
         }

@@ -4,7 +4,7 @@
 #pragma once
 #include "solve.h"
 
-#define FN_ITEM (1u << 31) // added to the value of TY_FN, for the type that each function has of its own
+#define FN_ITEM (1u << 31) // in the value of TY_FN, for functions themselves: these become TY_ITEM
 
 // The syntax tree without N_GROUP: what is in them belongs to the node around them
 struct Flat {
@@ -14,6 +14,7 @@ struct Flat {
 
 // How a type is expected. The value is only converted to it with HAS. HINT: for `as`. LIKE: a type without a size, behind a reference
 enum Expect : u32 { NOTHING, HINT, LIKE, HAS };
+
 enum Mode : u32 { MOVE, BY_REF, BY_REF_MUT, ANY_MODE /* not known */ };
 
 // The functions and constants of traits, and of impls without one
@@ -37,6 +38,7 @@ struct Infer : Solver {
     Members m;
     Choice choices[CHOICES]; u32 choice_count;
     bool was_const; // whether the last value() is a constant
+    u32 own_count;  // how many types of their own functions have got
     struct Frame_ {
         u32 node, line, expect, how; // for patterns: the type of the value, and its Mode
         u32 c, x, y, z;
@@ -152,17 +154,13 @@ struct Infer : Solver {
         const u32 k = t[x].kind, to = t[e].kind;
         if (k == TY_NONE || to == TY_NONE) { spoil(x); spoil(e); return e; }
         if (k == TY_NEVER) return e;
-        if (k == TY_FN && t[x].value & FN_ITEM) {
-            if (to == TY_FN && t[x].count == t[e].count) { for (u32 i = 0; i < t[x].count; i++) equal(arg(x, i), arg(e, i)); return e; }
-            spoil(x); spoil(e);
-            return to == TY_VAR ? 0 : e;
-        }
+        if ((k == TY_ITEM || k == TY_CLOSURE) && to == TY_FN && t[x].count == t[e].count) { for (u32 i = 0; i < t[x].count; i++) equal(arg(x, i), arg(e, i)); return e; }
         if (k == TY_VAR || to == TY_VAR) { equal(x, e); return e; }
         if (is_pointer(k) && is_pointer(to)) {
             u32 from_ = look(arg(x, 0));
             const u32 want = look(arg(e, 0)), fk = t[from_].kind, wk = t[want].kind;
             if (wk == TY_SLICE && fk == TY_ARRAY) { equal(arg(from_, 0), arg(want, 0)); return e; }
-            if (wk == TY_DYN && !open_var(from_) && fk != TY_NONE) { if (fk != TY_DYN) { if (fk != TY_VAR) spoil(from_); spoil(want); } else if (!try_unify(from_, want)) { spoil(from_); spoil(want); } return e; }
+            if (wk == TY_DYN && !open_var(from_) && fk != TY_NONE) { if (fk != TY_DYN) unsize(from_, want); else if (!try_unify(from_, want)) { spoil(from_); spoil(want); } return e; }
             if (try_unify(from_, want)) return e;
             if (to == TY_REF || to == TY_REF_MUT) for (u32 n = 0; n < 16; n++) {
                 from_ = deref(from_);
@@ -172,23 +170,62 @@ struct Infer : Solver {
             spoil(x); spoil(e);
             return e;
         }
+        // Box<T> to Box<dyn A>, and the like
+        for (u32 s = x, d = e; t[s].kind == TY_THING && t[d].kind == TY_THING && t[s].value == t[d].value && t[s].count;) {
+            const u32 p = look(arg(s, 0)), q = look(arg(d, 0)), pk = t[p].kind, qk = t[q].kind;
+            const bool object = qk == TY_DYN && pk != TY_DYN, list_ = qk == TY_SLICE && pk == TY_ARRAY;
+            if (pk == TY_NONE || open_var(p)) break;
+            if (!object && !list_ && !(pk == TY_THING && qk == TY_THING)) break;
+            for (u32 i = 1; i < t[s].count; i++) equal(arg(s, i), arg(d, i));
+            if (object) { unsize(p, q); return e; }
+            if (list_) { equal(arg(p, 0), arg(q, 0)); return e; }
+            s = p; d = q;
+        }
         equal(x, e);
         return e;
+    }
+    // A value of type s is used as `dyn` d: it has to have the traits
+    LX void unsize(u32 s, u32 d) {
+        u32 first = NONE;
+        for (u32 k = 0; k < t[d].count; k++) {
+            const u32 x = look(arg(d, k));
+            if (t[x].kind == TY_BOUND) {
+                const u32 n = t[x].count, b = term(TY_BOUND, t[x].value, n);
+                for (u32 i = 0; i < n; i++) a[t[b].first + i] = i ? arg(x, i) : s;
+                if (first == NONE) first = b;
+                from = NONE; goal(b, NONE);
+            } else if (t[x].kind == TY_BINDING && first != NONE) {
+                const u32 in = w.fact(t[x].value).parent;
+                if (in == NONE) { spoil(s); spoil(d); return; }
+                const u32 trait = w.facts[in].value, n = w.facts[in].params;
+                const bool call_ = t[x].value == w.lang[L_OUTPUT];
+                if (!call_ && trait != t[first].value && n != 1) { spoil(s); spoil(d); return; }
+                const u32 b = term(TY_BOUND, trait, n), p = make(TY_PROJECTION, t[x].value, b);
+                for (u32 i = 0; i < n; i++) a[t[b].first + i] = i ? arg(first, i) : s;
+                from = NONE; goal(p, arg(x, 0));
+            }
+        }
     }
     // Adds a value of type x to what the node becomes
     LX void merge(Frame_& g, u32 x) {
         x = look(x);
         if (!g.pushed++) { g.merged = coerce(x, g.y); return; }
-        if (t[x].kind == TY_FN && t[x].value & FN_ITEM) {
-            const u32 m = look(g.merged);
-            if (t[m].kind == TY_FN && !(t[m].value & FN_ITEM)) { coerce(x, m); return; }
-            spoil(x); x = 0;
-        }
+        if ((t[x].kind == TY_ITEM || t[x].kind == TY_CLOSURE) && kind_of(g.merged) == TY_FN) { coerce(x, g.merged); return; }
         if (t[x].kind == TY_NEVER) return;
         const u32 m = look(g.merged);
         if (unknown(x) || unknown(m)) { spoil(x); spoil(m); g.merged = 0; return; }
         if (try_unify(x, m)) return;
         if (is_ref(x) && is_ref(m)) { coerce(x, m); return; }
+        // Two closures, or one and a function, become a pointer to a function.
+        const u32 xk = t[x].kind, mk = t[m].kind, n = t[m].count;
+        if ((xk == TY_CLOSURE && (mk == TY_CLOSURE || mk == TY_ITEM)) || (xk == TY_ITEM && mk == TY_CLOSURE)) {
+            if (t[x].count == n) {
+                const u32 y = term(TY_FN, 0, n);
+                for (u32 k = 0; k < n; k++) { a[t[y].first + k] = arg(m, k); equal(arg(x, k), arg(m, k)); }
+                g.merged = y;
+                return;
+            }
+        }
         spoil(x); spoil(m); g.merged = 0;
     }
     // What the values of a node are converted to
@@ -293,7 +330,7 @@ struct Infer : Solver {
     LX u32 constructor(const Shape& s, bool call) {
         if (!s.type) return 0;
         if (!call) return s.type;
-        const u32 n = field_count(s), x = term(TY_FN, FN_ITEM, n + 1);
+        const u32 n = field_count(s), x = term(TY_ITEM, own_count++, n + 1);
         if (!x) return 0;
         for (u32 k = 0; k < n; k++) { const u32 y = field(s, k, 0); a[t[x].first + k] = y == NONE ? 0 : y; }
         a[t[x].first + n] = s.type;
@@ -332,6 +369,7 @@ struct Infer : Solver {
             was_const = x.flags & W_CONST;
             const u32 args = parameters(j, x), y = read_at(x.value, args);
             conditions_of(thing, args);
+            if (t[y].kind == TY_FN && t[y].value & FN_ITEM) { t[y].kind = TY_ITEM; t[y].value = own_count++; }
             return y;
         }
         const u32 word = (thing - foreign) / 2, node = f->node_of_thing(foreign + 2 * word);
@@ -343,7 +381,7 @@ struct Infer : Solver {
         const u32 fact = w.fact_at[word], args = parameters(j, w.facts[fact]), x = read_at(f->place(node), args);
         conditions_of(fact, args);
         if (t[x].kind != TY_FN) return 0;
-        t[x].value |= FN_ITEM;
+        t[x].kind = TY_ITEM; t[x].value = own_count++;
         return x;
     }
     LX u32 self_type(u32 number) {
@@ -532,7 +570,7 @@ struct Infer : Solver {
         was_const = x.flags & M_CONST;
         if (was_const) return z;
         if (t[z].kind != TY_FN) return 0;
-        t[z].value |= FN_ITEM;
+        t[z].kind = TY_ITEM; t[z].value = own_count++;
         return z;
     }
     // Type::name
@@ -598,7 +636,7 @@ struct Infer : Solver {
         note(g.node, type);
         const u32 n = kind(g.node), k = kind_of(type);
         // What is not known could be `!`, except for these.
-        const bool value = n == E_PATH || n == E_FIELD || n == E_INDEX || n == E_BINARY || n == E_UNARY || n == E_ADDR_OF || n == E_LITERAL || n == E_CAST || n == E_STRUCT || n == E_CLOSURE;
+        const bool value = n == E_PATH || n == E_FIELD || n == E_INDEX || n == E_BINARY || n == E_UNARY || n == E_ADDR_OF || n == E_LITERAL || n == E_CAST || n == E_STRUCT || n == E_CLOSURE || n == E_GEN;
         if (is_expr(n)) { if (k == TY_NEVER) g.ends = 2; else if (k == TY_NONE && !g.ends && !value) g.ends = 1; }
         pass(g);
     }
@@ -606,8 +644,7 @@ struct Infer : Solver {
     LX static u32 both(u32 x, u32 y) { return x < y ? x : y; }
     LX static u32 either(u32 x, u32 y) { return x < y ? y : x; }
     LX u32 got(u32 c) const { return type_of[c]; }
-    // The type of a value for what does not know functions
-    LX u32 plain(u32 c) { const u32 x = look(type_of[c]); if (t[x].kind == TY_FN && t[x].value & FN_ITEM) { spoil(x); return 0; } return x; }
+    LX u32 plain(u32 c) const { return look(type_of[c]); }
     // This is not checked: what it uses can be anything.
     LX void ignore(u32 node) {
         for (u32 c = node;;) {
@@ -664,7 +701,9 @@ struct Infer : Solver {
         case N_ARM: arm(g); return;
         case E_LOOP: case E_WHILE: case E_FOR: loop(g, k); return;
         case E_RETURN: case E_BREAK: case E_CONTINUE: jump(g, k); return;
-        case E_AWAIT: unknown_value(g); return;
+        case E_CLOSURE: closure(g); return;
+        case E_GEN: async_block(g); return;
+        case E_AWAIT: awaited(g); return;
         case E_BUILTIN: formatted(g); return;
         }
         ignore(g.node);
@@ -823,7 +862,7 @@ struct Infer : Solver {
             {
                 const u32 x = known(plain(g.c));
                 g.y = fresh(); // the other side
-                if (t[x].kind == TY_NEVER || unknown(x) || open_var(x)) { spoil(x); g.z = 0; g.y = 0; }
+                if (t[x].kind == TY_NEVER || unknown(x)) { spoil(x); g.z = 0; g.y = 0; }
                 else if (g.x >= O_EQUAL) {
                     const u32 trait = w.lang[g.x == O_EQUAL ? L_EQ : L_ORD], b = term(TY_BOUND, trait, 2);
                     a[t[b].first] = x; a[t[b].first + 1] = g.y;
@@ -911,7 +950,7 @@ struct Infer : Solver {
             } else {
                 {
                     const u32 x = known(plain(g.c));
-                    if (unknown(x) || open_var(x)) { spoil(x); g.y = 0; }
+                    if (unknown(x)) g.y = 0;
                     else {
                         g.y = fresh();
                         if (w.lang[L_ADD_ASSIGN + g.x] != NONE) { const u32 b = term(TY_BOUND, w.lang[L_ADD_ASSIGN + g.x], 2); a[t[b].first] = x; a[t[b].first + 1] = g.y; from = NONE; goal(b, NONE); }
@@ -934,18 +973,56 @@ struct Infer : Solver {
         const bool before = unsure;
         u32 size = 0, where[32];
         bool ok = n <= 32 && unify(g.expect, arg(fn, n)) && !over;
-        for (u32 k = 0; k < n && ok; k++) { where[k] = size; const u32 x = write(arg(fn, k), r->out + size, r->out_room() - size); ok = x && !over; size += x; }
+        for (u32 k = 0; k < n && ok; k++) { where[k] = size; const u32 x = write(arg(fn, k), r->out + size, r->out_room() - size, s.vars); ok = x && !over; size += x; }
         undo(s); unsure = before;
         if (over) { over = false; return NONE; }
         if (!ok) return NONE;
         const u32 list = slice(n);
         const Part* parts = w.parts;
         w.parts = r->out;
-        for (u32 k = 0; k < n; k++) { u32 p = where[k]; infer = true; from = NONE; const u32 x = read(p, NONE, true); infer = false; a[list + k] = no_size(t[look(x)].kind) || flags_of(x) & W_STR || has_projection(x) ? NONE : x; }
+        for (u32 k = 0; k < n; k++) { u32 p = where[k]; infer = true; from = NONE; const u32 x = read(p, NONE, true); infer = false; a[list + k] = has_projection(x) ? NONE : x; }
         w.parts = parts;
         return list;
     }
     LX bool has_projection(u32 x) const { return kind_of(x) == TY_PROJECTION || kind_of(x) == TY_RIGID; }
+    // The function that a value with n arguments can be called as, or 0
+    LX u32 callable(u32 x, u32 n) {
+        for (u32 step = 0; step < STEPS; step++) {
+            x = known(x);
+            const u32 k = t[x].kind;
+            if (k == TY_FN || k == TY_ITEM || k == TY_CLOSURE) return x;
+            if (k == TY_NONE || k == TY_VAR) return 0;
+            for (u32 l = L_FN + 1; l-- > L_FN_ONCE;) {
+                if (w.lang[l] == NONE) return 0;
+                const Snap s = snap();
+                const bool before = unsure;
+                const u32 args = fresh_slice(n), all = tuple(args, n), b = term(TY_BOUND, w.lang[l], 2);
+                a[t[b].first] = x; a[t[b].first + 1] = all;
+                from = NONE; goal(b, NONE);
+                unsure = false; steps = 0; cand_count = 0; forget_bounds();
+                const u32 z = run(s.goals);
+                const bool part = unsure || over;
+                unsure = before; from = NONE;
+                if (part) { over = false; undo(s); return 0; }
+                if (z == R_NO) { undo(s); continue; }
+                const u32 o = later(L_FN_ONCE, L_OUTPUT, x, all), y = term(TY_FN, 0, n + 1);
+                for (u32 i = 0; i < n; i++) a[t[y].first + i] = a[args + i];
+                a[t[y].first + n] = o;
+                solve();
+                return y;
+            }
+            x = deref(x);
+            if (x == NONE) return 0;
+        }
+        return 0;
+    }
+    LX bool unsized_(u32 x) const { return no_size(t[look(x)].kind) || flags_of(x) & W_STR; }
+    LX u32 argument_how(const Frame_& g) const {
+        if (g.x && g.z + 1 >= t[g.x].count) return NOTHING;
+        return g.x && g.y != NONE && a[g.y + g.z] != NONE && unsized_(a[g.y + g.z]) ? LIKE : HAS;
+    }
+    LX bool is_closure(u32 c) const { while (kind(c) == E_PAREN) c = kids(c); return kind(c) == E_CLOSURE; }
+    LX bool is_argument(u32 j, u32 c) const { return is_expr(kind(c)) && f->from(c) > f->w[f->to(j) - 1].partner; }
     // What argument number z of a call is expected to be
     LX u32 argument(const Frame_& g) {
         if (!g.x) return 0;
@@ -958,21 +1035,26 @@ struct Infer : Solver {
         case 0:
             g.c = kids(g.node);
             VISIT(g.c, NONE, NOTHING);
-            g.x = has_self ? method(g.node, plain(g.c)) : known(got(g.c));
-            if (t[g.x].kind != TY_FN) { spoil(g.x); spoil(got(g.c)); g.x = 0; if (g.expect != NONE) spoil(g.expect); }
+            { u32 n = 0; for (u32 c = kids(g.node); c != NONE; c = tree.next[c]) n += is_argument(g.node, c); g.x = has_self ? method(g.node, plain(g.c)) : callable(got(g.c), n); }
+            if (!g.x) { spoil(g.x); spoil(got(g.c)); g.x = 0; if (g.expect != NONE) spoil(g.expect); }
             g.y = NONE; // what is expected of the arguments
-            g.z = has_self;
             if (g.x && g.how == HAS && unknown(known(g.expect))) spoil(arg(g.x, t[g.x].count - 1)); // what is expected of the arguments depends on it
             if (g.x) g.y = expected_args(g, g.x, t[g.x].count - 1);
-            for (NEXT(g.c); g.c != NONE; NEXT(g.c)) {
-                if (!is_expr(kind(g.c)) || f->from(g.c) < f->w[f->to(g.node) - 1].partner) continue;
-                VISIT(g.c, argument(g), g.x && g.z + 1 >= t[g.x].count ? NOTHING : HAS);
-                if (g.x && g.z + 1 < t[g.x].count) {
-                    const u32 e = g.y != NONE ? a[g.y + g.z] : NONE;
-                    const u32 x = e != NONE ? coerce(got(g.c), e) : got(g.c);
-                    coerce(x, arg(g.x, g.z));
-                } else if (!g.x) spoil(got(g.c));
-                g.z++;
+            // Closures come last, when more is known of what they get.
+            for (g.merged = 0; g.merged < 2; g.merged++) {
+                g.z = has_self;
+                if (g.merged) { g.pushed = 0; for (u32 c = kids(g.node); c != NONE; c = tree.next[c]) g.pushed |= is_argument(g.node, c) && is_closure(c); if (!g.pushed) break; if (waiting()) solve(); }
+                for (g.c = kids(g.node); g.c != NONE; NEXT(g.c)) {
+                    if (!is_argument(g.node, g.c)) continue;
+                    if (is_closure(g.c) != (g.merged == 1)) { g.z++; continue; }
+                    VISIT(g.c, argument(g), argument_how(g));
+                    if (g.x && g.z + 1 < t[g.x].count) {
+                        const u32 e = g.y != NONE && argument_how(g) == HAS ? a[g.y + g.z] : NONE;
+                        const u32 x = e != NONE ? coerce(got(g.c), e) : got(g.c);
+                        coerce(x, arg(g.x, g.z));
+                    } else if (!g.x) spoil(got(g.c));
+                    g.z++;
+                }
             }
             leave(g, g.x ? known(arg(g.x, t[g.x].count - 1)) : 0);
         }
@@ -1071,7 +1153,6 @@ struct Infer : Solver {
             g.c = kids(g.node);
             g.x = written_type(tree.next[g.c]);
             VISIT(g.c, g.x, HINT);
-            if (open_var(g.x)) { spoil(g.x); spoil(got(g.c)); }
             leave(g, g.x);
         }
     }
@@ -1102,6 +1183,110 @@ struct Infer : Solver {
                 const u32 y = later(L_TRY, L_TRY_OUTPUT, x);
                 if (!g.ends) g.ends = 0;
                 leave(g, known(y));
+            }
+        }
+    }
+
+    // --- closures ---
+    // What is expected of a closure, as a function, or NONE. 0: not known
+    LX u32 expected_signature(u32 e, u32 how) {
+        if (how == NOTHING) return NONE;
+        if (waiting()) solve();
+        e = look(e);
+        const u32 k = t[e].kind;
+        if (k == TY_NONE) return 0;
+        if (k == TY_FN) return e;
+        u32 args = NONE, out = NONE;
+        if (k == TY_DYN) for (u32 i = 0; i < t[e].count; i++) {
+            const u32 x = look(arg(e, i));
+            if (t[x].kind == TY_BOUND && is_fn(t[x].value)) args = look(arg(x, 1));
+            if (t[x].kind == TY_BINDING && t[x].value == w.lang[L_OUTPUT]) out = arg(x, 0);
+        }
+        if (k == TY_VAR) for (u32 i = 0; i < goal_count; i++) {
+            const Goal& g = r->goals[i];
+            if (g.done) continue;
+            const bool result_ = t[g.term].kind == TY_PROJECTION && t[g.term].value == w.lang[L_OUTPUT];
+            const u32 b = result_ ? look(arg(g.term, 0)) : g.term;
+            if (t[b].kind != TY_BOUND || !is_fn(t[b].value)) continue;
+            const Term& s = t[look(arg(b, 0))];
+            if (s.kind != TY_VAR || s.value != t[e].value) continue;
+            if (out != NONE && !result_) continue;
+            args = look(arg(b, 1));
+            if (result_) { out = g.target; break; }
+        }
+        if (args == NONE) return NONE;
+        if (t[args].kind != TY_TUPLE) return t[args].kind == TY_NONE ? 0 : NONE;
+        const u32 n = t[args].count, x = term(TY_FN, 0, n + 1);
+        if (out == NONE) out = fresh();
+        for (u32 i = 0; i < n; i++) a[t[x].first + i] = arg(args, i);
+        a[t[x].first + n] = out;
+        return x;
+    }
+    LX bool is_coroutine(u32 j) const { for (u32 i = f->from(j); i < f->to(j) && at(i) != '|'; i++) if (at(i) == K_ASYNC || at(i) == K_GEN) return true; return false; }
+    LX u32 closure_type(u32 j, u32 e, u32 how) {
+        const u32 expected = expected_signature(e, how);
+        u32 n = 0, written = NONE;
+        for (u32 c = kids(j); c != NONE; c = tree.next[c]) { n += kind(c) == N_PARAM; if (is_type(kind(c))) written = c; }
+        const bool fits_ = expected != NONE && expected && t[expected].count == n + 1;
+        const u32 x = term(TY_CLOSURE, own_count++, n + 1);
+        u32 k = 0;
+        for (u32 c = kids(j); c != NONE; c = tree.next[c]) {
+            if (kind(c) != N_PARAM) continue;
+            u32 y = NONE;
+            for (u32 d = kids(c); d != NONE; d = tree.next[d]) if (is_type(kind(d))) y = written_type(d);
+            if (fits_) { const u32 z = arg(expected, k); if (y != NONE) equal(y, z); y = z; }
+            if (y == NONE) y = expected ? fresh() : 0;
+            a[t[x].first + k++] = y;
+        }
+        u32 y = written == NONE ? NONE : written_type(written);
+        if (fits_) { if (y == NONE) y = arg(expected, n); else equal(y, arg(expected, n)); }
+        if (y == NONE) y = expected ? fresh() : 0;
+        a[t[x].first + n] = y;
+        return x;
+    }
+    LX void closure(Frame_& g) {
+        switch (g.line) {
+        case 0:
+            if (is_coroutine(g.node)) { ignore(g.node); if (g.expect != NONE) spoil(g.expect); leave(g, 0); return; }
+            g.x = closure_type(g.node, g.expect, g.how);
+            g.y = result; g.z = g.ends; g.merged = 0;
+            for (g.c = kids(g.node); g.c != NONE; NEXT(g.c)) {
+                if (kind(g.c) != N_PARAM) continue;
+                PATTERN(kids(g.c), arg(g.x, g.merged), MOVE);
+                g.merged++;
+            }
+            result = arg(g.x, t[g.x].count - 1);
+            g.c = kids(g.node);
+            while (!is_expr(kind(g.c)) && kind(g.c) != N_BLOCK) NEXT(g.c);
+            VISIT(g.c, result, HAS);
+            coerce(got(g.c), result);
+            result = g.y; g.ends = g.z;
+            leave(g, g.x);
+        }
+    }
+    LX void async_block(Frame_& g) {
+        switch (g.line) {
+        case 0:
+            { bool simple = false; for (u32 i = f->from(g.node); at(i) != '{' && i < f->to(g.node); i++) { simple |= at(i) == K_ASYNC; if (at(i) == K_GEN) { simple = false; break; } }
+            if (!simple) { ignore(g.node); if (g.expect != NONE) spoil(g.expect); leave(g, 0); return; } }
+            g.y = result; g.z = g.ends;
+            { const u32 v = fresh(); g.x = make(TY_ASYNC, own_count++, v); result = v; }
+            g.c = kids(g.node);
+            VISIT(g.c, result, HAS);
+            coerce(got(g.c), result);
+            result = g.y; g.ends = g.z;
+            leave(g, g.x);
+        }
+    }
+    LX void awaited(Frame_& g) {
+        switch (g.line) {
+        case 0:
+            g.c = kids(g.node);
+            VISIT(g.c, NONE, NOTHING);
+            {
+                const u32 x = known(plain(g.c));
+                if (unknown(x) || open_var(x)) { spoil(x); if (g.expect != NONE) spoil(g.expect); leave(g, 0); return; }
+                leave(g, known(later(L_INTO_FUTURE, L_INTO_FUTURE_OUTPUT, x)));
             }
         }
     }
@@ -1376,7 +1561,7 @@ struct Infer : Solver {
                 g.x = peel(g);
                 {
                     u32 v = value(g.node);
-                    if (t[v].kind != TY_FN) v = 0;
+                    if (t[v].kind != TY_ITEM) v = 0;
                     if (!v) spoil(g.x); else equal(g.x, arg(v, t[v].count - 1));
                     g.y = NONE; g.z = 0;
                     while (g.c != NONE && !is_pattern(kind(g.c))) NEXT(g.c);
@@ -1454,7 +1639,7 @@ struct Infer : Solver {
         if (value == NONE) return false;
         start(world, room);
         environment(f->fact_of(j));
-        broken = over ? __LINE__ : 0; item = j; depth = 0;
+        broken = over ? __LINE__ : 0; item = j; depth = 0; own_count = slot_count = 0;
         u32 p = f->place(j);
         from = NONE;
         const u32 x = read(p, NONE);
@@ -1463,8 +1648,8 @@ struct Infer : Solver {
             if (t[x].kind != TY_FN) return false;
             result = look(arg(x, t[x].count - 1));
             // For `async`, this is what it is in the end.
-            if (t[result].kind == TY_OPAQUE) result = w.fact(t[result].value).flags & W_ASYNC ? look(arg(result, t[result].count - 1)) : 0;
-            if (has_opaque(result)) result = 0;
+            if (t[result].kind == TY_OPAQUE && w.fact(t[result].value).flags & W_ASYNC) result = look(arg(result, t[result].count - 1));
+            result = reveal(result);
             u32 n = 0;
             for (u32 c = kids(j); c != NONE; c = tree.next[c]) {
                 if (kind(c) != N_PARAM) continue;
@@ -1480,6 +1665,46 @@ struct Infer : Solver {
         end();
         return true;
     }
+    // Inside of a function, `impl Trait` in its result stands for what the body returns: something with these traits.
+    LX u32 reveal(u32 x) {
+        enum { ROOM = 128, KINDS = 8 };
+        struct { u32 slot, x; } stack[ROOM];
+        u32 n = 0, found = 0, hidden[KINDS], to[KINDS];
+        const u32 root = slice(1);
+        stack[n++] = {root, x};
+        for (u32 next = 0;;) {
+            while (n) {
+                const u32 slot = stack[--n].slot, y = look(stack[n].x), count = t[y].count;
+                a[slot] = y;
+                if (t[y].kind == TY_OPAQUE && t[y].value >= w.foreign) {
+                    u32 k = 0;
+                    while (k < found && t[hidden[k]].value != t[y].value) k++;
+                    if (k == KINDS) return 0;
+                    if (k == found) { hidden[k] = y; to[k] = fresh(); found++; }
+                    a[slot] = to[k];
+                } else if (count) {
+                    if (n + count > ROOM) return 0;
+                    const u32 z = term(t[y].kind, t[y].value, count);
+                    a[slot] = z;
+                    for (u32 k = 0; k < count; k++) stack[n++] = {t[z].first + k, arg(y, k)};
+                }
+            }
+            if (next == found) break;
+            // Its traits
+            alias = t[hidden[next]].value; alias_term = to[next]; next++;
+            conditions(w.fact(alias), t[hidden[next - 1]].first, OF_ALIAS, env_bounds);
+            const u32 bounds_ = bound_count, equals_ = equal_count, first = slice(bounds_ - env_bounds + 2 * (equals_ - env_equals));
+            u32 s = first;
+            for (u32 k = env_bounds; k < bounds_; k++) { if (n == ROOM) return 0; const u32 b = r->bounds[k]; stack[n++] = {s, b}; goal_slot(s++, NONE); }
+            for (u32 k = env_equals; k < equals_; k++) { if (n + 2 > ROOM) return 0; const u32 e = r->equals[k]; stack[n++] = {s, arg(e, 0)}; stack[n++] = {s + 1, arg(e, 1)}; goal_slot(s, s + 1); s += 2; }
+            alias = NONE; forget_bounds();
+        }
+        for (u32 k = 0; k < slot_count; k++) { from = NONE; goal(a[slots[k][0]], slots[k][1] == NONE ? NONE : a[slots[k][1]]); }
+        slot_count = 0;
+        return a[root];
+    }
+    u32 slots[32][2], slot_count;
+    LX void goal_slot(u32 x, u32 target_) { if (slot_count == 32) { fail(__LINE__); return; } slots[slot_count][0] = x; slots[slot_count++][1] = target_; }
     LX bool has_opaque(u32 x) {
         u32 stack[128], n = 0;
         for (stack[n++] = x; n;) { x = look(stack[--n]); if (t[x].kind == TY_OPAQUE && t[x].value >= w.foreign) return true; if (n + t[x].count > 128) return true; for (u32 k = 0; k < t[x].count; k++) stack[n++] = arg(x, k); }
@@ -1493,6 +1718,17 @@ struct Infer : Solver {
         from = NONE; steps = 0; cand_count = 0; forget_bounds();
         if (run() == R_NO || over) { fail(__LINE__); return; }
         if (unsure) for (u32 k = 0; k < goal_count; k++) if (!r->goals[k].done) { spoil(r->goals[k].term); spoil(r->goals[k].target); }
+        // Numbers in what is not fully known could be of any type.
+        for (bool more = true; more && !broken;) {
+            more = false;
+            for (u32 k = 0; k < goal_count; k++) {
+                const Goal& g = r->goals[k];
+                if (g.done || !(has_unknown(g.term) || (g.target != NONE && has_unknown(g.target)))) continue;
+                const u32 n = trail;
+                spoil(g.term); spoil(g.target);
+                more |= trail != n;
+            }
+        }
         const u32 whole_ = language(L_I32), floating_ = language(L_F64);
         for (u32 v = 0; v < nv; v++) if (r->bind[v] == NONE && r->var_kind[v]) { r->bind[v] = r->var_kind[v] == 1 ? whole_ : floating_; if (trail < r->vars()) r->trail[trail++] = v; }
         from = NONE; steps = 0; cand_count = 0;

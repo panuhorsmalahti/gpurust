@@ -7,6 +7,10 @@
 enum {
     TY_VAR = TY_WITH + 1, // value: its number. Not known yet
     TY_RIGID,             // like TY_PROJECTION, where nothing more is known: T::Item
+    // Types that are only in bodies. value: a number of its own. args: parameters, and then the result
+    TY_CLOSURE,
+    TY_ITEM,              // each function has a type of its own
+    TY_ASYNC,             // a block. args: only the result
 };
 enum FactFlags : u32 { W_INT = 1, W_FLOAT = 2, W_STR = 4, W_STRUCT = 8, W_ADT = 16, W_PHANTOM = 32, W_EXTERN_TYPE = 64, W_TRAIT = 128, W_AUTO = 256, W_TRAIT_ALIAS = 512, W_DERIVE = 1024 /* value: the trait */, W_OPAQUE = 2048, W_ASYNC = 4096,
     W_VARIANT = 8192 /* value: the enum */, W_VALUE = 16384 /* functions, constants and so on. value: their type */, W_UNION = 32768, W_CONST = 65536, W_ALIAS = 131072 /* value: what it is */ };
@@ -16,7 +20,7 @@ enum Lang : u32 { L_SIZED, L_META_SIZED, L_POINTEE_SIZED, L_COPY, L_CLONE, L_FN_
     L_BOOL, L_CHAR, L_STR, L_I8, L_I16, L_I32, L_I64, L_I128, L_ISIZE, L_U16, L_U32, L_U64, L_U128, L_F16, L_F32, L_F64, L_F128,
     L_DEREF, L_DEREF_TARGET, L_INDEX, L_INDEX_OUTPUT, L_ITERATOR, L_ITERATOR_ITEM, L_INTO_ITERATOR, L_INTO_ITER, L_TRY, L_TRY_OUTPUT, L_NEG, L_NEG_OUTPUT, L_NOT, L_NOT_OUTPUT, L_EQ, L_ORD,
     L_RANGE, L_RANGE_FROM, L_RANGE_TO, L_RANGE_FULL, L_RANGE_INCLUSIVE, L_RANGE_TO_INCLUSIVE,
-    L_ADD, L_ADD_OUTPUT, L_ADD_ASSIGN = L_ADD + 20 /* the operators are in the order of Op, in infer.h */, L_COUNT = L_ADD_ASSIGN + 10 };
+    L_ADD, L_ADD_OUTPUT, L_ADD_ASSIGN = L_ADD + 20 /* the operators are in the order of Op, in infer.h */, L_INTO_FUTURE = L_ADD_ASSIGN + 10, L_INTO_FUTURE_OUTPUT, L_COUNT };
 // What is known of a struct, trait, function, impl and so on. Types are places in World::parts, and lists are in World::lists.
 struct Fact {
     u32 flags, params;       // params: with those of the impl or trait around it
@@ -402,9 +406,9 @@ struct Solver {
     // For types that the compiler knows the trait of. NONE: no candidate
     LX bool builtin(u32 trait, u32 self) const {
         const u32 k = t[self].kind;
-        if (same_trait(trait, L_COPY) || same_trait(trait, L_CLONE)) return k == TY_TUPLE || k == TY_FN || k == TY_PATTERN;
-        if (is_fn(trait)) return k == TY_FN && !(t[self].value);
-        if (same_trait(trait, L_FUTURE)) return k == TY_OPAQUE && w.fact(t[self].value).flags & W_ASYNC;
+        if (same_trait(trait, L_COPY) || same_trait(trait, L_CLONE)) return k == TY_TUPLE || k == TY_FN || k == TY_PATTERN || k == TY_ITEM;
+        if (is_fn(trait)) return (k == TY_FN && !t[self].value) || k == TY_CLOSURE || k == TY_ITEM;
+        if (same_trait(trait, L_FUTURE)) return k == TY_ASYNC || (k == TY_OPAQUE && w.fact(t[self].value).flags & W_ASYNC);
         if (same_trait(trait, L_TUPLE)) return k == TY_TUPLE;
         if (same_trait(trait, L_FN_PTR)) return k == TY_FN;
         return same_trait(trait, L_DESTRUCT) || same_trait(trait, L_POINTEE) || same_trait(trait, L_DISCRIMINANT_KIND) || (w.fact(trait).flags & W_TRAIT_ALIAS);
@@ -508,7 +512,7 @@ struct Solver {
             if (!unify(arg(b, 1), tuple(x.first, x.count - 1))) return false;
             return !projects || unify(g.target, a[x.first + x.count - 1]);
         }
-        if (same_trait(trait, L_COPY) || same_trait(trait, L_CLONE)) { if (x.kind != TY_FN) constituents(b, self); return true; }
+        if (same_trait(trait, L_COPY) || same_trait(trait, L_CLONE)) { if (x.kind != TY_FN && x.kind != TY_ITEM) constituents(b, self); return true; }
         if (!projects) return true;
         if (same_trait(t[g.term].value, L_FUTURE_OUTPUT)) return unify(g.target, a[x.first + x.count - 1]);
         if (same_trait(t[g.term].value, L_METADATA)) {
@@ -620,6 +624,8 @@ struct Solver {
                 if (x != NONE) return x;
             }
             if (same_trait(trait, L_UNSIZE)) { unsure = true; return R_MAYBE; }
+            // That depends on what they capture, which is only known after the body.
+            if ((k == TY_CLOSURE || k == TY_ASYNC) && (w.fact(trait).flags & W_AUTO || same_trait(trait, L_COPY) || same_trait(trait, L_CLONE))) return R_MAYBE;
         } else {
             const u32 x = from_equals(g, b, 0, env_equals);
             if (x != NONE) return x;
@@ -761,15 +767,15 @@ struct Solver {
     }
 
     // --- results ---
-    // Writes a term as in types.h. Returns the size.
-    LX u32 write(u32 x, Part* out, u32 room) {
+    // Writes a term as in types.h. Returns the size. keep: variables with a smaller number stay what they are
+    LX u32 write(u32 x, Part* out, u32 room, u32 keep = 0) {
         struct Level { u32 first, left; } stack[96];
         u32 depth = 0, size = 0;
         for (;;) {
             x = shallow(x);
             const Term p = t[x];
             if (size == room || depth == 96) { over = true; return 0; }
-            out[size++] = {p.kind == TY_RIGID ? (u32)TY_PROJECTION : p.kind == TY_VAR ? (u32)TY_INFER : p.kind, p.kind == TY_VAR ? r->var_kind[p.value] : p.value, p.count};
+            out[size++] = {p.kind == TY_RIGID ? (u32)TY_PROJECTION : p.kind == TY_VAR && !(p.value < keep) ? (u32)TY_INFER : p.kind, p.kind == TY_VAR && !(p.value < keep) ? r->var_kind[p.value] : p.value, p.count};
             stack[depth++] = {p.first, p.count};
             while (depth && !stack[depth - 1].left) depth--;
             if (!depth) return size;

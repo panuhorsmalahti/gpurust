@@ -276,6 +276,7 @@ impl Other {
         f.params = params.len() as u32;
         for (k, p) in params.iter().enumerate().take(32) { if matches!(p.kind, ty::GenericParamDefKind::Const { .. }) { f.consts |= 1 << k } }
         if kind == DefKind::ForeignTy { f.flags = 64; return f }
+        if kind == DefKind::AssocTy && matches!(tcx.def_kind(tcx.parent(id)), DefKind::Trait) { f.parent = self.def(tcx, tcx.parent(id)) }
         let clauses: Vec<ty::Clause> = if kind == DefKind::OpaqueTy { f.flags = 2048; tcx.explicit_item_bounds(id).skip_binder().iter().map(|c| c.0).collect() } else if kind == DefKind::AssocTy { if matches!(tcx.def_kind(tcx.parent(id)), DefKind::Trait) { tcx.explicit_item_bounds(id).skip_binder().iter().map(|c| c.0).collect() } else { vec![] } } else { tcx.explicit_clauses_of(id).clauses.iter().map(|c| c.0).collect() };
         let may_not = if kind == DefKind::OpaqueTy { vec![Ty::new_opaque(tcx, ty::IsRigid::No, id, ty::GenericArgs::identity_for_item(tcx, id))] } else if kind == DefKind::AssocTy { if matches!(tcx.def_kind(tcx.parent(id)), DefKind::Trait) { vec![Ty::new_projection_from_args(tcx, ty::IsRigid::No, id, ty::GenericArgs::identity_for_item(tcx, id))] } else { vec![] } }
             else { params.iter().filter(|p| matches!(p.kind, ty::GenericParamDefKind::Type { .. })).map(|p| Ty::new_param(tcx, p.index, p.name)).collect() };
@@ -360,6 +361,8 @@ impl Other {
             l.partial_eq_trait(), l.partial_ord_trait(), l.range_struct(), l.range_from_struct(), l.range_to_struct(), l.range_full_struct(), l.range_inclusive_struct(), l.range_to_inclusive_struct()];
         for o in [l.add_trait(), l.sub_trait(), l.mul_trait(), l.div_trait(), l.rem_trait(), l.bitxor_trait(), l.bitand_trait(), l.bitor_trait(), l.shl_trait(), l.shr_trait()] { list.extend([o, assoc(o, "Output")]) }
         list.extend([l.add_assign_trait(), l.sub_assign_trait(), l.mul_assign_trait(), l.div_assign_trait(), l.rem_assign_trait(), l.bitxor_assign_trait(), l.bitand_assign_trait(), l.bitor_assign_trait(), l.shl_assign_trait(), l.shr_assign_trait()]);
+        let future = l.into_future_fn().map(|f| tcx.parent(f));
+        list.extend([future, assoc(future, "Output")]);
         for id in list { let t = id.map_or(NONE, |id| self.def(tcx, id)); self.types.world.lang.push(t) }
         for (of, assoc) in questions(tcx) { let q = Question { of: self.def(tcx, of), assoc: assoc.map_or(NONE, |a| self.def(tcx, a)) }; self.types.world.questions.push(q) }
     }
@@ -702,7 +705,8 @@ impl Compare {
             files.insert(&world.text.bytes[*s as usize..end - 1], *s);
         }
         let source = tcx.sess.source_map();
-        let mut theirs: BTreeMap<(bool, u32, u32), Vec<Option<String>>> = BTreeMap::new();
+        let mut theirs: BTreeMap<(bool, u32, u32), Vec<(Option<String>, LocalDefId)>> = BTreeMap::new();
+        let (mut all_bodies, mut incomplete) = (std::collections::HashSet::new(), std::collections::HashSet::new());
         for owner in tcx.hir_body_owners() {
             let root = tcx.typeck_root_def_id_local(owner);
             if matches!(tcx.def_kind(owner), DefKind::AnonConst) { continue }
@@ -717,7 +721,8 @@ impl Compare {
                 let at = |p: rustc_span::BytePos| start + (p - file.start_pos).0;
                 let special = t.walk().any(|a| matches!(a.kind(), ty::GenericArgKind::Type(t) if matches!(t.kind(), ty::FnDef(..) | ty::Closure(..) | ty::Coroutine(..) | ty::CoroutineClosure(..) | ty::CoroutineWitness(..)) || t.ty_adt_def().is_some_and(|d| Some(d.did()) == tcx.lang_items().resume_ty())));
                 let text = (!special).then(|| { let t = other.ty(tcx, root.to_def_id(), tcx.erase_and_anonymize_regions(t)); other.text(tcx, t) });
-                theirs.entry((pattern, at(span.lo()), at(span.hi()))).or_default().push(text);
+                theirs.entry((pattern, at(span.lo()), at(span.hi()))).or_default().push((text, root));
+                all_bodies.insert(root);
             }
         }
         let (mut same, mut open, mut different, mut special, mut left) = (0, 0, 0, 0, 0);
@@ -729,11 +734,11 @@ impl Compare {
             if c.part > 0 { left += 1; *why.entry(c.part).or_insert(0u32) += 1 }
             let parts = &r.typed_parts[c.types as usize..(c.types + c.type_count) as usize];
             // Not known, or constants that are not evaluated
-            let known = !parts.is_empty() && !parts.iter().any(|p| matches!(p.kind, 0 | 18 | 20));
+            let known = !parts.is_empty() && !parts.iter().any(|p| matches!(p.kind, 0 | 18 | 20 | 28..));
             ours.entry(((70..90).contains(&kind) || kind == 93, from, to)).or_default().push((kind, if known { text(parts) } else { String::new() }));
         }
         for (key, list) in &theirs {
-            for t in list {
+            for (t, body) in list {
                 let Some(t) = t else { special += 1; continue };
                 let mine = ours.get(key);
                 let kind = mine.and_then(|m| m.first()).map_or(0, |m| m.0);
@@ -756,15 +761,17 @@ impl Compare {
                     }
                     _ => {
                         open += 1;
+                        incomplete.insert(*body);
                         if std::env::var_os("OPEN").is_some() { println!("open: {} ({t})", String::from_utf8_lossy(&world.text.bytes[key.1 as usize..key.2 as usize]).chars().take(90).collect::<String>()) }
                     }
                 }
             }
         }
         if std::env::var_os("KINDS").is_some() { for (k, [all, good]) in kinds { println!("kind {k}: {good} of {all}") }; for (line, n) in why { println!("given up at line {line} of infer.h: {n}") } }
-        println!("{same} of {} types of expressions and patterns found (only by the CPU build so far), {open} left open, {different} different; {special} are of closures or functions, and {left} in bodies that did not fit", same + open + different);
+        println!("{same} of {} types of expressions and patterns found (only by the CPU build so far), {open} left open, {different} different; {special} are of closures or functions, and {left} of all, also from macros, in bodies that were given up", same + open + different);
         let allowed = std::env::var("OPEN").ok().and_then(|m| m.parse().ok()).unwrap_or(usize::MAX);
         if open > allowed { println!("DIFFERENT: only {allowed} types can be left open") }
+        println!("{} of {} bodies have all types", all_bodies.len() - incomplete.len(), all_bodies.len());
         different + usize::from(open > allowed)
     }
     fn compare(&self, tcx: TyCtxt) -> i32 {

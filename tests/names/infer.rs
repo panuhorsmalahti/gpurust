@@ -1,6 +1,6 @@
-// The types of expressions and patterns. Only the 81 in `mod open` can be left open, see tests/names.sh.
+// The types of expressions and patterns. Only the 99 in `mod open` can be left open, see tests/names.sh.
 #![allow(unused, dead_code, clippy::all)]
-#![feature(never_type)]
+#![feature(never_type, gen_blocks)]
 use std::collections::BTreeMap;
 use std::ops::{Add, AddAssign, Deref, Index, Mul, Neg, Not, Range, RangeInclusive, Shl};
 
@@ -249,6 +249,7 @@ fn casts(a: u8, b: &u8, c: f32) {
     let k = -1 as i8;
     let l = (if a > 1 { 10 } else { 2 }) as usize;
     let m = { 3 } as u64;
+    let n: i32 = 0xC000_u32 as _;
 }
 
 impl<T> Point<T> {
@@ -408,37 +409,114 @@ mod members {
     impl CloneIt for dyn Fn(u8) -> char {}
 }
 
-// What is not known must not lead to something wrong.
+fn closures_later(k: usize, s: Option<&String>) -> Option<usize> {
+    let down = |mut n| {
+        let mut c = 2 * n + 1;
+        if c + 1 < k { c += 1; }
+        n = c;
+    };
+    down(k);
+    s.map(|a| a.len())
+}
+
+// Closures, functions as values, `async` and `dyn`
+fn call_once<A, B, F: FnOnce(A) -> B>(f: F, a: A) -> B { f(a) }
+fn call_mut(f: &mut dyn FnMut(u8) -> u16) -> u16 { f(1) }
+fn call_where<F>(f: F) -> Vec<u64> where F: Fn(&str, u64) -> Option<u64> { f("a", 1).into_iter().collect() }
+fn call_late<A, B>(f: impl FnOnce(A) -> B, a: A) -> B { f(a) }
+fn call_two<A, B>(f: impl Fn(u8) -> A, g: impl Fn(char) -> B) -> (A, B) { (f(1), g('a')) }
+fn call_swapped<F, G>(g: G, f: F) where F: Fn(u8) -> u8, G: Fn(char) -> bool {}
+fn from_others() {
+    call_swapped(|x| x == 'a', |y| y);
+    let a = call_late(|x| x.len(), "a");
+    let b = call_two(|x| x.is_ascii(), |y| y.is_ascii());
+    let c = |x| x + 1;
+    let d: Box<dyn Fn(u8) -> u8> = Box::new(c);
+    let e = |x| x;
+    let f: &dyn Fn(char) -> char = &e;
+    let g = [|x: u64| 1, |x| x];
+    let h = g[0](1);
+    let i = |x| 1;
+    let j = [i, |x: u8| 2u16];
+}
+fn closures(names: &[String], mut total: u64) -> Option<&String> {
+    let a = |x: u8| x + 1;
+    let b = a(1);
+    let c = |x, y| -> u16 { if x { y } else { 2 } };
+    let d = c(true, 3);
+    let e = call_once(|x| x + 1, 5u16);
+    let f = call_once(|(x, y)| [x, y], (1u64, 2));
+    let g = call_where(|s, n| s.len().checked_add(1).map(|m| m as u64 + n));
+    let mut h = |x: u8| { total += x as u64; x as u16 };
+    let i = call_mut(&mut h);
+    let j: Vec<usize> = names.iter().filter(|n| !n.is_empty()).map(|n| n.len()).collect();
+    let k = names.iter().map(String::len).fold(0, |x, y| x + y);
+    let l = names.iter().map(|n| (n.len(), n)).max_by_key(|&(n, _)| n);
+    let m = call_once(u32::from, 1u8);
+    let n = call_once(Some, 'a');
+    let o: fn(u8) -> u8 = |x| x;
+    let q = [|x: u8| x, |x: u8| x + 1][0](1);
+    let mut sorted = names.to_vec();
+    sorted.sort_by(|x, y| y.cmp(x));
+    sorted.retain(|x| x.len() > 1);
+    names.iter().find(|n| n.starts_with('a'))
+}
+fn boxes(n: u8) -> Box<dyn Fn(u8) -> u16> {
+    let a: Box<dyn Fn(u32) -> u32> = Box::new(|x| x + 1);
+    let b = a(1);
+    let c: Vec<Box<dyn Fn(u8) -> u8>> = vec![Box::new(|x| x), Box::new(move |x| x + n)];
+    let d = c.iter().map(|f| f(1)).sum::<u8>();
+    let e: std::rc::Rc<dyn std::fmt::Debug> = std::rc::Rc::new(1);
+    let f: Option<&[u8]> = Some(&[1, 2]);
+    Box::new(move |x| (x + n).into())
+}
+fn adds(n: u32) -> impl Fn(u32) -> u32 + Clone { move |x| x + n }
+fn evens(n: u32) -> impl Iterator<Item = (u32, bool)> { (0..n).map(|x| (x, x % 2 == 0)).filter(|x| x.1) }
+fn uses_impl() {
+    let a = adds(1)(2);
+    for (b, c) in evens(3) { let d = b; }
+}
+async fn futures(s: &str) -> Result<usize, std::fmt::Error> {
+    let a = waits(1).await;
+    let b = async { if s.is_empty() { return Err(std::fmt::Error); } Ok(s.len()) };
+    let c = b.await?;
+    let d = async move { 1 };
+    let e: u64 = d.await;
+    Ok(c + 1)
+}
+
+// What is not known must not lead to something wrong. Here it is what `gen` makes.
 mod open {
     use super::*;
     fn functions(f: *const u8) {
         let r = (same(widen)) as fn(u8) -> u16;
         let a = f as *const _ as *const char;
-        let b = Vec::<u8>::new();
-        let c = b.len() + 1;
-        let d = |x: u8| x + 1;
-        let e = d(1);
-        let g = 1 + d(1);
-        let h = 2 == d(1);
-        let i = 0 < d(1);
-        let n = 1 + Vec::<u8>::len(&b);
-        let o = 1 <= Vec::<u8>::len(&b);
-        let j: u64 = (1 << d(1)) - 1;
+        let mut made = gen { yield 1u8; };
+        let d = made.next().unwrap();
+        let g = 1 + d;
+        let h = 2 == d;
+        let i = 0 < d;
+        let j: u64 = (1 << d) - 1;
         let k = (1, 2);
-        let l = if h { k } else { (d(1), 3) };
+        let l = if h { k } else { (d, 3) };
         let mut m = 1;
-        m |= 1 << d(1);
+        m |= 1 << d;
         m |= j;
+        let n = |x| x + 1;
+        n(d);
+        let p = |x| 1 + x;
+        p(d);
+        let q = |mut x| { let y = 2 * x + 1; x = d; };
     }
     fn values(s: &Shape<u16>) {
-        let a = |_: u8| s;
-        match a(1) { Shape::Square { name, .. } => { let b = name; } _ => {} }
-        let c = |_: u8| Some(Box::leak(Box::new(1u8)));
-        if let Some(d) = c(1) { let e: &u8 = d; }
-        let f = |_: u8| [Unit];
-        for g in &f(1) { match g { Unit => {} } }
-        let h = |_: u8| (1, 'a');
-        let i: (u64, char) = h(1);
+        let mut a = gen { yield s; };
+        match a.next().unwrap() { Shape::Square { name, .. } => { let b = name; } _ => {} }
+        let mut c = gen { yield Some(Box::leak(Box::new(1u8))); };
+        if let Some(d) = c.next().unwrap() { let e: &u8 = d; }
+        let mut f = gen { yield [Unit]; };
+        for g in &f.next().unwrap() { match g { Unit => {} } }
+        let mut h = gen { yield (1, 'a'); };
+        let i: (u64, char) = h.next().unwrap();
     }
     fn stops() { let a = { return; }; }
 }
