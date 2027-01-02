@@ -872,7 +872,9 @@ impl Compare {
             };
             (branches_rustc(&krate, &means), krate.attrs.iter().any(|a| a.has_name(rustc_span::sym::no_std)))
         };
-        for m in tcx.iter_local_def_id() {
+        // With errors, rustc can stop here. Only what follows is needed to find them.
+        let only_errors = std::env::var_os("CHECK").is_some();
+        if !only_errors { for m in tcx.iter_local_def_id() {
             // Not those inside of functions
             let mut around = m;
             while let Some(p) = tcx.opt_local_parent(around) { around = p; if tcx.def_kind(p) != DefKind::Mod { break } }
@@ -883,7 +885,7 @@ impl Compare {
                 theirs.insert((local(m.to_def_id()), c.ident.name.to_string(), s, text_of(c.res)), vis);
             }
             for c in resolutions.ambig_module_children.get(&m).into_iter().flatten() { unclear.insert((local(m.to_def_id()), c.main.ident.name.to_string())); }
-        }
+        } }
 
         // The same here
         let crates = Compiled::read(self.base.parent().unwrap());

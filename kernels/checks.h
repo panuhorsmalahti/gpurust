@@ -277,9 +277,49 @@ struct Checks : Flatten {
         report(392, j);
     }
 
+    // --- names that stand for nothing ---
+    LX bool private_(u32 place, u32 i, u32 space) const { return place != NONE && direct(place, hash(i), space, NONE).res != NONE; }
+    LX_NOINLINE void unresolved(u32 j) {
+        const u32 k = kind(j);
+        const Answer a = answers[j];
+        if (k == N_LIFETIME) { if (a.kind == A_NONE && !text(from(j), "'_")) report(261, j); return; }
+        if (a.kind != A_NONE) {
+            // Names of something else
+            if (k == N_BOUND && !a.rest && (a.kind == A_PARAM || a.kind == A_SELF || (a.kind == A_THING && kind_of(a.value) != INFO_TRAIT))) report(404, j);
+            return;
+        }
+        u32 p[32], count = 0, start = P_ANYWHERE, i = from(j);
+        bool too_long = false;
+        while (invisible(at(i))) i++;
+        if (at(i) == '<') return;
+        names(i, p, count, start, too_long);
+        if (!count || too_long) return;
+        const bool value = k == E_PATH || k == P_PATH || k == P_TUPLE_STRUCT;
+        const u32 space = value ? S_VALUE : S_TYPE, other = value ? S_TYPE : S_VALUE;
+        const u32 nothing = k == N_BOUND ? 405 : k == E_STRUCT || k == P_STRUCT ? 422 : k == P_PATH || k == P_TUPLE_STRUCT ? 531 : 425;
+        const u32 wrong = k == N_BOUND ? 404 : k == E_STRUCT || k == P_STRUCT ? 574 : k == P_PATH || k == P_TUPLE_STRUCT ? 532 : value ? 423 : 573;
+        u32 place = NONE;
+        if (count > 1) {
+            const Answer m = Bodies::path(p, count - 1, start, j, S_TYPE);
+            if (m.kind == A_NONE || at(p[count - 1]) == K_SELF || at(p[count - 1]) == K_SUPER || at(p[count - 1]) == K_CRATE) {
+                for (u32 q = 1; q + 1 < count; q++) {
+                    const Answer x = Bodies::path(p, q, start, j, S_TYPE);
+                    if (x.kind == A_THING && !x.rest && private_(module(x.value), p[q], S_TYPE) && Bodies::path(p, q + 1, start, j, S_TYPE).kind == A_NONE) { report(603, j); return; }
+                }
+                report(433, j);
+                return;
+            }
+            if (m.kind != A_THING || m.rest) return;
+            place = module(m.value);
+            if (private_(place, p[count - 1], space)) { report(603, j); return; }
+        }
+        report(Bodies::path(p, count, start, j, other).kind != A_NONE ? wrong : nothing, j);
+    }
+
     LX_NOINLINE void check(u32 j) {
         n = 0; left = false;
         const u32 k = kind(j);
+        if (k == E_PATH || k == P_PATH || k == P_TUPLE_STRUCT || k == Y_PATH || k == N_BOUND || k == E_STRUCT || k == P_STRUCT || k == N_LIFETIME) unresolved(j);
         if (k == Y_PATH || k == N_BOUND) { arguments_of(j); return; }
         if (k == P_IDENT || k == N_GENERIC) twice(j);
         if (k == N_GENERIC) unused(j);

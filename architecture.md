@@ -329,6 +329,7 @@ First collect all item signatures, then check bodies in parallel, one per warp:
 - [ ] Making it faster than one core of the CPU, which it is not yet
 - [ ] Impls and bodies that derive macros and proc macros make
 - [x] Checks of items: missing, unknown and duplicate items of impls, impls for types and traits of other crates, unconstrained and unused parameters, numbers of arguments for types and traits, names that are there twice, and overlapping impls
+- [x] Names in paths that stand for nothing, for something else, or for something private
 - [ ] Other checks that reject invalid code: lifetimes in arguments, visibility, `unsafe`, exhaustive `match`, and errors in bodies
 - [ ] Using the results in builds, with rustc for what exceeds a limit
 

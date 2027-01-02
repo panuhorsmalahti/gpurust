@@ -1,0 +1,1 @@
+std::sync::Arc<{closure@.toolchain/rust/tests/ui/functions-closures/fn-help-with-err.rs:18:36: 18:38}>

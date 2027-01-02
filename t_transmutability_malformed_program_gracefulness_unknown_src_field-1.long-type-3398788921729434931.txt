@@ -1,0 +1,1 @@
+should_gracefully_handle_unknown_src_ref_field::Dst: std::mem::TransmuteFrom<should_gracefully_handle_unknown_src_ref_field::Src, std::mem::Assume { alignment: false, lifetimes: false, safety: false, validity: false }>
