@@ -153,6 +153,7 @@ mod values {
     const SAME: usize = { const B: usize = 100; B + A };
     mod inner { pub const E: usize = { super::B % 4 }; }
     pub struct Arrays { a: [u8; A], b: [[u8; B]; 2 + 1], c: [u8; C], d: [u8; D as usize], e: [u8; inner::E | 8], f: [u8; 1 + 2 * 3], g: [u8; (1 + 2) * 3], h: [u8; 0xFF & 0x1F ^ 1], i: [u8; SAME] }
+    pub struct Sizes { a: [u8; size_of::<u32>() + 1], b: [u8; std::mem::size_of::<std::ffi::c_int>()] }
     pub struct Foreign { a: [u8; WIDTH], b: [u8; names_dep::WIDTH * 2], c: [u8; names_dep::NARROW as usize] }
     pub struct Order { a: [u8; 100 - 10 - 1], b: [u8; 100 / 10 / 2], c: [u8; 1 << 2 + 1], d: [u8; 64 >> 2 >> 1], e: [u8; 7 & 3 | 8 ^ 1], f: [u8; 17 % 7 * 2], g: [u8; 0b101 + 0o17 + 1_0usize], h: [u8; (BIG >> 39) as usize], i: [u8; true as usize] }
     pub struct Number<const X: usize, const Y: i32 = { -3 }>;
@@ -172,6 +173,6 @@ mod later {
     const fn twice(x: usize) -> usize { x * 2 }
     trait Size { const SIZE: usize; }
     impl Size for u8 { const SIZE: usize = 3; }
-    pub struct Later { a: [u8; size_of::<u32>()], b: [u8; twice(4)], c: [u8; <u8 as Size>::SIZE], d: [u8; usize::BITS as usize], e: [u8; !0 & 7], f: [u8; 300usize as u8 as usize], g: [u8; if true { 1 } else { 2 }],
+    pub struct Later { a: [u8; align_of::<u32>()], b: [u8; twice(4)], c: [u8; <u8 as Size>::SIZE], d: [u8; usize::BITS as usize], e: [u8; !0 & 7], f: [u8; 300usize as u8 as usize], g: [u8; if true { 1 } else { 2 }],
         h: [u8; "four".len()] }
 }

@@ -32,7 +32,7 @@ enum { F_UNSAFE = 1, F_VARIADIC = 2, F_ABI = 4 /* times a hash of its name, or 0
 struct Term { u32 kind, value, first, count; };
 // Of a thing of another crate. params: where its defaults are, a term or NONE each. body: for aliases. parent: the trait of an associated type.
 // supers: the traits that a trait needs, as TY_BOUND, and TY_BINDING for their associated types
-enum InfoKind : u32 { INFO_TYPE, INFO_ALIAS, INFO_TRAIT, INFO_ASSOCIATED, INFO_OTHER, INFO_CONST /* body: its value */ };
+enum InfoKind : u32 { INFO_TYPE, INFO_ALIAS, INFO_TRAIT, INFO_ASSOCIATED, INFO_OTHER, INFO_CONST /* body: its value */, INFO_SIZE_OF };
 struct Info { u32 kind, params, param_count, body, parent, supers, super_count; };
 struct Part { u32 kind, value, count; };
 
@@ -795,6 +795,20 @@ struct Types : Bodies {
                 if (a.value < t.foreign) { if (!constant_of(a.value, v)) return false; break; }
                 next = constant_node(a.value);
                 if (next == NONE) return false;
+                break;
+            }
+            case E_CALL: { // size_of::<T>()
+                if (e == first(e)) return false;
+                u32 c = e - 1;
+                while (before(c) + 1 != first(e)) c = before(c);
+                const u32 p = peel(c);
+                if (p == NONE || kind(p) != E_PATH || answers[p].kind != A_THING || answers[p].rest || kind_of(answers[p].value) != INFO_SIZE_OF || p == first(p)) return false;
+                const u32 y = peel(p - 1);
+                if (y == NONE || kind(y) != Y_PATH || answers[y].kind != A_THING || answers[y].rest || answers[y].value >= t.foreign) return false;
+                u32 x = answers[y].value;
+                for (u32 n = 0; n < 8 && l.info[x].kind == INFO_ALIAS && !l.info[x].param_count && foreign_terms[l.info[x].body].kind == TY_THING; n++) x = foreign_terms[l.info[x].body].value;
+                if (l.info[x].kind != INFO_TYPE || l.info[x].body == NONE) return false;
+                v = l.info[x].body;
                 break;
             }
             default: return false;

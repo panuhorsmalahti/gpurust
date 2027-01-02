@@ -586,3 +586,13 @@ mod solved_first {
     struct Block<R: Core<Item = u32>> { results: R::Results, index: usize }
     impl<R: Core<Item = u32>> Block<R> { fn next(&mut self) -> u32 { let value = self.results.as_ref()[self.index]; self.index += 1; value } fn two(&self) -> u64 { let r = self.results.as_ref(); let x = u64::from(r[0]); x } }
 }
+// Variants of an enum of another crate after Self, and the size of types
+mod others {
+    use std::{cmp::Ordering, mem};
+    trait Turn { fn turn(self) -> Self; fn from_option(x: Option<u8>) -> Self; }
+    impl Turn for Ordering { fn turn(self) -> Self { match self { Self::Less => Self::Greater, Self::Equal => Self::Equal, Self::Greater => Self::Less } } fn from_option(_: Option<u8>) -> Self { Self::Less } }
+    impl<T: Default> Turn for Option<T> { fn turn(self) -> Self { if let Self::Some(x) = self { Self::Some(x) } else { let y = Self::None; y } } fn from_option(x: Option<u8>) -> Self { Self::Some(T::default()) } }
+    type Maybe = Option<u16>;
+    fn alias() -> Maybe { let x = Maybe::Some(3); let y = Maybe::None; y.or(x) }
+    fn sizes() -> usize { let a = [0u8; mem::size_of::<u64>() * 2]; let b = [1i8; size_of::<std::net::Ipv4Addr>()]; let c = [0; size_of::<std::ffi::c_int>()]; let d: [u32; 4] = c; a.len() + b.len() }
+}

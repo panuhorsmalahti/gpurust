@@ -273,6 +273,7 @@ impl Other {
             let c = self.conditions(tcx, of, &clauses, may_not);
             (f.conds, f.cond_count) = self.list(c);
             if matches!(kind, DefKind::AssocFn | DefKind::AssocConst { .. }) { f.parent = self.def(tcx, tcx.parent(id)) }
+            if matches!(tcx.def_kind(of), DefKind::Enum) { (f.parent, f.cond_count) = (self.def(tcx, of), 0) } // which has the conditions
             return f
         }
         if !matches!(kind, DefKind::Struct | DefKind::Enum | DefKind::Union | DefKind::Trait | DefKind::TraitAlias | DefKind::AssocTy | DefKind::OpaqueTy | DefKind::Impl { .. } | DefKind::ForeignTy) { return f }
@@ -335,6 +336,16 @@ impl Other {
     fn inherent(&mut self, tcx: TyCtxt, id: Option<DefId>, t: SimplifiedType) {
         let all: Vec<DefId> = id.iter().flat_map(|id| tcx.inherent_impls(*id)).chain(tcx.incoherent_impls(t)).copied().filter(|i| !i.is_local()).collect();
         for i in all { self.members(tcx, i) }
+        // Variants, for Self::Name and names in aliases
+        let Some(id) = id.filter(|i| !i.is_local() && matches!(tcx.def_kind(*i), DefKind::Enum)) else { return };
+        for v in tcx.adt_def(id).variants() {
+            let (name, Some((kind, ctor))) = (name_hash(v.name.as_str()), v.ctor) else { continue };
+            if !self.wanted.contains(&name) { continue }
+            let t = self.ty(tcx, id, tcx.type_of(id).skip_binder());
+            let self_type = self.place(t);
+            let m = Member { name, thing: self.def(tcx, ctor), of: NONE, self_type, key: impl_key(self.types.world.parts[self_type as usize]), place: NONE, flags: if matches!(kind, CtorKind::Const) { 2 } else { 0 } };
+            self.types.world.members.push(m);
+        }
     }
     /// All impls of traits in other crates, and what the compiler itself knows
     fn impls(&mut self, tcx: TyCtxt) {
@@ -375,9 +386,17 @@ impl Other {
         let mut k = 0;
         while k < self.list.len() {
             let mut info = Info { kind: 4, params: self.types.defaults.len() as u32, param_count: 0, body: NONE, parent: NONE, supers: self.types.supers.len() as u32, super_count: 0 };
-            if let Res::PrimTy(_) = self.list[k] { info.kind = 0 }
+            // Types without parameters have their size here.
+            let size = |t| tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t)).ok().filter(|l| l.is_sized()).and_then(|l| u32::try_from(l.size.bytes()).ok()).unwrap_or(NONE);
+            if let Res::PrimTy(p) = self.list[k] {
+                use rustc_hir::PrimTy;
+                let t = match p { PrimTy::Int(i) => Ty::new_int(tcx, ty::IntTy::from(i)), PrimTy::Uint(u) => Ty::new_uint(tcx, ty::UintTy::from(u)), PrimTy::Float(f) => Ty::new_float(tcx, ty::FloatTy::from(f)), PrimTy::Str => tcx.types.str_, PrimTy::Bool => tcx.types.bool, PrimTy::Char => tcx.types.char };
+                (info.kind, info.body) = (0, size(t))
+            }
             if let Res::Def(kind, id) = self.list[k] {
                 info.kind = match kind { DefKind::Struct | DefKind::Enum | DefKind::Union | DefKind::ForeignTy => 0, DefKind::TyAlias => 1, DefKind::Trait => 2, DefKind::AssocTy => 3, _ => 4 };
+                if matches!(kind, DefKind::Struct | DefKind::Enum | DefKind::Union) && tcx.generics_of(id).is_empty() { info.body = size(tcx.type_of(id).skip_binder()) }
+                if tcx.is_diagnostic_item(rustc_span::Symbol::intern("mem_size_of"), id) { info.kind = 6 }
                 if matches!(kind, DefKind::Const { .. }) && self.wanted.contains(&name_hash(tcx.item_name(id).as_str())) && tcx.generics_of(id).is_empty() && matches!(tcx.type_of(id).skip_binder().kind(), ty::Uint(_)) {
                     if let Some(v) = tcx.const_eval_poly(id).ok().and_then(|v| v.try_to_scalar_int()).and_then(|v| u32::try_from(v.to_bits_unchecked()).ok()) { (info.kind, info.body) = (5, v) }
                 }
