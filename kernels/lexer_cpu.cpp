@@ -304,6 +304,7 @@ struct BodiesInput { const Node* nodes; const u32* groups; u32 node_count, group
 // solve.h: the world of other crates, and questions about the types of this one
 struct Asked {
     const Part* parts; const Fact* facts; const u32* lists; const Impl* impls; const u32* lang; const Question* questions; u32 part_count, list_count, impl_count, question_count;
+    const Member* members; u64 member_count;
     void *typed_to, *typed_parts_to; // of nodes in bodies
     void *to, *parts_to; void (*keep)(void* to, const Checked* c, u32 count); void (*keep_parts)(void* to, const Part* p, u32 count);
 };
@@ -344,7 +345,42 @@ static void infer_types(const LocalFacts& r, const World& world, const Asked& o)
     // In the order of the source
     std::sort(order.begin(), order.end(), [&](u32 a, u32 b) { return r.from(a) != r.from(b) ? r.from(a) > r.from(b) : a > b; });
     for (u32 j : order) if (up[j] != NONE) { next[j] = head[up[j]]; head[up[j]] = j; }
+    // Members by name, and traits by module
+    std::vector<Member> members(o.members, o.members + o.member_count);
+    for (u32 j = 0; j < nodes; j++) {
+        const u32 k = r.item_kind(j), in = r.kind(j) == N_ITEM ? r.outer(j) : NONE;
+        if (in == NONE || r.which[j] == NONE || !(k == I_FN || k == I_CONST)) continue;
+        Member y = {r.hash(r.around.items[r.which[j]].name), r.thing_of_item(j), NONE, NONE, 0, r.place(j), k == I_CONST ? (u32)M_CONST : 0u};
+        if (r.is_trait(in)) y.of = r.thing_of_item(in);
+        else if (r.item_kind(in) == I_IMPL) {
+            u32 type, trait;
+            r.impl_parts(in, type, trait);
+            if (trait != NONE) continue;
+            y.self = r.place(in) + (world.parts[r.place(in)].kind == TY_IMPL);
+            const Part& p = world.parts[y.self];
+            y.key = impl_key(p.kind, p.value, p.count);
+        } else continue;
+        u32 c = head[j];
+        while (c != NONE && r.kind(c) != N_PARAM) c = next[c];
+        if (c != NONE) for (u32 i = r.from(c); i < r.to(c) && (head[c] == NONE || i < r.from(head[c]) || !Infer::is_pattern(r.kind(head[c]))); i++) if (r.at(i) == K_SELF) { y.flags |= M_METHOD; break; }
+        members.push_back(y);
+    }
+    u32 buckets = 1, trait_buckets = 1;
+    while (buckets < members.size()) buckets *= 2;
+    std::vector<u32> member_head(buckets, NONE), member_next(members.size());
+    for (u32 i = (u32)members.size(); i--;) { u32& h = member_head[bucket(0, members[i].name, buckets)]; member_next[i] = h; h = i; }
+    std::vector<TraitName> traits;
+    for (u32 e = 0; e < r.t.count; e++) {
+        const Entry& x = r.t.entries[e];
+        const u32 thing = x.kind == E_DEFINED ? x.a : x.kind == E_IMPORT ? r.known[e].res[S_TYPE] : NONE;
+        if (thing == NONE || (thing >= world.foreign && ((thing - world.foreign) & 1 || world.fact_at[(thing - world.foreign) / 2] == NONE)) || !(world.fact(thing).flags & W_TRAIT)) continue;
+        traits.push_back({x.module, thing, x.kind == E_DEFINED ? x.vis : r.known[e].vis[S_TYPE]});
+    }
+    while (trait_buckets < traits.size()) trait_buckets *= 2;
+    std::vector<u32> trait_head(trait_buckets, NONE), trait_next(traits.size());
+    for (u32 i = 0; i < traits.size(); i++) { u32& h = trait_head[bucket(traits[i].module, traits[i].trait, trait_buckets)]; trait_next[i] = h; h = i; }
     static Infer x;
+    x.m = {members.data(), member_head.data(), member_next.data(), buckets, traits.data(), trait_head.data(), trait_next.data(), trait_buckets};
     enum { SIZE = 128 };
     std::vector<u32> memory(Room::words(SIZE));
     Room room;

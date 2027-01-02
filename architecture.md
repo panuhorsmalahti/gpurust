@@ -319,9 +319,8 @@ First collect all item signatures, then check bodies in parallel, one per warp:
 - [ ] The type behind `impl Trait`, and its auto traits (needs bodies)
 - [ ] Remembering answers per type: long searches, such as `Send` for the types of syn, still run on the CPU and take most of the time there
 - [ ] Evaluating constants in types, such as array lengths
-- [x] Bodies: inference variables, literals, operators, patterns, fields, calls, `?` and control flow, in the CPU build of the kernels
+- [x] Bodies: inference variables, literals, operators, patterns, fields, method calls, `Type::name`, `?` and control flow, in the CPU build of the kernels
 - [x] Comparing the types of all expressions and patterns with rustc's
-- [ ] Bodies: method calls, and functions and constants of types and traits (`Vec::new`)
 - [ ] Bodies: closures, `async` blocks, and functions as values of generic types
 - [ ] Bodies: what coercions to `dyn` and casts still need, and the type of values that are never made
 - [ ] Bodies on the GPU
@@ -361,7 +360,9 @@ Nothing in the kernels may call itself: the compiler then reserves too little st
 
 **Bodies** are checked in `kernels/infer.h`, so far only by the CPU build of the kernels. It follows the order of rustc, as types can depend on it: each node with its expected type, conversions at the same places, and goals for the solver that wait until enough is known. Nothing calls itself; each node being checked has a frame.
 
-What is not implemented yet gets the type "not known". That spreads to all variables that it meets, and an integer that could have got its type from there does not become `i32`. So a type is either what rustc finds or left open, and never a guess. Of the 570,533 types of expressions and patterns in the 96 crates that are written in the source (not those from macros, or of closures and functions), 408,099 (72%) are found, and the others are left open. None are different. Most of those left open come after a method call, which is next.
+What is not implemented yet gets the type "not known". That spreads to all variables that it meets, and an integer that could have got its type from there does not become `i32`. So a type is either what rustc finds or left open, and never a guess. Of the 570,533 types of expressions and patterns in the 96 crates that are written in the source (not those from macros, or of closures and functions), 524,481 (92%) are found, and the others are left open. None are different. Most of those left open depend on closures, `dyn`, or casts.
+
+Methods are looked up in rustc's order: for each type that automatic dereferencing gives, by value, `&` and `&mut`, and each time first the methods of impls without a trait and of bounds, then those of traits in scope. For this there are tables of functions and constants by name, and of traits by module.
 
 Known dependencies between bodies: `impl Trait` return types, auto-trait leakage through them, and constants used in types. These need ordering or deferral.
 

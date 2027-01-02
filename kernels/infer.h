@@ -16,7 +16,27 @@ struct Flat {
 enum Expect : u32 { NOTHING, HINT, LIKE, HAS };
 enum Mode : u32 { MOVE, BY_REF, BY_REF_MUT, ANY_MODE /* not known */ };
 
+// The functions and constants of traits, and of impls without one
+enum MemberFlags : u32 { M_METHOD = 1 /* has self */, M_CONST = 2 };
+struct Member {
+    u64 name;
+    u32 thing, of;  // of: the trait, or NONE
+    u32 self, key;  // without a trait: where the type of the impl is, and its impl_key
+    u32 place, flags; // place: where its type is
+};
+// Which traits modules have names for, maybe `_`
+struct TraitName { u32 module, trait, vis; };
+struct Members {
+    const Member* list; const u32 *head, *next; u32 buckets; // by name
+    const TraitName* traits; const u32 *trait_head, *trait_next; u32 trait_buckets; // by module and trait
+};
+
 struct Infer : Solver {
+    struct Choice { u32 member, fixed, first; }; // fixed: what Self is, or NONE. first: whether it counts before the traits in scope
+    enum { CHOICES = 64, STEPS = 24 };
+    Members m;
+    Choice choices[CHOICES]; u32 choice_count;
+    bool was_const; // whether the last value() is a constant
     struct Frame_ {
         u32 node, line, expect, how; // for patterns: the type of the value, and its Mode
         u32 c, x, y, z;
@@ -213,6 +233,7 @@ struct Infer : Solver {
             const u32 word = (thing - foreign) / 2;
             u32 v = f->node_of_thing(foreign + 2 * word), owner = v;
             if (v == NONE) { v = tree.named[word]; if (v == NONE) return {0, NONE, NONE}; owner = enum_of(v); }
+            if (owner != NONE && f->item_kind(owner) == I_TYPE && f->outer(owner) == NONE) return shape_of(read_at(f->place(owner), parameters(j, w.fact(f->thing_of_item(owner)))));
             if (owner == NONE || kind(owner) != N_ITEM || !f->has_fields(f->item_kind(owner))) return {0, NONE, NONE};
             const u32 adt = f->thing_of_item(owner);
             const Fact& x = w.fact(adt);
@@ -222,6 +243,7 @@ struct Infer : Solver {
             return {type, v, NONE};
         }
         const Fact& x = w.facts[thing];
+        if (x.flags & W_ALIAS) return shape_of(read_at(x.value, parameters(j, x)));
         if (!(x.flags & (W_ADT | W_VARIANT)) || x.value == NONE) return {0, NONE, NONE};
         const u32 args = parameters(j, x), type = make(TY_THING, x.value);
         t[type].first = args; t[type].count = x.params;
@@ -283,14 +305,20 @@ struct Infer : Solver {
         for (u32 k = fact; k != NONE; k = w.facts[k].parent) {
             const Fact& x = w.facts[k];
             from = NONE;
-            require(x, params, 0, false);
-            if (x.flags & W_TRAIT) { const u32 b = term(TY_BOUND, x.value, x.params); for (u32 i = 0; i < x.params; i++) a[t[b].first + i] = a[params + i]; goal(b, NONE); }
+            if (!(x.flags & W_TRAIT)) require(x, params, 0, false, x.parent == NONE ? 0 : w.facts[x.parent].params);
+            else { const u32 b = term(TY_BOUND, x.value, x.params); for (u32 i = 0; i < x.params; i++) a[t[b].first + i] = a[params + i]; goal(b, NONE); }
         }
     }
     // The type of a path that stands for a value
     LX u32 value(u32 j) {
         const Answer& p = f->answers[j];
-        if (p.rest) return 0;
+        was_const = false;
+        if (p.rest) return p.rest == 1 ? of_type(j) : 0;
+        if (p.kind == A_PARAM) { // a constant
+            const u32 n = f->l.param_node[p.value];
+            for (u32 c = n == NONE ? NONE : kids(n); c != NONE; c = tree.next[c]) if (is_type(kind(c))) return read_at(f->place(c), NONE);
+            return 0;
+        }
         if (p.kind == A_LOCAL) return type_of_word[p.value] == NONE ? 0 : type_of_word[p.value];
         if (p.kind == A_SELF_CTOR) {
             const Shape s = shape_of(self_type(p.value));
@@ -301,6 +329,7 @@ struct Infer : Solver {
         if (thing < foreign) {
             const Fact& x = w.facts[thing];
             if (!(x.flags & W_VALUE) || x.value == NONE) return 0;
+            was_const = x.flags & W_CONST;
             const u32 args = parameters(j, x), y = read_at(x.value, args);
             conditions_of(thing, args);
             return y;
@@ -308,6 +337,7 @@ struct Infer : Solver {
         const u32 word = (thing - foreign) / 2, node = f->node_of_thing(foreign + 2 * word);
         if ((thing - foreign) & 1 || node == NONE) { const Shape s = shape(j, thing & ~0u); return s.type ? constructor(s, tuple_like(s.node)) : 0; }
         const u32 k = f->item_kind(node);
+        was_const = k == I_CONST;
         if (k == I_CONST || k == I_STATIC) return f->outer(node) == NONE ? read_at(f->place(node), NONE) : 0;
         if (k != I_FN) return 0;
         const u32 fact = w.fact_at[word], args = parameters(j, w.facts[fact]), x = read_at(f->place(node), args);
@@ -319,15 +349,235 @@ struct Infer : Solver {
     LX u32 self_type(u32 number) {
         const u32 node = f->l.node_of[number];
         if (node == NONE) return 0;
+        if (f->is_trait(node)) return make(TY_PARAM, 0);
         u32 p = f->place(node);
         if (w.parts[p].kind == TY_IMPL) p++;
         else if (w.parts[p].kind != TY_THING) return 0;
         return read_at(p, NONE);
     }
+    // --- members ---
+    // The names of a path, where the last one needs the type before it
+    struct Path { u32 count, name, before, type, trait; }; // words of the last two names. type: that the name is looked for in, or 0. trait: if it says which one
+    LX Path path_of(u32 j) {
+        u32 p[32], count = 0, start = 0, as = NONE;
+        bool too_long = false;
+        u32 k = f->from(j);
+        while (invisible(at(k))) k++;
+        const Answer& x = f->answers[j];
+        const bool typed = at(k) == '<';
+        f->names(typed ? f->skip_angles(k, as) + 2 : k, p, count, start, too_long);
+        Path q = {too_long ? 0 : count, count ? p[count - 1] : NONE, count > 1 ? p[count - 2] : 0, 0, NONE};
+        if (!q.count) return q;
+        if (typed) {
+            const u32 c = kids(j);
+            if (count != 1 || c == NONE || !is_type(kind(c))) { q.count = 0; return q; }
+            q.type = written_type(c);
+            if (as != NONE) { if (x.kind == A_THING) q.trait = x.value; else q.count = 0; }
+            return q;
+        }
+        if (count < 2) { q.count = 0; return q; }
+        if (x.kind == A_SELF) { q.type = self_type(x.value); return q; }
+        if (x.kind == A_PARAM) { const u32 n = f->l.param_node[x.value]; q.type = n == NONE ? 0 : make(TY_PARAM, f->param_number(n)); return q; }
+        if (x.kind != A_THING || (x.value >= w.foreign && (x.value - w.foreign) & 1)) { q.count = 0; return q; }
+        if (x.value >= w.foreign && w.fact_at[(x.value - w.foreign) / 2] == NONE) { q.count = 0; return q; }
+        const Fact& y = w.fact(x.value);
+        if (y.flags & W_TRAIT) { q.trait = x.value; q.type = fresh(); return q; }
+        const u32 node = x.value < w.foreign ? NONE : f->node_of_thing(x.value);
+        const bool alias = x.value < w.foreign ? y.flags & W_ALIAS : node != NONE && f->item_kind(node) == I_TYPE && f->outer(node) == NONE;
+        if (!alias && x.value >= w.foreign && !(y.flags & W_ADT)) { q.count = 0; return q; }
+        const u32 args = written_args(j, q.before, q.name, y.params);
+        if (alias) q.type = read_at(x.value < w.foreign ? y.value : f->place(node), args);
+        else { q.type = make(TY_THING, x.value); t[q.type].first = args; t[q.type].count = y.params; }
+        return q;
+    }
+    // What is written between two words of a path for n parameters. The others are found later.
+    LX u32 written_args(u32 j, u32 from_, u32 to, u32 n) {
+        const u32 s = slice(n);
+        u32 k = 0;
+        for (u32 c = kids(j); c != NONE; c = tree.next[c]) {
+            if (f->from(c) < from_ || f->from(c) > to || kind(c) == N_LIFETIME) continue;
+            if (!is_type(kind(c)) && !is_expr(kind(c)) && kind(c) != N_BLOCK) continue;
+            if (k == n) { for (u32 i = 0; i < n; i++) a[s + i] = 0; return s; }
+            a[s + k++] = is_type(kind(c)) ? written_type(c) : make(TY_CONST);
+        }
+        for (; k < n; k++) { const u32 v = fresh(); a[s + k] = v; }
+        return s;
+    }
+    LX Shape variant_of(u32 type, u32 name) {
+        const Shape s = shape_of(type);
+        if (s.node == NONE || f->item_kind(s.node) != I_ENUM) return {0, NONE, NONE};
+        for (u32 c = kids(s.node); c != NONE; c = tree.next[c]) if (kind(c) == N_VARIANT) for (u32 i = f->from(c); i < f->to(c); i++) if (tree.named[i] == c) { if (f->hash(i) == f->hash(name)) return {s.type, c, NONE}; break; }
+        return {0, NONE, NONE};
+    }
+    // Whether the methods of a trait can be used at word i
+    LX bool among(u32 m0, u32 trait, u32 from_) {
+        enum { MODULES = 64 };
+        u32 list[MODULES], n = 1;
+        list[0] = m0;
+        for (u32 k = 0; k < n; k++) {
+            for (u32 e = m.trait_head[bucket(list[k], trait, m.trait_buckets)]; e != NONE; e = m.trait_next[e]) if (m.traits[e].module == list[k] && m.traits[e].trait == trait && f->sees(from_, m.traits[e].vis)) return true;
+            for (u32 g = list[k] < f->t.scope_count ? f->t.globs[list[k]] : NONE; g != NONE; g = f->t.next[g]) {
+                const u32 to = f->module(f->known[g].res[S_TYPE]);
+                u32 i = 0;
+                if (to == NONE || !f->sees(from_, f->t.entries[g].vis)) continue;
+                while (i < n && list[i] != to) i++;
+                if (i < n) continue;
+                if (n == MODULES) { fail(__LINE__); return false; }
+                list[n++] = to;
+            }
+        }
+        return false;
+    }
+    LX bool in_scope(u32 i, u32 trait) {
+        for (u32 j = f->outer(item); j != NONE; j = f->outer(j)) {
+            if (f->is_trait(j) && f->thing_of_item(j) == trait) return true;
+            if (f->item_kind(j) == I_IMPL) { u32 type, b; f->impl_parts(j, type, b); if (b != NONE && f->bound_trait(b) == trait) return true; }
+        }
+        const u32 here = f->around.scope_at(i);
+        for (u32 x = here; x != NONE; x = f->t.scopes[x].parent) { if (among(x, trait, here)) return true; if (x == f->t.scopes[here].normal) break; }
+        return among(f->t.prelude, trait, here);
+    }
+    LX u32 key_of(u32 x) const { const Term& p = t[look(x)]; return impl_key(p.kind, p.value, p.count); }
+    LX void choice(u32 member, u32 fixed, bool first) { if (choice_count == CHOICES) { fail(__LINE__); return; } choices[choice_count++] = {member, fixed, first}; }
+    // All members with this name that a value of one of these types could have
+    LX void find_members(u32 i, u32 name, const u32* steps, u32 n, bool method, u32 trait) {
+        const u64 h = f->hash(name);
+        choice_count = 0;
+        for (u32 k = m.head[bucket(0, h, m.buckets)]; k != NONE; k = m.next[k]) {
+            const Member& x = m.list[k];
+            if (x.name != h || (method && !(x.flags & M_METHOD)) || (trait != NONE && x.of != trait)) continue;
+            if (x.of == NONE) {
+                for (u32 s = 0; s < n; s++) if (key_of(steps[s]) == x.key) { choice(k, NONE, true); break; }
+                continue;
+            }
+            for (u32 s = 0; s < n && trait == NONE; s++) {
+                const u32 y = look(steps[s]), kind = t[y].kind;
+                if (kind != TY_DYN && kind != TY_PARAM && kind != TY_RIGID && kind != TY_OPAQUE) continue;
+                from = NONE;
+                if (kind == TY_DYN) object_bounds(y); else if (kind != TY_PARAM) alias_bounds(y);
+                bool has = false;
+                for (u32 b = kind == TY_DYN ? env_bounds : 0; b < bound_count; b++) has |= t[r->bounds[b]].value == x.of && (kind == TY_DYN || unify(self_of(r->bounds[b]), y, true));
+                forget_bounds();
+                if (has) { choice(k, y, true); break; }
+            }
+            if (trait != NONE || in_scope(i, x.of)) choice(k, NONE, false);
+        }
+    }
+    LX u32 fact_number(u32 thing) const { return thing < w.foreign ? thing : w.fact_at[(thing - w.foreign) / 2]; }
+    LX u32 fresh_slice(u32 n) { const u32 s = slice(n); for (u32 k = 0; k < n; k++) { const u32 v = fresh(); a[s + k] = v; } return s; }
+    // Makes Self of member x and what its function takes the same as `type`
+    LX bool takes(const Choice& c, u32 params, u32 type, bool method) {
+        const Member& x = m.list[c.member];
+        if (x.of != NONE && c.fixed != NONE && !unify(a[params], c.fixed)) return false;
+        if (!method) return unify(x.of != NONE ? a[params] : read_at(x.self, params), type);
+        u32 p = x.place + 1; // in the TY_FN
+        from = NONE;
+        return unify(read(p, params), type);
+    }
+    // Whether a member can be used with this type. 0: no, 1: not known, 2: yes
+    LX u32 fits(const Choice& c, u32 type, bool method) {
+        const Member& x = m.list[c.member];
+        const Fact& y = w.facts[fact_number(x.thing)];
+        const Snap s = snap();
+        const bool before = unsure;
+        unsure = false;
+        const u32 params = fresh_slice(y.params);
+        u32 result = 0;
+        if (takes(c, params, type, method)) {
+            if (x.of != NONE) { const u32 n = w.fact(x.of).params, b = term(TY_BOUND, x.of, n); for (u32 i = 0; i < n; i++) a[t[b].first + i] = a[params + i]; from = NONE; goal(b, NONE); }
+            else { from = NONE; require(w.facts[y.parent], params, 0, false); }
+            const bool part = unsure;
+            from = NONE; steps = 0; cand_count = 0; forget_bounds();
+            const u32 z = run(s.goals);
+            result = z == R_NO ? 0 : part || unsure ? 1 : 2;
+        }
+        if (over) { over = false; result = 1; }
+        from = NONE;
+        undo(s); unsure = before;
+        return result;
+    }
+    // Which one it is, in the order of rustc's method/probe.rs. NONE: none, CHOICES: not known. type: what it takes as self then
+    LX u32 choose(const u32* steps, u32 n, bool method, u32& type) {
+        for (u32 s = 0; s < n; s++) for (u32 ref = 0; ref < (method ? 4u : 1u); ref++) {
+            const u32 x = look(steps[s]);
+            if (ref == 3 && t[x].kind != TY_POINTER_MUT) break;
+            type = ref == 0 ? x : ref == 3 ? make(TY_POINTER, 0, arg(x, 0)) : make(ref == 1 ? TY_REF : TY_REF_MUT, 0, x);
+            for (u32 first = 2; first--;) {
+                u32 found = NONE, count = 0;
+                bool same = true;
+                for (u32 k = 0; k < choice_count; k++) {
+                    if (choices[k].first != first) continue;
+                    const u32 y = fits(choices[k], type, method);
+                    if (!y) continue;
+                    if (y == 1 && choice_count > 1) return CHOICES;
+                    if (found != NONE) same &= m.list[choices[k].member].of != NONE && m.list[choices[k].member].of == m.list[choices[found].member].of;
+                    else found = k;
+                    count++;
+                }
+                if (count) return same ? found : (u32)CHOICES;
+            }
+        }
+        return NONE;
+    }
+    // The type of the chosen member. Its own parameters can be written at node j between two words.
+    LX u32 member_type(const Choice& c, u32 type, bool method, u32 j, u32 from_, u32 to) {
+        const Member& x = m.list[c.member];
+        const u32 fact = fact_number(x.thing);
+        const Fact& y = w.facts[fact];
+        const u32 before = w.facts[y.parent].params, params = slice(y.params), own = written_args(j, from_, to, y.params - before);
+        for (u32 k = 0; k < y.params; k++) { const u32 v = k < before ? fresh() : a[own + k - before]; a[params + k] = v; }
+        { const Snap s = snap(); const bool was = unsure; if (!takes(c, params, type, method)) { undo(s); unsure = was; return 0; } unsure = was; }
+        const u32 z = read_at(x.place, params);
+        conditions_of(fact, params);
+        was_const = x.flags & M_CONST;
+        if (was_const) return z;
+        if (t[z].kind != TY_FN) return 0;
+        t[z].value |= FN_ITEM;
+        return z;
+    }
+    // Type::name
+    LX u32 of_type(u32 j) {
+        const Path q = path_of(j);
+        if (!q.count || !q.type) return 0;
+        const Shape v = variant_of(q.type, q.name);
+        if (v.type) return constructor(v, tuple_like(v.node));
+        const u32 x = known(q.type);
+        if (q.trait == NONE && (unknown(x) || open_var(x))) return 0;
+        find_members(f->from(j), q.name, &x, 1, false, q.trait);
+        u32 type = x, c = q.trait != NONE ? choice_count == 1 ? 0 : NONE : choose(&x, 1, false, type);
+        if (c == NONE || c == CHOICES) return 0;
+        return member_type(choices[c], type, false, j, q.name, f->to(j));
+    }
+    // x.name(..): the function, where its first argument is what it gets as self
+    LX u32 method(u32 j, u32 x) {
+        u32 steps_[STEPS], n = 0;
+        bool cut = false;
+        x = known(x);
+        for (;;) {
+            if (!x || unknown(x) || open_var(x)) { cut = true; break; }
+            if (n + 1 == STEPS) { fail(__LINE__); return 0; }
+            steps_[n++] = x;
+            const u32 y = deref(x);
+            if (y == NONE) break;
+            x = y ? known(y) : 0;
+        }
+        if (!n) return 0;
+        if (!cut && t[look(x)].kind == TY_ARRAY) steps_[n++] = make(TY_SLICE, 0, arg(x, 0));
+        const u32 c = kids(j), open = f->w[f->to(j) - 1].partner;
+        u32 name = after(c) + 1;
+        while (invisible(at(name))) name++;
+        find_members(f->from(j), name, steps_, n, true, NONE);
+        u32 type = 0;
+        const u32 k = choose(steps_, n, true, type);
+        if (k == NONE || k == CHOICES) return 0;
+        const u32 z = member_type(choices[k], type, true, j, name, open);
+        return z && t[z].count > 1 ? z : 0;
+    }
     // For Name { .. }
     LX Shape shape_at(u32 j) {
         const Answer& p = f->answers[j];
         if (p.kind == A_SELF && !p.rest) return shape_of(self_type(p.value));
+        if (p.rest == 1) { const Path q = path_of(j); return q.count && q.type ? variant_of(q.type, q.name) : Shape{0, NONE, NONE}; }
         return p.kind == A_THING && !p.rest ? shape(j, p.value) : Shape{0, NONE, NONE};
     }
     LX u64 name_of_field(u32 c) const { const u32 k = f->word_before(c); return at(k) == ':' ? f->hash(k - 1) : f->hash(kind(c) == P_IDENT ? f->name_of(c) : f->from(c)); }
@@ -398,7 +648,7 @@ struct Infer : Solver {
         case E_UNARY: unary(g); return;
         case E_ADDR_OF: address(g); return;
         case E_ASSIGN: case E_ASSIGN_OP: assign(g, k); return;
-        case E_CALL: call(g); return;
+        case E_CALL: case E_METHOD: call(g, k == E_METHOD); return;
         case E_STRUCT: structure(g); return;
         case E_FIELD: select_field(g); return;
         case E_INDEX: index(g); return;
@@ -414,7 +664,7 @@ struct Infer : Solver {
         case N_ARM: arm(g); return;
         case E_LOOP: case E_WHILE: case E_FOR: loop(g, k); return;
         case E_RETURN: case E_BREAK: case E_CONTINUE: jump(g, k); return;
-        case E_METHOD: case E_AWAIT: unknown_value(g); return;
+        case E_AWAIT: unknown_value(g); return;
         case E_BUILTIN: formatted(g); return;
         }
         ignore(g.node);
@@ -703,19 +953,19 @@ struct Infer : Solver {
         const u32 e = g.y != NONE ? a[g.y + g.z] : NONE;
         return e != NONE ? e : known(arg(g.x, g.z));
     }
-    LX void call(Frame_& g) {
+    LX void call(Frame_& g, bool has_self) {
         switch (g.line) {
         case 0:
             g.c = kids(g.node);
             VISIT(g.c, NONE, NOTHING);
-            g.x = known(got(g.c));
-            if (t[g.x].kind != TY_FN) { spoil(g.x); g.x = 0; if (g.expect != NONE) spoil(g.expect); }
+            g.x = has_self ? method(g.node, plain(g.c)) : known(got(g.c));
+            if (t[g.x].kind != TY_FN) { spoil(g.x); spoil(got(g.c)); g.x = 0; if (g.expect != NONE) spoil(g.expect); }
             g.y = NONE; // what is expected of the arguments
-            g.z = 0;
+            g.z = has_self;
             if (g.x && g.how == HAS && unknown(known(g.expect))) spoil(arg(g.x, t[g.x].count - 1)); // what is expected of the arguments depends on it
             if (g.x) g.y = expected_args(g, g.x, t[g.x].count - 1);
             for (NEXT(g.c); g.c != NONE; NEXT(g.c)) {
-                if (!is_expr(kind(g.c))) continue;
+                if (!is_expr(kind(g.c)) || f->from(g.c) < f->w[f->to(g.node) - 1].partner) continue;
                 VISIT(g.c, argument(g), g.x && g.z + 1 >= t[g.x].count ? NOTHING : HAS);
                 if (g.x && g.z + 1 < t[g.x].count) {
                     const u32 e = g.y != NONE ? a[g.y + g.z] : NONE;
@@ -1070,12 +1320,8 @@ struct Infer : Solver {
     }
     // The name of a constant, or of a struct or variant without fields
     LX void constant_pattern(Frame_& g) {
-        const Answer& p = f->answers[g.node];
         const u32 v = value(g.node);
-        bool is_const = false; // these can be references themselves
-        if (p.kind == A_THING && p.value < w.foreign) is_const = w.facts[p.value].flags & W_CONST;
-        else if (p.kind == A_THING) { const u32 node = f->node_of_thing(w.foreign + ((p.value - w.foreign) & ~1u)); is_const = node != NONE && f->item_kind(node) == I_CONST; }
-        const u32 x = is_const ? known(g.expect) : peel(g);
+        const u32 x = was_const ? known(g.expect) : peel(g); // constants can be references themselves
         if (v) equal(x, v); else spoil(x);
         leave(g, v ? x : 0);
     }

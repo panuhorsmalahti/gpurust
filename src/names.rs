@@ -87,6 +87,10 @@ impl Default for Fact { fn default() -> Fact { Fact { flags: 0, params: 0, const
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub struct Impl { pub fact: u32, pub of: u32, pub bound: u32, pub key: u32, pub negative: u32 }
+/// A function or constant of a trait or an impl, as in `kernels/infer.h`
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Member { pub name: u64, pub thing: u32, pub of: u32, pub self_type: u32, pub key: u32, pub place: u32, pub flags: u32 }
 /// Whether all types in signatures have this trait, or what their associated type is
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -96,10 +100,10 @@ pub struct Question { pub of: u32, pub assoc: u32 }
 pub struct Checked { pub node: u32, pub part: u32, pub flags: u32, pub bits: [u32; 4], pub types: u32, pub type_count: u32 }
 /// The traits, impls and others of other crates, and questions about the types of this one
 #[derive(Clone, Default)]
-pub struct ForeignWorld { pub parts: Vec<Part>, pub facts: Vec<Fact>, pub lists: Vec<u32>, pub impls: Vec<Impl>, pub lang: Vec<u32>, pub questions: Vec<Question> }
+pub struct ForeignWorld { pub parts: Vec<Part>, pub facts: Vec<Fact>, pub lists: Vec<u32>, pub impls: Vec<Impl>, pub lang: Vec<u32>, pub questions: Vec<Question>, pub members: Vec<Member> }
 #[repr(C)]
 struct Asked { parts: *const Part, facts: *const Fact, lists: *const u32, impls: *const Impl, lang: *const u32, questions: *const Question, part_count: u32, list_count: u32, impl_count: u32, question_count: u32,
-    typed_to: *mut std::ffi::c_void, typed_parts_to: *mut std::ffi::c_void, to: *mut std::ffi::c_void, parts_to: *mut std::ffi::c_void, keep: extern "C" fn(*mut std::ffi::c_void, *const Checked, u32), keep_parts: extern "C" fn(*mut std::ffi::c_void, *const Part, u32) }
+    members: *const Member, member_count: u64, typed_to: *mut std::ffi::c_void, typed_parts_to: *mut std::ffi::c_void, to: *mut std::ffi::c_void, parts_to: *mut std::ffi::c_void, keep: extern "C" fn(*mut std::ffi::c_void, *const Checked, u32), keep_parts: extern "C" fn(*mut std::ffi::c_void, *const Part, u32) }
 extern "C" fn keep_checked(to: *mut std::ffi::c_void, c: *const Checked, count: u32) { unsafe { (*to.cast::<Vec<Checked>>()).extend_from_slice(std::slice::from_raw_parts(c, count as usize)) } }
 
 /// What the types in signatures need from other crates. info: for each thing
@@ -228,7 +232,7 @@ pub fn resolve_cpu(text: &Text, words: &[Word], from: usize, crates: &[Crate], f
         out.signature_at = vec![0; count + 1];
         let asked = types.filter(|t| !t.world.questions.is_empty()).map(|t| &t.world).map(|w| Asked { parts: w.parts.as_ptr(), facts: w.facts.as_ptr(), lists: w.lists.as_ptr(), impls: w.impls.as_ptr(), lang: w.lang.as_ptr(), questions: w.questions.as_ptr(),
             part_count: w.parts.len() as u32, list_count: w.lists.len() as u32, impl_count: w.impls.len() as u32, question_count: w.questions.len() as u32,
-            typed_to: (&raw mut out.typed).cast(), typed_parts_to: (&raw mut out.typed_parts).cast(), to: (&raw mut out.checked).cast(), parts_to: (&raw mut out.checked_parts).cast(), keep: keep_checked, keep_parts: keep });
+            members: w.members.as_ptr(), member_count: w.members.len() as u64, typed_to: (&raw mut out.typed).cast(), typed_parts_to: (&raw mut out.typed_parts).cast(), to: (&raw mut out.checked).cast(), parts_to: (&raw mut out.checked_parts).cast(), keep: keep_checked, keep_parts: keep });
         let types = types.map(|t| Lowered { asked: asked.as_ref().map_or(std::ptr::null(), |a| a), info: t.info.as_ptr(), defaults: t.defaults.as_ptr(), supers: t.supers.as_ptr(), terms: t.terms.as_ptr(), term_count: t.terms.len() as u32,
             arg_count: t.args.len() as u32, args: t.args.as_ptr(), at: out.signature_at.as_mut_ptr(), to: (&raw mut out.signatures).cast(), keep });
         unsafe {

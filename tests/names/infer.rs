@@ -1,4 +1,4 @@
-// The types of expressions and patterns. Only the 98 in `mod open` can be left open, see tests/names.sh.
+// The types of expressions and patterns. Only the 81 in `mod open` can be left open, see tests/names.sh.
 #![allow(unused, dead_code, clippy::all)]
 #![feature(never_type)]
 use std::collections::BTreeMap;
@@ -267,6 +267,146 @@ fn generic<T: Add<u8, Output = char>, I: IntoIterator<Item = Pair<T>>>(t: T, i: 
     for x in i { let y = x.0; let z = y + x.1; }
 }
 async fn waits(a: u8) -> Option<u16> { let b = a; Some(1) }
+
+// Which method or function a name stands for
+mod members {
+    use super::{Pair, Point, Shape, Wrap};
+    use std::{any::Any, collections::HashMap, fmt::{Debug, Write as _}, rc::Rc};
+    pub trait Order { fn by(&self) -> u8 { 1 } fn mine(self) -> i8 where Self: Sized { 1 } fn made() -> Self where Self: Sized; const KIND: u16; }
+    pub struct Both(u8);
+    impl Both {
+        const LIMIT: &'static str = "a";
+        fn by(&self) -> u16 { 1 }
+        fn mine(&self) -> i16 { 1 }
+        fn change(&mut self) -> char { 'a' }
+        fn give(self: Rc<Self>) -> Rc<Self> { self }
+        fn with<T>(&self, t: T) -> (T, u8) { (t, self.0) }
+        fn new() -> Self { let a = Self(1); let b = Self::LIMIT; a }
+    }
+    impl Order for Both { fn made() -> Self { Self::new() } const KIND: u16 = 1; }
+    impl Order for u32 { fn made() -> Self { 1 } const KIND: u16 = 1; }
+    impl<T: Order> Order for Vec<T> { fn by(&self) -> u8 { let a = self[0].by(); a } fn made() -> Self { vec![T::made()] } const KIND: u16 = T::KIND; }
+    impl Point<u8> { fn special(&self) -> char { 'a' } }
+    impl Point<u16> { fn special(&self) -> bool { true } }
+    impl<T> Shape<T> { fn empty() -> Self { let a = Self::Nothing; let Self::Nothing = a else { return Self::Circle(loop {}) }; Self::Nothing } }
+    trait Hidden { fn hidden(&self) -> u8; }
+    mod other {
+        pub trait Unseen { fn by(&self) -> f32 { 1.0 } fn hidden(&self) -> f64 { 1.0 } }
+        impl Unseen for super::Both {}
+        impl Unseen for u32 {}
+        impl Unseen for char {}
+        pub trait Object { fn object(&self) -> u8; fn again(&self) -> char; }
+        pub fn sees(c: char) { let a = c.hidden(); let b = 1u32.by(); }
+    }
+    impl Hidden for char { fn hidden(&self) -> u8 { 1 } }
+    type Alias<T> = Pair<T, u16>;
+    type Map = HashMap<u8, char>;
+
+    impl other::Object for u8 { fn object(&self) -> u8 { let a = self.again(); let b = self.again_by(); *self } fn again(&self) -> char { 'a' } }
+    trait Default_ { fn first() -> u16; fn second(&self) -> char { let a = Self::first(); 'a' } fn third(&self) { let a = self.second(); } }
+    trait Shared { fn either(&self) -> u8 { 1 } fn again_by(&self) -> i8 { 1 } }
+    trait Changing { fn either(&mut self) -> u16 { 1 } }
+    impl Shared for u8 {}
+    impl Changing for u8 {}
+    fn in_order(mut a: u8, o: &dyn other::Object) { let b = a.either(); let c = o.object(); }
+
+    fn order(b: Both, r: &Both, m: &mut Both, c: Rc<Both>, d: Box<Both>, v: Vec<u32>) {
+        let e = b.by();
+        let f = r.mine();
+        let g = Both(1).mine();
+        let h = m.change();
+        let i = c.by();
+        let j = d.with('a');
+        let k = b.with::<i64>(1);
+        let l = 1u32.by();
+        let n = 2u32.mine();
+        let o = v.by();
+        let p = v.len();
+        let q = v[0].by();
+        let s = (&&v).by();
+        let t = c.clone();
+        let u = r.clone();
+        let w = Order::by(&b);
+        let x = <Both as Order>::by(&b);
+        let y = Both::by(&b);
+        let z = c.give();
+    }
+    fn paths() {
+        let a = Both::new();
+        let b = u32::MAX;
+        let c = <u32>::made();
+        let d = Both::KIND;
+        let e: Both = Order::made();
+        let f = Vec::<u32>::made();
+        let g = Vec::with_capacity(1);
+        let h: Vec<char> = g;
+        let k = Map::new();
+        let l = Map::default();
+        let m = u8::from(true);
+        let n = String::from("a");
+        let o = <[u8]>::len(&[1, 2]);
+        let p = str::len("a");
+        let q = Option::Some(1u8);
+        let r = Shape::<u8>::empty();
+        let s: u64 = Default::default();
+        let t = f64::from(1.5f32).sqrt();
+        let u = Box::new([1u8, 2]) as Box<[u8]>;
+        let v = Alias::<char> { 0: 'a', 1: 2 };
+        let w = Both::LIMIT;
+        match 3u32 { u32::MAX => 'a', _ => 'b' };
+    }
+    fn standard(s: &str, v: &mut Vec<u8>, a: [u16; 3], o: Option<&u8>, p: *const u8, q: *mut char) {
+        let b = s.len();
+        let c = s.to_string();
+        let d = v.iter();
+        let e = v.iter().next();
+        let f = a.len();
+        let g = a.iter().copied().max();
+        let h = o.copied();
+        let i = o.is_some();
+        let j = s.chars().rev().next();
+        let k = s.split(',').next().unwrap();
+        let l = v.first_mut().unwrap();
+        let m = unsafe { p.add(1) };
+        let n = q.is_null();
+        let r = c.as_str();
+        let t = v.as_slice().to_vec();
+        let u: u32 = 1u8.into();
+        let w = a.into_iter().next();
+        let x = (&a).into_iter().next();
+        let y = 1.max(2u8);
+        let z = s.parse::<u16>().ok();
+        v.push(1);
+        for i in 0..v.len() { let j = i; }
+        for (i, c) in s.chars().enumerate() { let j = i; let k = c; }
+        let aa = s.bytes().zip(0u32..).last();
+        let bb = c.clone() + "a";
+        let cc = s.as_bytes()[0].wrapping_add(1);
+    }
+    fn generic<T: Order + Clone, U: Iterator<Item = T> + ?Sized>(t: T, u: &mut U, w: Wrap<T>) -> Option<T> {
+        let a = t.by();
+        let b = T::KIND;
+        let c = T::made();
+        let d = u.next();
+        let e = t.clone();
+        let f = w.by();
+        let g = u.next()?.by();
+        let h = (&t).clone();
+        let i = T::by(&t);
+        d
+    }
+    fn objects(a: &dyn Any, d: &dyn Debug, i: &mut dyn Iterator<Item = u8>, b: Box<dyn Fn(u8) -> char>, s: &mut String) {
+        let c = a.is::<u8>();
+        let e = a.downcast_ref::<u16>();
+        let f = i.next();
+        let g = i.size_hint();
+        let h = b.clone_it();
+        let j = s.write_char('a').is_ok();
+        let k = 'a'.hidden();
+    }
+    trait CloneIt { fn clone_it(&self) -> u8 { 1 } }
+    impl CloneIt for dyn Fn(u8) -> char {}
+}
 
 // What is not known must not lead to something wrong.
 mod open {

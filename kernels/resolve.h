@@ -419,7 +419,8 @@ struct Collector : Rounds {
             if (path_sep(j)) { k = j; continue; }
             u32 called = path.last;
             if (at(j) == K_AS) { called = j + 1; while (invisible(at(called))) called++; j = called + 1; }
-            if (at(called) != K_UNDERSCORE) add(called, m, itself ? E_MODULE_ITSELF : E_IMPORT, vis, path.last, path.start, NONE);
+            // `_` as well: the methods of a trait can be used then.
+            add(called, m, itself ? E_MODULE_ITSELF : E_IMPORT, vis, path.last, path.start, NONE);
             k = j;
         }
     }

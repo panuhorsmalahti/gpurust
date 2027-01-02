@@ -17,7 +17,7 @@ use rustc_codegen_gpu::{lexer::{GpuLexer, Item, Tables, Word, Syntax, items_of, 
 use rustc_hir::{def::*, def_id::*};
 use rustc_infer::infer::TyCtxtInferExt;
 use rustc_trait_selection::infer::InferCtxtExt;
-use rustc_middle::ty::{self, Ty, TyCtxt, Visibility};
+use rustc_middle::ty::{self, Ty, TyCtxt, Visibility, fast_reject::SimplifiedType};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -25,7 +25,10 @@ const SPACES: [&str; 3] = ["type", "value", "macro"];
 fn space<T>(res: &Res<T>) -> Option<usize> { res.ns().map(|n| match n { Namespace::TypeNS => 0, Namespace::ValueNS => 1, Namespace::MacroNS => 2 }) }
 
 /// Everything that other crates export, from their metadata
-struct Other { all: Foreign, macros: Vec<(u32, u32, String)>, modules: HashMap<DefId, u32>, queue: Vec<DefId>, things: HashMap<Res<!>, u32>, names: Vec<String>, list: Vec<Res<!>>, types: ForeignTypes, known: HashMap<(u32, u32, Vec<u32>), u32>, placed: HashMap<u32, u32> }
+struct Other { wanted: std::collections::HashSet<u64>, all: Foreign, macros: Vec<(u32, u32, String)>, modules: HashMap<DefId, u32>, queue: Vec<DefId>, things: HashMap<Res<!>, u32>, names: Vec<String>, list: Vec<Res<!>>, types: ForeignTypes, known: HashMap<(u32, u32, Vec<u32>), u32>, placed: HashMap<u32, u32> }
+
+/// As in `kernels/solve.h`
+fn impl_key(p: Part) -> u32 { match p.kind { 1 => 1 + 32 * p.value, 9 | 11 => p.kind + 32 * p.count, 0 | 3..=8 | 10 | 12 => p.kind + 32, 26 => p.value | 1 << 31, _ => 0 } }
 
 impl Other {
     fn scope(&mut self, thing: u32) -> u32 {
@@ -233,6 +236,14 @@ impl Other {
             }
             return f
         }
+        if kind == DefKind::TyAlias {
+            let params: Vec<_> = all_params(tcx, id).into_iter().filter(|p| !is_lifetime(p)).collect();
+            f.params = params.len() as u32;
+            f.flags = 131072;
+            let t = self.ty(tcx, id, tcx.type_of(id).skip_binder());
+            f.value = self.place(t);
+            return f
+        }
         // What stands for a value
         if matches!(kind, DefKind::Fn | DefKind::AssocFn | DefKind::Ctor(..) | DefKind::Const { .. } | DefKind::AssocConst { .. } | DefKind::Static { .. } | DefKind::Variant) {
             let mut of = id;
@@ -296,6 +307,30 @@ impl Other {
         }
         f
     }
+    /// The functions and constants of a trait, or of an impl without one, that have a name from this crate
+    fn members(&mut self, tcx: TyCtxt, of: DefId) {
+        let of_trait = matches!(tcx.def_kind(of), DefKind::Trait);
+        for id in tcx.associated_item_def_ids(of) {
+            let kind = tcx.def_kind(*id);
+            if !matches!(kind, DefKind::AssocFn | DefKind::AssocConst { .. }) { continue }
+            let name = name_hash(tcx.item_name(*id).as_str());
+            if !self.wanted.contains(&name) || !(of_trait || tcx.visibility(*id).is_public()) { continue }
+            if tcx.lookup_stability(*id).is_some_and(|s| s.is_unstable() && !tcx.features().enabled(s.feature)) { continue }
+            let (mut self_type, mut key) = (NONE, 0);
+            if !of_trait {
+                let t = self.ty(tcx, of, tcx.type_of(of).skip_binder());
+                self_type = self.place(t);
+                key = impl_key(self.types.world.parts[self_type as usize]);
+            }
+            let flags = if kind == DefKind::AssocFn { tcx.associated_item(*id).is_method() as u32 } else { 2 };
+            let m = Member { name, thing: self.def(tcx, *id), of: if of_trait { self.def(tcx, of) } else { NONE }, self_type, key, place: NONE, flags };
+            self.types.world.members.push(m);
+        }
+    }
+    fn inherent(&mut self, tcx: TyCtxt, id: Option<DefId>, t: SimplifiedType) {
+        let all: Vec<DefId> = id.iter().flat_map(|id| tcx.inherent_impls(*id)).chain(tcx.incoherent_impls(t)).copied().filter(|i| !i.is_local()).collect();
+        for i in all { self.members(tcx, i) }
+    }
     /// All impls of traits in other crates, and what the compiler itself knows
     fn impls(&mut self, tcx: TyCtxt) {
         for c in tcx.crates(()) {
@@ -304,9 +339,13 @@ impl Other {
                 let b = self.bound(tcx, *id, t);
                 let (fact, of, bound) = (self.def(tcx, *id), self.def(tcx, t.def_id), self.place(b));
                 let p = self.types.world.parts[bound as usize + 1];
-                let key = match p.kind { 1 => 1 + 32 * p.value, 9 | 11 => p.kind + 32 * p.count, 0 | 3..=8 | 10 | 12 => p.kind + 32, 26 => p.value | 1 << 31, _ => 0 };
-                self.types.world.impls.push(Impl { fact, of, bound, key, negative: (tcx.impl_polarity(*id) != ty::ImplPolarity::Positive) as u32 });
+                self.types.world.impls.push(Impl { fact, of, bound, key: impl_key(p), negative: (tcx.impl_polarity(*id) != ty::ImplPolarity::Positive) as u32 });
             }
+        }
+        {
+            use rustc_middle::ty::{FloatTy::*, IntTy::*, UintTy::*};
+            use rustc_ast::Mutability::{Mut, Not};
+            for t in [SimplifiedType::Bool, SimplifiedType::Char, SimplifiedType::Str, SimplifiedType::Array, SimplifiedType::Slice, SimplifiedType::Never, SimplifiedType::Ref(Not), SimplifiedType::Ref(Mut), SimplifiedType::Ptr(Not), SimplifiedType::Ptr(Mut), SimplifiedType::Int(Isize), SimplifiedType::Int(I8), SimplifiedType::Int(I16), SimplifiedType::Int(I32), SimplifiedType::Int(I64), SimplifiedType::Int(I128), SimplifiedType::Uint(Usize), SimplifiedType::Uint(U8), SimplifiedType::Uint(U16), SimplifiedType::Uint(U32), SimplifiedType::Uint(U64), SimplifiedType::Uint(U128), SimplifiedType::Float(F16), SimplifiedType::Float(F32), SimplifiedType::Float(F64), SimplifiedType::Float(F128)] { self.inherent(tcx, None, t) }
         }
         let l = tcx.lang_items();
         for id in [l.sized_trait(), l.meta_sized_trait(), l.pointee_sized_trait(), l.copy_trait(), l.clone_trait(), l.fn_once_trait(), l.fn_mut_trait(), l.fn_trait(), l.fn_once_output(), l.tuple_trait(), l.pointee_trait(), l.metadata_type(),
@@ -362,7 +401,16 @@ impl Other {
                 if info.kind == 3 { let p = tcx.parent(id); if matches!(tcx.def_kind(p), DefKind::Trait) { info.parent = self.def(tcx, p) } }
             }
             self.types.info.push(info);
-            if k >= self.types.world.facts.len() { let f = self.fact(tcx, self.list[k]); self.types.world.facts.push(f) }
+            if k >= self.types.world.facts.len() {
+                let f = self.fact(tcx, self.list[k]);
+                self.types.world.facts.push(f);
+                match self.list[k] {
+                    Res::Def(DefKind::Struct | DefKind::Enum | DefKind::Union, id) => self.inherent(tcx, Some(id), SimplifiedType::Adt(id)),
+                    Res::Def(DefKind::ForeignTy, id) => self.inherent(tcx, Some(id), SimplifiedType::Foreign(id)),
+                    Res::Def(DefKind::Trait, id) => { self.members(tcx, id); self.inherent(tcx, Some(id), SimplifiedType::Trait(id)) }
+                    _ => {}
+                }
+            }
             k += 1;
         }
     }
@@ -382,8 +430,8 @@ fn questions(tcx: TyCtxt) -> Vec<(DefId, Option<DefId>)> {
 }
 
 /// crates: the files that they were compiled to, or for those of the standard library their names
-fn other_crates(tcx: TyCtxt, crates: &[String], edition: u32, no_std: bool) -> Other {
-    let mut o = Other { all: Foreign::default(), modules: HashMap::new(), queue: vec![], things: HashMap::new(), names: vec![], macros: vec![], list: vec![], types: ForeignTypes::default(), known: HashMap::new(), placed: HashMap::new() };
+fn other_crates(tcx: TyCtxt, crates: &[String], edition: u32, no_std: bool, wanted: std::collections::HashSet<u64>) -> Other {
+    let mut o = Other { wanted, all: Foreign::default(), modules: HashMap::new(), queue: vec![], things: HashMap::new(), names: vec![], macros: vec![], list: vec![], types: ForeignTypes::default(), known: HashMap::new(), placed: HashMap::new() };
     let places = [(); 4].map(|_| o.scope(NONE));
     let same = |a: &Path, b: &Path| a.file_name() == b.file_name();
     let mut found: BTreeMap<String, CrateNum> = BTreeMap::new();
@@ -425,6 +473,7 @@ fn other_crates(tcx: TyCtxt, crates: &[String], edition: u32, no_std: bool) -> O
     o.impls(tcx);
     o.describe(tcx);
     while !o.queue.is_empty() { all(&mut o); o.types.info.clear(); o.types.defaults.clear(); o.types.supers.clear(); o.describe(tcx) }
+    for m in &mut o.types.world.members { m.place = o.types.world.facts[m.thing as usize].value }
     // rustc adds `extern crate std` or core to every crate. Globs only see it in the 2015 edition.
     let first = if no_std { "core" } else { "std" };
     if let Some(c) = found.get(first).filter(|_| edition == 2015) {
@@ -790,7 +839,12 @@ impl Compare {
         let mut world = World::new(&self.library, self.cpu, &source.set);
         crates.needs(&name, &mut needed);
         for n in &needed { world.depend(&crates.source(n)) }
-        let mut other = other_crates(tcx, &world.files, source.edition, no_std);
+        // Only members with these names can be used.
+        let mut wanted = std::collections::HashSet::new();
+        let mut names = |t: &[u8]| for n in t.split(|b| !(b.is_ascii_alphanumeric() || *b == b'_' || *b >= 128)) { if let Ok(n) = std::str::from_utf8(n) { wanted.insert(name_hash(n)); } };
+        names(&world.text.bytes);
+        for f in tcx.sess.source_map().files().iter() { if let Some(s) = &f.src { names(s.as_bytes()) } }
+        let mut other = other_crates(tcx, &world.files, source.edition, no_std, wanted);
         let known = world.macros();
         for (thing, c, name) in &other.macros { if let Some(w) = known.get(&(*c, name.clone())) { other.all.macro_word[*thing as usize] = *w } }
         world.foreign = Some(other.all.clone());
@@ -822,7 +876,7 @@ impl Compare {
             // Not those in blocks
             let mut in_block = vec![false; r.scopes.len()];
             for m in root + 1..r.scopes.len() { in_block[m] = r.scopes[m].thing == NONE || in_block[r.scopes[m].parent as usize] }
-            for m in (root..r.scopes.len()).filter(|m| !in_block[*m]) { for n in &own[m] { asked.push((m as u32, spelled.get(n).cloned().unwrap_or_else(|| "?".into()))) } }
+            for m in (root..r.scopes.len()).filter(|m| !in_block[*m]) { for n in own[m].iter().filter(|n| **n != name_hash("_")) { asked.push((m as u32, spelled.get(n).cloned().unwrap_or_else(|| "?".into()))) } }
             asked.iter().map(|(m, n)| Query { name: name_hash(n), module: *m, pad: 0 }).collect()
         });
         let Some(r) = resolved else { println!("left to rustc"); return 1 };

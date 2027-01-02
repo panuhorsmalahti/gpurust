@@ -9,7 +9,7 @@ enum {
     TY_RIGID,             // like TY_PROJECTION, where nothing more is known: T::Item
 };
 enum FactFlags : u32 { W_INT = 1, W_FLOAT = 2, W_STR = 4, W_STRUCT = 8, W_ADT = 16, W_PHANTOM = 32, W_EXTERN_TYPE = 64, W_TRAIT = 128, W_AUTO = 256, W_TRAIT_ALIAS = 512, W_DERIVE = 1024 /* value: the trait */, W_OPAQUE = 2048, W_ASYNC = 4096,
-    W_VARIANT = 8192 /* value: the enum */, W_VALUE = 16384 /* functions, constants and so on. value: their type */, W_UNION = 32768, W_CONST = 65536 };
+    W_VARIANT = 8192 /* value: the enum */, W_VALUE = 16384 /* functions, constants and so on. value: their type */, W_UNION = 32768, W_CONST = 65536, W_ALIAS = 131072 /* value: what it is */ };
 // Traits and others that the language knows, by their place in World::lang
 enum Lang : u32 { L_SIZED, L_META_SIZED, L_POINTEE_SIZED, L_COPY, L_CLONE, L_FN_ONCE, L_FN_MUT, L_FN, L_OUTPUT, L_TUPLE, L_POINTEE, L_METADATA, L_DISCRIMINANT_KIND, L_DISCRIMINANT, L_DESTRUCT,
     L_UNSIZE, L_FN_PTR, L_FUTURE, L_FUTURE_OUTPUT, L_USIZE, L_U8,
@@ -430,7 +430,8 @@ struct Solver {
         return unify(g.target, x);
     }
     // Adds the conditions of something with these parameters as goals. derived: for an impl that #[derive] makes, for the type in `header`
-    LX void require(const Fact& f, u32 params, u32 header, bool derived) {
+    // around: how many of the parameters are of the trait or impl around it, which has conditions of its own about them
+    LX void require(const Fact& f, u32 params, u32 header, bool derived, u32 around = 0) {
         u64 may_not = 0, no_meta = 0;
         for (u32 k = 0; k < f.cond_count; k++) {
             u32 at = w.lists[f.conds + k];
@@ -441,7 +442,7 @@ struct Solver {
             goal(read(at, params), NONE);
             for (u32 i = 1; i < p.count; i++) { at++; const u32 left = read(at, params, true), right = read(at, params); goal(left, right); }
         }
-        for (u32 k = 0; k < f.params; k++) {
+        for (u32 k = around; k < f.params; k++) {
             if (k < 32 && f.consts >> k & 1) continue;
             const u32 type = a[params + k];
             if (!(k < 64 && no_meta >> k & 1)) { const u32 s = term(TY_BOUND, w.lang[k < 64 && may_not >> k & 1 ? L_META_SIZED : L_SIZED], 1); a[t[s].first] = type; goal(s, NONE); }
@@ -560,6 +561,45 @@ struct Solver {
         return unify(b, arg(left, 0)) && own_args(g.term, left) && unify(g.target, arg(found, 1)) ? R_YES : R_NO;
     }
     // Solves one goal, where that can add others. R_TRY: there are several candidates, from `first` on
+    // What x was when only the first `until` of the trail were bound
+    LX u32 earlier(u32 x, u32 until) const {
+        while (t[x].kind == TY_VAR && r->bind[t[x].value] != NONE) {
+            for (u32 k = until; k < trail; k++) if (r->trail[k] == t[x].value) return x;
+            x = r->bind[t[x].value];
+        }
+        return x;
+    }
+    // Whether x is the same as y was then, except for which variables are in them
+    LX bool alike(u32 x, u32 y, u32 until) {
+        enum { ROOM = 96, VARS = 16 };
+        u32 stack[ROOM], depth = 0, from_[VARS], to[VARS], n = 0;
+        stack[depth++] = x; stack[depth++] = y;
+        while (depth) {
+            y = earlier(stack[--depth], until); x = shallow(stack[--depth]);
+            const Term &p = t[x], &q = t[y];
+            if (p.kind != q.kind || p.count != q.count) return false;
+            if (p.kind == TY_VAR) {
+                u32 k = 0;
+                if (r->var_kind[p.value] != r->var_kind[q.value]) return false;
+                while (k < n && from_[k] != p.value && to[k] != q.value) k++;
+                if (k == VARS || (k < n && (from_[k] != p.value || to[k] != q.value))) return false;
+                from_[k] = p.value; to[k] = q.value; if (k == n) n++;
+                continue;
+            }
+            if (p.value != q.value || depth + 2 * p.count > ROOM) return false;
+            for (u32 k = 0; k < p.count; k++) { stack[depth++] = arg(x, k); stack[depth++] = a[t[y].first + k]; }
+        }
+        return true;
+    }
+    // Whether goal gi asks the same as one that needs it, about something that is not known. As rustc, this then gives no answer.
+    LX bool circles(u32 gi, u32 depth) {
+        const u32 x = r->goals[gi].term;
+        bool open = false;
+        if (t[x].kind != TY_BOUND) return false;
+        for (u32 k = 0; k < t[x].count; k++) open |= t[arg(x, k)].kind == TY_VAR;
+        for (u32 d = depth; open && d; d--) { const u32 o = r->goals[r->frames[d].goal].term; if (t[o].kind == TY_BOUND && t[o].value == t[x].value && alike(x, o, r->frames[d].snap.trail)) return true; }
+        return false;
+    }
     LX u32 select(u32 gi, u32& first) {
         const Goal g = r->goals[gi];
         const bool projects = t[g.term].kind == TY_PROJECTION;
@@ -673,6 +713,7 @@ struct Solver {
                 const u32 gi = x.next;
                 if (r->goals[gi].done) { x.next++; continue; }
                 u32 first = 0;
+                if (circles(gi, depth)) { x.next++; continue; }
                 result = select(gi, first);
                 if (result == R_MAYBE) { x.next++; continue; }
                 if (result == R_YES) { r->goals[gi].done = 1; x.progress = true; x.next++; continue; }
