@@ -276,7 +276,7 @@ struct Infer : Solver {
                 const u32 b = term(TY_BOUND, trait, n), p = make(TY_PROJECTION, t[x].value, b);
                 for (u32 i = 0; i < n; i++) a[t[b].first + i] = i ? arg(first, i) : s;
                 from = NONE; goal(p, arg(x, 0));
-            }
+            } else if (t[x].kind == TY_NONE) { spoil(s); spoil(d); return; }
         }
     }
     // Adds a value of type x to what the node becomes

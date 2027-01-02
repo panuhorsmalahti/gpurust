@@ -45,11 +45,27 @@ struct Checks : Flatten {
     }
     // Whether all items in an impl or trait are known
     LX bool complete(u32 j) const {
-        for (u32 c = inside.head[j]; c != NONE; c = inside.next[c]) if (kind(c) == N_MACRO_STATEMENT || (kind(c) == N_ITEM && item_flags(c) == NONE)) return false;
+        for (u32 c = inside.head[j]; c != NONE; c = inside.next[c]) if (item_flags(c) == NONE) return false;
+        // `reuse` and macros that are not expanded are not nodes.
+        const u32 open = around.items[which[j]].body;
+        if (open == NONE || w[open].partner == NONE) return false;
+        for (u32 k = open + 1; k < w[open].partner; k = after(k)) if ((at(k) == K_REUSE && at(k - 1) != K_FN) || (at(k) == '!' && Parser::path_name(at(k - 1)))) return false;
         return true;
     }
-    LX bool has(u32 j, u64 h, bool type) const {
-        for (u32 c = inside.head[j]; c != NONE; c = inside.next[c]) if (kind(c) == N_ITEM && (item_kind(c) == I_TYPE) == type && hash(name_word(c)) == h) return true;
+    // Whether an impl of a trait can get items from a more general one in this crate, with specialization. Without it they would overlap.
+    LX bool specialized(u32 j, u32 trait) const {
+        u32 key = 0;
+        for (u32 i = world->trait_head[impl_bucket(trait, 0, world->buckets)]; i != NONE; i = world->trait_next[i]) if (world->impls[i].fact == fact_of(j)) key = world->impls[i].key;
+        for (u32 i = world->trait_head[impl_bucket(trait, 0, world->buckets)]; i != NONE; i = world->trait_next[i]) {
+            const u32 number = world->impls[i].fact - t.foreign;
+            if (world->impls[i].trait != trait || world->impls[i].fact < t.foreign || number >= around.count || l.node_of[number] == j) continue;
+            const u32 other = l.node_of[number];
+            if (other == NONE || (own_params(other) && (!world->impls[i].key || !key || world->impls[i].key == key))) return true;
+        }
+        return false;
+    }
+    LX bool has(u32 j, u64 h, u32 what) const {
+        for (u32 c = inside.head[j]; c != NONE; c = inside.next[c]) if (kind(c) == N_ITEM && (item_flags(c) & T_KIND) == what && hash(name_word(c)) == h) return true;
         return false;
     }
 
@@ -74,21 +90,22 @@ struct Checks : Flatten {
             else if ((x & params) != (y & params)) report(49, c);
             else if ((x & T_KIND) == T_FN && x / T_INPUTS != y / T_INPUTS) report(50, c);
         }
-        // A `default impl` can leave out items.
-        if (trait == NONE || !all || at(around.items[which[j]].start) == K_DEFAULT) return;
+        // A `default impl` and a `reuse impl` can leave out items.
+        const u32 start = around.items[which[j]].start;
+        if (trait == NONE || !all || at(start) == K_DEFAULT || at(start) == K_REUSE || (start && at(start - 1) == K_REUSE)) return;
         bool missing = false;
         if (trait < t.foreign) {
             const Fact& f = world->facts[trait];
             for (u32 k = 0; k < f.list_count && !missing; k++) {
                 const u32* x = world->lists + f.list + 3 * k;
-                missing = !(x[2] & T_DEFAULT) && !has(j, x[0] | (u64)x[1] << 32, (x[2] & T_KIND) == T_TYPE);
+                missing = !(x[2] & T_DEFAULT) && !has(j, x[0] | (u64)x[1] << 32, x[2] & T_KIND);
             }
         } else {
             if (!complete(node_of_thing(trait))) return;
             for (u32 c = inside.head[node_of_thing(trait)]; c != NONE && !missing; c = inside.next[c])
-                if (kind(c) == N_ITEM && !(item_flags(c) & T_DEFAULT)) missing = !has(j, hash(name_word(c)), item_kind(c) == I_TYPE);
+                if (kind(c) == N_ITEM && !(item_flags(c) & T_DEFAULT)) missing = !has(j, hash(name_word(c)), item_flags(c) & T_KIND);
         }
-        if (missing) report(46, j);
+        if (missing && !specialized(j, trait)) report(46, j);
     }
 
     // --- who can write an impl ---
@@ -206,7 +223,7 @@ struct Checks : Flatten {
         u32 i = word_before(y);
         if (at(i) != ':') return NONE;
         for (i--; invisible(at(i)); i--) {}
-        return Parser::path_name(at(i)) ? i : NONE;
+        return Parser::path_name(at(i)) && !w[i].mark ? i : NONE; // names from a `macro` can be different ones
     }
 
     LX_NOINLINE void check(u32 j) {

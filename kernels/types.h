@@ -555,6 +555,7 @@ struct Types : Bodies {
     }
     LX void add_binding(u32 thing, u32 type, u32 params, u32* out, u32& n_out) {
         if (n_out == MAX_ARGS) { left = true; return; }
+        if (thing == NONE) { out[n_out++] = make(TY_NONE); return; } // such as a constant
         if (is_bound(thing)) return;
         if (params != NONE) type = with(type, params);
         out[n_out++] = make(TY_BINDING, thing, type);
@@ -993,8 +994,8 @@ struct Writer {
             } else return;
         }
     }
-    // Returns the size. out can be null.
-    LX u32 write(u32 root, Part* out) {
+    // Returns the size. out can be null. A type that is too long is TY_NONE, so there can be less room than parts that are looked at.
+    LX u32 write(u32 root, Part* out, u32 room) {
         Frame stack[DEEP];
         u32 depth = 0, size = 0;
         env_count = 0; bad = false;
@@ -1003,7 +1004,7 @@ struct Writer {
             resolve(t, e);
             if (bad || size == LONGEST || depth == DEEP) break;
             const Term& x = terms[t];
-            if (out) out[size] = {x.kind, x.value, x.count};
+            if (out && size < room) out[size] = {x.kind, x.value, x.count};
             size++;
             stack[depth++] = {x.first, x.count, e, env_count};
             while (depth && !stack[depth - 1].count) depth--;

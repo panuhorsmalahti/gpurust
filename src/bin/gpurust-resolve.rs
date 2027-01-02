@@ -902,6 +902,10 @@ impl Compare {
         world.foreign = Some(other.all.clone());
         let (from, counts) = world.expand(&source, |_, _| ());
         let parsed = self.parse(&world, from);
+        // What comes next needs the whole tree.
+        let bad: Vec<usize> = (0..parsed.2.bad.len()).filter(|w| parsed.2.bad[*w] != 0).collect();
+        for w in &bad { println!("no syntax: {}", concat(&world.text, &parsed.0[*w..(*w + 60).min(parsed.0.len())])) }
+        if !bad.is_empty() { println!("left to rustc"); return 1 }
         let starts: BTreeSet<u32> = parsed.2.nodes.iter().filter(|n| n.kind == 97).map(|n| n.start + from as u32).collect();
         let bodies = Bodies { syntax: &parsed.2, marks: &world.marks, types: Some(&other.types) };
         let word = |w: u32| { let w = world.words[w as usize]; std::str::from_utf8(&world.text.bytes[w.start as usize..w.end as usize]).unwrap().trim_start_matches("r#").to_string() };

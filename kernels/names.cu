@@ -256,7 +256,7 @@ extern "C" __global__ void t_write(const Node* nodes, u32 count, u32 first_node,
     if (j >= count || !Types::has_signature(nodes[j].kind, answers[j])) return;
     Writer x;
     x.terms = terms; x.args = args;
-    const u32 size = x.write(Types::signature(nodes[j].kind, first_node + j, first_extra + term_at[j]), out ? out + at[j] : nullptr);
+    const u32 size = x.write(Types::signature(nodes[j].kind, first_node + j, first_extra + term_at[j]), out ? out + at[j] : nullptr, out ? at[j + 1] - at[j] : 0);
     if (!out) at[j] = size;
 }
 
