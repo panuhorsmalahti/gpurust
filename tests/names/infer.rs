@@ -596,3 +596,37 @@ mod others {
     fn alias() -> Maybe { let x = Maybe::Some(3); let y = Maybe::None; y.or(x) }
     fn sizes() -> usize { let a = [0u8; mem::size_of::<u64>() * 2]; let b = [1i8; size_of::<std::net::Ipv4Addr>()]; let c = [0; size_of::<std::ffi::c_int>()]; let d: [u32; 4] = c; a.len() + b.len() }
 }
+// Associated constants in types
+mod widths {
+    #[derive(Clone, Copy)]
+    struct Tag(u8); impl Tag { const EMPTY: Tag = Tag(0xff); }
+    struct Group(u8);
+    impl Group { const WIDTH: usize = 4 * 4; const HALF: usize = Self::WIDTH / 2;
+        fn list() -> &'static [Tag; Group::WIDTH] { struct Aligned { tags: [Tag; Group::WIDTH] } const ALL: Aligned = Aligned { tags: [Tag::EMPTY; Group::WIDTH] }; &ALL.tags }
+        fn half(&self) -> [u8; Self::HALF] { let x = [self.0; Self::HALF]; x } }
+    trait Long { const LONGEST: usize; const OTHER: usize = 7; }
+    impl Long for u32 { const LONGEST: usize = 10; } impl Long for i32 { const LONGEST: usize = Self::OTHER + 4; }
+    impl Long for Group { const LONGEST: usize = 99; } impl Group { const LONGEST: usize = 5; }
+    struct Pair<T>(T);
+    impl Pair<u8> { const SIZE: usize = 2; fn list(&self) -> [u8; Self::SIZE] { [1; Self::SIZE] } }
+    impl Pair<u16> { const SIZE: usize = 3; fn list(&self) -> [u8; Self::SIZE] { let x = [1; Self::SIZE]; x } }
+    trait Again { const LONGEST: usize; fn again() -> [u8; 5]; }
+    impl Again for Group { const LONGEST: usize = 98; fn again() -> [u8; 5] { let x = [0; Self::LONGEST]; x } }
+    fn digits() -> usize { let a = [0u8; u32::LONGEST]; let b: [u16; 5] = [1; Group::LONGEST]; a.len() + b.len() }
+}
+// Conversions to dyn in the arms of a match and in the last field of a struct, conditions about associated types of associated types, and <_>::name
+mod tails {
+    use std::sync::Arc; use std::fmt::Debug;
+    mod d { use super::*; pub trait P: Debug + Send {} #[derive(Debug)] pub struct A(u8); #[derive(Debug)] pub struct B<T>(T); impl P for A {} impl<T: Debug + Send> P for B<T> {}
+    pub enum Choice { A(A), B(B<u8>), C(u8) }
+    pub fn new(c: Choice) -> Option<Arc<dyn P>> { let p: Arc<dyn P> = match c { Choice::A(p) => Arc::new(p), Choice::B(p) => Arc::new(p), Choice::C(_) => return None }; Some(p) } }
+    pub trait Invert { type Output; fn invert(self) -> Self::Output; } pub trait TrimZ { type Output; fn trim_z(self) -> Self::Output; } pub trait Trim { type Output; fn trim(self) -> Self::Output; }
+    impl<U: Invert> Trim for U where <U as Invert>::Output: TrimZ, <<U as Invert>::Output as TrimZ>::Output: Invert { type Output = <<<U as Invert>::Output as TrimZ>::Output as Invert>::Output; fn trim(self) -> Self::Output { self.invert().trim_z().invert() } }
+    pub struct Punct<T, P> { inner: Vec<(T, P)>, last: Option<Box<T>> }
+    pub struct Iter<'a, T: 'a> { inner: Box<NoDrop<dyn IterTrait<'a, T> + 'a>> }
+    pub struct NoDrop<T: ?Sized>(std::mem::ManuallyDrop<T>); impl<T> NoDrop<T> { pub fn new(v: T) -> Self { NoDrop(std::mem::ManuallyDrop::new(v)) } }
+    pub struct PrivateIter<'a, T: 'a, P: 'a> { inner: std::slice::Iter<'a, (T, P)>, last: std::option::IntoIter<&'a T> }
+    pub trait IterTrait<'a, T: 'a>: Iterator<Item = &'a T> {} impl<'a, T, P> Iterator for PrivateIter<'a, T, P> { type Item = &'a T; fn next(&mut self) -> Option<&'a T> { None } } impl<'a, T, P> IterTrait<'a, T> for PrivateIter<'a, T, P> {}
+    impl<T, P> Punct<T, P> { pub fn iter(&self) -> Iter<T> { Iter { inner: Box::new(NoDrop::new(PrivateIter { inner: self.inner.iter(), last: self.last.as_ref().map(Box::as_ref).into_iter() })) } } }
+    pub fn red<I: Iterator>(i: I, op: impl Fn(I::Item, I::Item) -> I::Item) -> Option<I::Item> { fn opt<T>(op: impl Fn(T, T) -> T) -> impl Fn(Option<T>, T) -> Option<T> { move |a, b| match a { Some(a) => Some(op(a, b)), None => Some(b) } } i.fold(<_>::default(), opt(&op)) }
+}

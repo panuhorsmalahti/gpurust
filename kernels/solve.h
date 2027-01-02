@@ -109,6 +109,7 @@ struct Solver {
     LX void start(const World& world, Room* room) {
         w = world; r = room; t = r->t; a = r->a;
         nt = 1; na = SPARE_ARGS; t[0] = {TY_NONE, 0, 0, 0};
+        early = false;
         nv = trail = goal_count = cand_count = bound_count = equal_count = env_bounds = env_equals = steps = 0;
         from = alias = around = NONE; unsized_params = no_size = 0; over = unsure = infer = false;
     }
@@ -290,7 +291,9 @@ struct Solver {
         }
         elaborate(0);
         env_bounds = bound_count; env_equals = equal_count;
+        early = true;
         run();
+        early = false;
         // What nothing is known of stays like this. Conditions that cannot be true are not checked here.
         goal_count = 0;
     }
@@ -319,7 +322,16 @@ struct Solver {
         unsure = before;
         return ok;
     }
-    LX void from_list(u32 b, u32 kind, u32 first, u32 end) { for (u32 k = first; k < end; k++) if (t[r->bounds[k]].value == t[b].value && could_match(b, kind, r->bounds[k])) candidate(kind, r->bounds[k]); }
+    bool early; // in environment()
+    LX void from_list(u32 b, u32 kind, u32 first, u32 end) {
+        // While the conditions themselves are not solved, those about a type that is not known yet only count if there is nothing else.
+        const u32 before = cand_count;
+        for (u32 pass = 0; pass < (early ? 2u : 1u) && cand_count == before; pass++)
+            for (u32 k = first; k < end; k++) {
+                if (t[r->bounds[k]].value != t[b].value || (early && (t[self_of(r->bounds[k])].kind == TY_VAR) != (pass == 1))) continue;
+                if (could_match(b, kind, r->bounds[k])) candidate(kind, r->bounds[k]);
+            }
+    }
     LX u32 alias_params(u32 self) {
         if (t[self].kind == TY_OPAQUE) return t[self].first;
         const u32 trait = arg(self, 0), n = t[trait].count, own = t[self].count - 1, params = slice(n + own);

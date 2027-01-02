@@ -289,6 +289,7 @@ struct Infer : Solver {
             if (kind_of(arg(m, 0)) == TY_ARRAY && kind_of(arg(x, 0)) == TY_SLICE) { coerce(m, x); g.merged = x; } else coerce(x, m);
             return;
         }
+        if (t[x].kind == TY_THING && t[m].kind == TY_THING) { coerce(x, m); return; } // Arc<A> and Arc<dyn B>
         // Two closures, or one and a function, become a pointer to a function.
         const u32 xk = t[x].kind, mk = t[m].kind, n = t[m].count;
         if ((xk == TY_CLOSURE && (mk == TY_CLOSURE || mk == TY_ITEM)) || (xk == TY_ITEM && mk == TY_CLOSURE)) {
@@ -662,7 +663,7 @@ struct Infer : Solver {
         const Shape v = variant_of(q.type, q.name);
         if (v.type) return constructor(v, tuple_like(v.node));
         const u32 x = known(q.type);
-        if (q.trait == NONE && (unknown(x) || open_var(x))) return 0;
+        if (q.trait == NONE && unknown(x)) return 0;
         find_members(f->from(j), q.name, &x, 1, false, q.trait);
         u32 type = x, c = q.trait != NONE ? choice_count == 1 ? 0 : NONE : choose(&x, 1, false, type);
         if (c == NONE || c == CHOICES) return 0;
@@ -1044,7 +1045,7 @@ struct Infer : Solver {
                 if (unknown(g.x)) g.y = HAS;
                 else if (g.how == HAS && is_pointer(t[g.x].kind)) {
                     g.x = look(arg(g.x, 0));
-                    g.y = !place_expr(g.c) && (no_size(t[g.x].kind) || flags_of(g.x) & W_STR) ? LIKE : HAS;
+                    g.y = !place_expr(g.c) && unsized_(g.x) ? LIKE : HAS;
                 } else g.x = NONE;
             }
             VISIT(g.c, g.x, g.y);
@@ -1169,8 +1170,21 @@ struct Infer : Solver {
         }
         return 0;
     }
-    LX bool unsized_(u32 x) const { return no_size(t[look(x)].kind) || flags_of(x) & W_STR; }
-    LX u32 argument_how(const Frame_& g) const {
+    // Also structs with such a last field
+    LX_NOINLINE bool unsized_(u32 x) {
+        for (u32 k = 0; k < 8; k++) {
+            x = look(x);
+            if (no_size(t[x].kind) || flags_of(x) & W_STR) return true;
+            if (t[x].kind != TY_THING || !(flags_of(x) & W_STRUCT) || !t[x].count) return false;
+            const Shape s = shape_of(x);
+            const u32 n = field_count(s);
+            if (!n) return false;
+            x = field(s, n - 1, 0);
+            if (!x || x == NONE) return false;
+        }
+        return false;
+    }
+    LX u32 argument_how(const Frame_& g) {
         if (g.x && g.z + 1 >= t[g.x].count) return NOTHING;
         return g.x && g.y != NONE && a[g.y + g.z] != NONE && unsized_(a[g.y + g.z]) ? LIKE : HAS;
     }

@@ -730,6 +730,44 @@ struct Types : Bodies {
         const u32 e = peel(j - 1);
         return e != NONE && (kind(e) < Y_SLICE || kind(e) == N_BLOCK) ? e : NONE;
     }
+    // The type that an impl is for, if it has a name
+    LX u32 impl_thing(u32 item) const {
+        u32 type, trait;
+        impl_parts(item, type, trait);
+        type = type == NONE ? NONE : peel(type);
+        return type == NONE || kind(type) != Y_PATH || answers[type].kind != A_THING || answers[type].rest ? NONE : answers[type].value;
+    }
+    // The value of Type::NAME or Self::NAME, where one impl of this crate has it. Impls without a trait come first.
+    LX u32 associated_constant(u32 j, const Answer& a) const {
+        u32 k = from(j), name = NONE, here = NONE;
+        while (invisible(at(k))) k++;
+        if (at(k) == '<') return NONE;
+        for (k = to(j); k-- > from(j);) if (Parser::path_name(at(k))) { name = k; break; } else if (!invisible(at(k))) return NONE;
+        if (name == NONE) return NONE;
+        u32 thing = a.value;
+        if (a.kind == A_SELF) { here = l.node_of[a.value]; if (item_kind(here) != I_IMPL) return NONE; thing = impl_thing(here); }
+        else if (a.kind != A_THING || kind_of(thing) != INFO_TYPE) return NONE;
+        if (thing == NONE) return NONE;
+        const u64 h = hash(name);
+        u32 found[2] = {NONE, NONE}, count[2] = {0, 0}; // without a trait, with one
+        for (u32 i = 0; i < around.count; i++) {
+            const u32 x = l.node_of[i];
+            if (x == NONE || around.items[i].kind != I_CONST || around.items[i].name == NONE || hash(around.items[i].name) != h) continue;
+            const u32 in = outer(x);
+            if (in == NONE || item_kind(in) != I_IMPL || impl_thing(in) != thing) continue;
+            u32 type, trait;
+            impl_parts(in, type, trait);
+            if (in == here && trait == NONE) { found[0] = x; count[0] = 1; break; }
+            const u32 s = trait != NONE;
+            found[s] = x; count[s]++;
+        }
+        const u32 s = count[0] ? 0 : 1;
+        if (count[s] != 1) return NONE;
+        const u32 x = found[s];
+        if (x == first(x)) return NONE;
+        const u32 e = peel(x - 1);
+        return e != NONE && (kind(e) < Y_SLICE || kind(e) == N_BLOCK) ? e : NONE;
+    }
     // Arithmetic in the lengths of arrays and the like. Without calls and names of associated constants.
     LX bool evaluate(u32 j, i64& result) const {
         struct Step { u32 node, stage; i64 left; } stack[24];
@@ -791,9 +829,10 @@ struct Types : Bodies {
             case E_PATH: {
                 if (x.stage) break;
                 const Answer a = answers[e];
-                if (a.kind != A_THING || a.rest) return false;
-                if (a.value < t.foreign) { if (!constant_of(a.value, v)) return false; break; }
-                next = constant_node(a.value);
+                if (a.rest == 1) next = associated_constant(e, a);
+                else if (a.kind != A_THING || a.rest) return false;
+                else if (a.value < t.foreign) { if (!constant_of(a.value, v)) return false; break; }
+                else next = constant_node(a.value);
                 if (next == NONE) return false;
                 break;
             }
