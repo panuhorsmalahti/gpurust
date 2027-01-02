@@ -111,6 +111,7 @@ struct Around {
 LX u64 name_hash(const u8* s, u32 from, u32 to) {
     if (to - from > 2 && s[from] == 'r' && s[from + 1] == '#') from += 2;
     u64 h = 0xcbf29ce484222325;
+    if (to - from > 3 && s[from] == '\'' && s[from + 1] == 'r' && s[from + 2] == '#') { h = (h ^ '\'') * 0x100000001b3; from += 3; }
     for (; from < to; from++) h = (h ^ s[from]) * 0x100000001b3;
     return h ^ h >> 32;
 }

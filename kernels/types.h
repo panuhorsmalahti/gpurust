@@ -410,7 +410,7 @@ struct Types : Bodies {
             main(TY_WITH, 0, both, 2);
             return;
         }
-        case INFO_TRAIT: same(make(TY_DYN, 0, bound(j, a.value, last.open, make(TY_INFER)))); return; // without `dyn`
+        case INFO_TRAIT: if (last.open != NONE && at(last.open) == '(') { main(TY_NONE); return; } same(make(TY_DYN, 0, bound(j, a.value, last.open, make(TY_INFER)))); return; // without `dyn`
         case INFO_ASSOCIATED: {
             const u32 trait = trait_of(a.value);
             if (!traits || qself == NONE || trait == NONE) { main(TY_NONE); return; }
@@ -912,7 +912,12 @@ struct Types : Bodies {
         case Y_NEVER: main(TY_NEVER); return;
         case Y_INFER: main(TY_INFER); return;
         case Y_VARIADIC: main(TY_VARIADIC); return;
-        case Y_PATH: path(j); return;
+        case Y_PATH: {
+            const u32 open = last_open(j);
+            if (open != NONE && at(open) == '(' && at(open + 1) == '.') { main(TY_NONE); return; } // T::f(..)
+            path(j);
+            return;
+        }
         case Y_OBJECT: object(j); return;
         case Y_IMPL: { const u32 f = made_for(j); if (f == NONE) { const u32 o = item_around(j); if (o == NONE) main(TY_OPAQUE, NONE); else same(hidden(o, from(j), NONE)); } else main(TY_PARAM, made_number(j, f)); return; }
         case N_BOUND: trait_bound(j); return;

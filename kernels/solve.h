@@ -13,7 +13,8 @@ enum {
     TY_ASYNC,             // a block. args: only the result
 };
 enum FactFlags : u32 { W_INT = 1, W_FLOAT = 2, W_STR = 4, W_STRUCT = 8, W_ADT = 16, W_PHANTOM = 32, W_EXTERN_TYPE = 64, W_TRAIT = 128, W_AUTO = 256, W_TRAIT_ALIAS = 512, W_DERIVE = 1024 /* value: the trait */, W_OPAQUE = 2048, W_ASYNC = 4096,
-    W_VARIANT = 8192 /* value: the enum */, W_VALUE = 16384 /* functions, constants and so on. value: their type */, W_UNION = 32768, W_CONST = 65536, W_ALIAS = 131072 /* value: what it is */, W_FUNDAMENTAL = 262144 /* Box and Pin, which count as what is in them, and traits such as Fn, for which a new impl is a breaking change */ };
+    W_VARIANT = 8192 /* value: the enum */, W_VALUE = 16384 /* functions, constants and so on. value: their type */, W_UNION = 32768, W_CONST = 65536, W_ALIAS = 131072 /* value: what it is */, W_FUNDAMENTAL = 262144 /* Box and Pin, which count as what is in them, and traits such as Fn, for which a new impl is a breaking change */,
+    W_SPECIAL = 524288 /* traits that the language knows */ };
 // Traits and others that the language knows, by their place in World::lang
 enum Lang : u32 { L_SIZED, L_META_SIZED, L_POINTEE_SIZED, L_COPY, L_CLONE, L_FN_ONCE, L_FN_MUT, L_FN, L_OUTPUT, L_TUPLE, L_POINTEE, L_METADATA, L_DISCRIMINANT_KIND, L_DISCRIMINANT, L_DESTRUCT,
     L_UNSIZE, L_FN_PTR, L_FUTURE, L_FUTURE_OUTPUT, L_USIZE, L_U8,
@@ -31,6 +32,7 @@ struct Fact {
     u32 value;               // what an associated type is by default. For traits, their thing
 };
 // bound: the place of its TY_BOUND. NONE for derived ones, where fact is that of the type
+// trait: NONE for what a macro makes for this type that is not expanded: there can be an impl of any trait
 struct Impl { u32 fact, trait, bound, key, negative; };
 struct World {
     const Part* parts; const Fact* facts; const u32* fact_at; u32 foreign; // fact_at: for the words of names
@@ -53,7 +55,7 @@ LX u32 impl_key(u32 kind, u32 value, u32 count) {
 LX u32 impl_bucket(u32 trait, u32 key, u32 buckets) { return (trait * 0x9E3779B1u ^ key * 0x85EBCA6Bu ^ (trait * 0x9E3779B1u) >> 15) & (buckets - 1); }
 
 enum Result : u32 { R_NO, R_MAYBE, R_YES, R_TRY };
-struct Goal { u32 term, target, parent, done; }; // term: TY_BOUND, or TY_PROJECTION that has to be target. parent: the goal that needs it
+struct Goal { u32 term, target, parent, done, site; }; // site: of the first parent, what asked for it. term: TY_BOUND, or TY_PROJECTION that has to be target. parent: the goal that needs it
 enum CandKind : u32 { C_BOUND, C_ALIAS, C_OBJECT, C_IMPL, C_AUTO, C_BUILTIN };
 struct Cand { u32 kind, what, result; };
 struct Snap { u32 terms, args, vars, trail, goals; };
@@ -83,11 +85,11 @@ struct Room {
     LX u32 bound_room() const { return 32 * size; }
     LX u32 out_room() const { return 256 * size; }
     // In words. The same as in names.rs
-    LX static u64 words(u32 size) { return (768 * 4 + 1024 + 256 * 3 + 64 * 4 + 32 * 3 + 32 * 2 + 256 * 3) * (u64)size + 16 * sizeof(Frame) / 4; }
+    LX static u64 words(u32 size) { return (768 * 4 + 1024 + 256 * 3 + 64 * 5 + 32 * 3 + 32 * 2 + 256 * 3) * (u64)size + 16 * sizeof(Frame) / 4; }
     LX void place(u32* m, u32 s) {
         size = s;
         t = (Term*)m; m += 4 * terms(); a = m; m += args(); bind = m; m += vars(); var_kind = m; m += vars(); trail = m; m += vars();
-        goals = (Goal*)m; m += 4 * goal_room(); cands = (Cand*)m; m += 3 * cand_room(); frames = (Frame*)m; m += deep() * sizeof(Frame) / 4;
+        goals = (Goal*)m; m += 5 * goal_room(); cands = (Cand*)m; m += 3 * cand_room(); frames = (Frame*)m; m += deep() * sizeof(Frame) / 4;
         bounds = m; m += bound_room(); equals = m; m += bound_room(); out = (Part*)m;
     }
 };
@@ -106,13 +108,15 @@ struct Solver {
     u32 alias, alias_term; // while reading the bounds of an associated type or `impl Trait`: itself
     u32 around, around_term; // the one that it is an associated type of, if that has the bounds
     u32 steps;
+    u32 site;   // for new goals
+    u32 failed; // the goal that made run() say no
 
     LX void start(const World& world, Room* room) {
         w = world; r = room; t = r->t; a = r->a;
         nt = 1; na = SPARE_ARGS; t[0] = {TY_NONE, 0, 0, 0};
         early = false;
         nv = trail = goal_count = cand_count = bound_count = equal_count = env_bounds = env_equals = steps = 0;
-        from = alias = around = NONE; unsized_params = no_size = 0; over = unsure = infer = coherence = false;
+        from = alias = around = site = NONE; failed = 0; unsized_params = no_size = 0; over = unsure = infer = coherence = false;
     }
     // --- terms ---
     LX u32 term(u32 kind, u32 value, u32 count) {
@@ -145,7 +149,7 @@ struct Solver {
         }
         return false;
     }
-    LX void goal(u32 x, u32 target) { if (target == NONE && repeated(x)) return; if (goal_count == r->goal_room()) { over = true; return; } r->goals[goal_count++] = {x, target, from, 0}; }
+    LX void goal(u32 x, u32 target) { if (target == NONE && repeated(x)) return; if (goal_count == r->goal_room()) { over = true; return; } r->goals[goal_count++] = {x, target, from, 0, from == NONE ? site : r->goals[from].site}; }
     LX u32 project(u32 x) { const u32 v = fresh(); goal(x, v); return v; }
     LX void skip(u32& at) const { for (u32 left = 1; left; left--) left += w.parts[at++].count; }
     // Makes terms of the parts at `at`. params: where in `a` the parameters are, or NONE to keep them. Associated types become variables
@@ -436,7 +440,7 @@ struct Solver {
     LX bool builtin(u32 trait, u32 self) const {
         const u32 k = t[self].kind;
         if (same_trait(trait, L_COPY) || same_trait(trait, L_CLONE)) return k == TY_TUPLE || k == TY_FN || k == TY_PATTERN || k == TY_ITEM;
-        if (is_fn(trait)) return (k == TY_FN && !t[self].value) || k == TY_CLOSURE || k == TY_ITEM;
+        if (is_fn(trait)) return (k == TY_FN && !(t[self].value & 3)) || k == TY_CLOSURE || k == TY_ITEM;
         if (same_trait(trait, L_FUTURE)) return k == TY_ASYNC || (k == TY_OPAQUE && w.fact(t[self].value).flags & W_ASYNC);
         if (same_trait(trait, L_TUPLE)) return k == TY_TUPLE;
         if (same_trait(trait, L_FN_PTR)) return k == TY_FN;
@@ -498,7 +502,9 @@ struct Solver {
         const u32 header = impl_header(x, params);
         if (!unify(b, header)) return false;
         if (x.negative) return false;
+        const u32 before = goal_count;
         require(f, params, header, x.bound == NONE);
+        if (coherence) supertraits(before);
         if (x.bound == NONE) for (u32 k = 0; k < f.list_count; k++) { // fields with T::Name in them
             u32 at = w.lists[f.list + k], end = at;
             for (skip(end); at < end;) {
@@ -591,6 +597,14 @@ struct Solver {
         }
         if (found == NONE) return NONE;
         const u32 left = arg(found, 0);
+        // Another bound of the same trait can be meant as well.
+        if (has_vars(b)) for (u32 k = 0; k < env_bounds; k++) {
+            if (t[r->bounds[k]].value != t[b].value || unify(r->bounds[k], arg(left, 0), true)) continue;
+            const Snap s = snap();
+            const bool before = unsure, ok = unify(b, r->bounds[k]);
+            undo(s); unsure = before;
+            if (ok) return R_MAYBE;
+        }
         return unify(b, arg(left, 0)) && own_args(g.term, left) && unify(g.target, arg(found, 1)) ? R_YES : R_NO;
     }
     // Solves one goal, where that can add others. R_TRY: there are several candidates, from `first` on
@@ -646,6 +660,26 @@ struct Solver {
             if (t[x].kind == TY_DYN) for (u32 i = 0; i < t[x].count; i++) ours |= t[shallow(arg(x, i))].value >= w.foreign;
         }
         return ours;
+    }
+    // For coherence: what has a trait has what the trait needs as well. So if that is not possible, the first is not either.
+    LX_NOINLINE void supertraits(u32 first) {
+        for (u32 k = first; k < goal_count && k < first + 24; k++) {
+            const u32 b = r->goals[k].term;
+            if (t[b].kind != TY_BOUND || !t[b].count) continue;
+            const Fact& f = w.fact(t[b].value);
+            for (u32 c = 0; c < f.cond_count; c++) {
+                u32 at = w.lists[f.conds + c];
+                const Part p = w.parts[at++], x = w.parts[at];
+                if (p.kind != TY_CONDITION || x.kind != TY_BOUND || !x.count || x.value == t[b].value || about_size(p, x) || !about_self(w.parts[at + 1])) continue;
+                goal(read(at, t[b].first), NONE);
+            }
+        }
+    }
+    // Whether the compiler makes impls of a trait for some types, and this does not know which
+    LX_NOINLINE bool hidden_impls(u32 trait) const {
+        if (!(w.fact(trait).flags & W_SPECIAL)) return false;
+        for (u32 l = 0; l < L_COUNT; l++) if (w.lang[l] == trait) return false;
+        return true;
     }
     LX u32 select(u32 gi, u32& first) {
         const Goal g = r->goals[gi];
@@ -778,7 +812,7 @@ struct Solver {
             }
             // This list is done.
             for (;;) {
-                if (!depth) { unsure |= f[0].outer_unsure; return result; }
+                if (!depth) { unsure |= f[0].outer_unsure; if (result == R_NO) failed = f[0].next; return result; }
                 Frame& y = f[depth];
                 r->cands[y.now].result = result;
                 undo(y.snap);
@@ -895,6 +929,13 @@ struct LocalFacts : Types {
         const Part& p = written[written_at[j]];
         return k == I_FN ? p.count : p.kind != TY_NONE;
     }
+    // The macro that the name or path at word x stands for, in an attribute of item j, or NONE. end: its last word
+    LX u32 macro_at(u32 x, u32 j, u32& end) {
+        u32 path[32], n = 0;
+        for (end = x; path_sep(end + 1) && Parser::path_name(at(end + 3));) end += 3;
+        for (u32 y = end; n < 32; y -= 3) { path[n++] = y; if (y < x + 3) break; }
+        return follow(path, n, around.scope_at(around.items[which[j]].start), path_sep(x - 2) ? P_CRATES : P_ANYWHERE, PUBLIC, false, S_MACRO, NONE).res[S_MACRO];
+    }
     // The impls that item j makes, where it can have several with #[derive]. out can be null.
     LX u32 impls_of(u32 j, Impl* out) {
         const u32 k = item_kind(j);
@@ -925,7 +966,12 @@ struct LocalFacts : Types {
                 if (!inside) {
                     u32 p = x - 1;
                     while (invisible(at(p))) p--;
-                    if ((p == open || at(p) == ',') && (text(x, "derive") || text(x, "derive_const")) && at(x + 1) == '(') { inside = true; x++; } else x = after(x) - 1;
+                    if ((p == open || at(p) == ',') && (text(x, "derive") || text(x, "derive_const")) && at(x + 1) == '(') { inside = true; x++; }
+                    else {
+                        u32 end = x;
+                        if ((p == open || at(p) == ',') && Parser::path_name(at(x)) && macro_at(x, j, end) != NONE) { if (out) out[count] = {fact_of(j), NONE, NONE, 0, 0}; count++; }
+                        x = after(end) - 1;
+                    }
                     continue;
                 }
                 if (at(x) == ')') { inside = false; continue; }
@@ -934,7 +980,7 @@ struct LocalFacts : Types {
                 for (u32 y = x; n < 32; y -= 3) { path[n++] = y; if (!path_sep(y - 2) || !Parser::path_name(at(y - 3))) break; }
                 const u32 head = path[n - 1];
                 const u32 res = follow(path, n, around.scope_at(it.start), path_sep(head - 2) ? P_CRATES : P_ANYWHERE, PUBLIC, false, S_MACRO, NONE).res[S_MACRO];
-                if (res >= t.foreign || !(foreign_facts[res].flags & W_DERIVE)) continue;
+                if (res >= t.foreign || !(foreign_facts[res].flags & W_DERIVE)) { if (out) out[count] = {fact_of(j), NONE, NONE, 0, 0}; count++; continue; }
                 if (out) out[count] = {fact_of(j), foreign_facts[res].value, NONE, impl_key(TY_THING, thing_of_item(j), 0), 0};
                 count++;
             }

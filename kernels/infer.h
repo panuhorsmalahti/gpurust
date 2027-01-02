@@ -63,6 +63,16 @@ struct Flatten : LocalFacts {
             m = t.scopes[m].parent;
         }
     }
+    // Whether the crate starts with #![feature(..)]. Then other rules can count than those known here.
+    LX_NOINLINE bool uses_features() const {
+        for (u32 k = shift; k + 2 < n; k++) {
+            if (at(k) == W_DOC || invisible(at(k))) continue;
+            if (at(k) != '#' || at(k + 1) != '!' || w[k + 2].partner == NONE) return false;
+            const u32 end = w[k + 2].partner;
+            for (k += 3; k < end; k++) if (text(k, "feature") && at(k + 1) == '(') return true;
+        }
+        return false;
+    }
     LX u32 outer_of(u32 j) const { return kind(j) == N_ITEM ? outer(j) : NONE; }
     // Whether node j is a member of a trait or an impl without one
     LX_NOINLINE bool is_member(u32 j) const {
@@ -131,6 +141,50 @@ struct Infer : Solver {
     Frame_ frames[DEEP_NODES];
 
     LX void fail(u32 line) { if (!broken) broken = line; }
+    // Errors in the source: a code and a node each. Only what is sure, as most of what does not fit can also be something not known here.
+    enum { ERRORS = 8, IS_ERROR = 16 /* in the flags of Checked, with the code as part */ };
+    u32 wrong_code[ERRORS], wrong_node[ERRORS], wrong_count, last_left; // last_left: the node that got a type last
+    // Whether there can be impls that are not known, from macros that are not expanded
+    LX bool impls_hidden() const {
+        for (u32 i = w.trait_head[impl_bucket(NONE, 0, w.buckets)]; i != NONE; i = w.trait_next[i]) if (w.impls[i].trait == NONE) return true;
+        return false;
+    }
+    LX void wrong(u32 code, u32 node) {
+        if (broken || over || ((code == 277 || code == 271) && impls_hidden())) return;
+        for (u32 k = 0; k < wrong_count; k++) if (wrong_node[k] == node) return;
+        if (f->uses_features()) return;
+        if (wrong_count < ERRORS) { wrong_code[wrong_count] = code; wrong_node[wrong_count++] = node; }
+    }
+    // Whether all of a type is known. What stands for `impl Trait` is the same as the type behind it where that is defined, and
+    // what an associated type is can depend on conditions.
+    LX bool sure(u32 x) const {
+        u32 stack[128], n = 0;
+        for (stack[n++] = x; n;) {
+            x = look(stack[--n]);
+            const u32 k = t[x].kind;
+            if (k == TY_NONE || k == TY_OPAQUE || k == TY_RIGID || n + t[x].count > 128) return false;
+            for (u32 i = 0; i < t[x].count; i++) stack[n++] = arg(x, i);
+        }
+        return true;
+    }
+    LX void mismatch(u32 x, u32 y) { if (last_left != NONE && kind_of(x) != TY_NEVER && kind_of(y) != TY_NEVER && sure(x) && sure(y)) wrong(308, last_left); }
+    // All goals. Where one is an error, the others go on without it.
+    LX_NOINLINE u32 run_all() {
+        for (;;) {
+            from = NONE; steps = 0; cand_count = 0; forget_bounds();
+            const u32 x = run();
+            if (x != R_NO || over) return x;
+            // A type does not have a trait, or an associated type is another one.
+            Goal& g = r->goals[failed];
+            const u32 before = wrong_count;
+            const u32 trait = t[t[g.term].kind == TY_PROJECTION ? arg(g.term, 0) : g.term].value;
+            if (g.site != NONE && !hidden_impls(trait) && sure(g.term) && (g.target == NONE || sure(g.target))) wrong(t[g.term].kind == TY_PROJECTION ? 271 : 277, g.site);
+            if (never_count) wrong_count = before; // what never has a value can be () or !
+            if (wrong_count == before) return x;
+            g.done = 1;
+            spoil(g.term); spoil(g.target);
+        }
+    }
     // --- terms ---
     LX u32 look(u32 x) const { return shallow(x); }
     LX u32 kind_of(u32 x) const { return t[shallow(x)].kind; }
@@ -160,8 +214,7 @@ struct Infer : Solver {
     // --- goals ---
     LX_NOINLINE void solve() {
         const bool before = unsure;
-        from = NONE; steps = 0; cand_count = 0; forget_bounds();
-        const u32 x = run();
+        const u32 x = run_all();
         if (x == R_NO || over) fail(__LINE__);
         unsure = before;
         // Those that are done are not needed any more.
@@ -214,7 +267,7 @@ struct Infer : Solver {
     // --- conversions ---
     LX bool try_unify(u32 x, u32 y) { const Snap s = snap(); const bool before = unsure,
         ok = (unsure = false, unify(x, y)), part = unsure; unsure = before; if (!ok) undo(s); else if (part) { spoil(x); spoil(y); } return ok; }
-    LX void equal(u32 x, u32 y) { if (!try_unify(x, y)) { spoil(x); spoil(y); } }
+    LX void equal(u32 x, u32 y) { if (!try_unify(x, y)) { mismatch(x, y); spoil(x); spoil(y); } }
     // What * gives. NONE: nothing, 0: not known
     LX_NOINLINE u32 deref(u32 x) {
         x = known(x);
@@ -240,8 +293,11 @@ struct Infer : Solver {
         if (k == TY_NEVER) { if (open_var(e)) keep(nevers, never_count, e); return e; }
         if ((k == TY_ITEM || k == TY_CLOSURE) && to == TY_FN && t[x].count == t[e].count) { for (u32 i = 0; i < t[x].count; i++) equal(arg(x, i), arg(e, i)); return e; }
         if (k == TY_VAR || to == TY_VAR) { equal(x, e); return e; }
+        if (k == TY_FN && to == TY_FN && t[x].value != t[e].value && (t[x].value | 1) == t[e].value && t[x].count == t[e].count) { for (u32 i = 0; i < t[x].count; i++) equal(arg(x, i), arg(e, i)); return e; } // fn to unsafe fn
         if (is_pointer(k) && is_pointer(to)) {
             u32 from_ = look(arg(x, 0));
+            // What can only be read does not become something to write to, and a pointer no reference.
+            if (((to == TY_REF_MUT || to == TY_POINTER_MUT) && (k == TY_REF || k == TY_POINTER)) || ((to == TY_REF || to == TY_REF_MUT) && (k == TY_POINTER || k == TY_POINTER_MUT))) { mismatch(x, e); spoil(x); spoil(e); return e; }
             const u32 want = look(arg(e, 0)), fk = t[from_].kind, wk = t[want].kind;
             if (wk == TY_SLICE && fk == TY_ARRAY) { equal(arg(from_, 0), arg(want, 0)); return e; }
             if (wk == TY_DYN && !open_var(from_) && fk != TY_NONE) { if (fk != TY_DYN) unsize(from_, want); else if (!try_unify(from_, want)) { spoil(from_); spoil(want); } return e; }
@@ -251,6 +307,7 @@ struct Infer : Solver {
                 if (from_ == NONE || !from_) break;
                 if (try_unify(from_, want)) return e;
             }
+            if (!has_vars(x)) mismatch(x, e);
             spoil(x); spoil(e);
             return e;
         }
@@ -259,6 +316,13 @@ struct Infer : Solver {
             const u32 p = look(arg(s, 0)), q = look(arg(d, 0)), pk = t[p].kind, qk = t[q].kind;
             const bool object = qk == TY_DYN && pk != TY_DYN, list_ = qk == TY_SLICE && pk == TY_ARRAY;
             if (pk == TY_NONE || open_var(p)) break;
+            if (pk == TY_DYN && qk == TY_DYN) { if (!try_unify(p, q)) { spoil(p); spoil(q); } return e; } // dyn A + Send to dyn A
+            if (is_pointer(pk) && is_pointer(qk)) { // Cell<&A> to Cell<&dyn B>
+                const u32 m = look(arg(p, 0)), n = look(arg(q, 0)), mk = t[m].kind, nk = t[n].kind;
+                if (nk == TY_DYN && mk != TY_DYN && mk != TY_NONE && !open_var(m)) { unsize(m, n); return e; }
+                if (nk == TY_SLICE && mk == TY_ARRAY) { equal(arg(m, 0), arg(n, 0)); return e; }
+                break;
+            }
             if (!object && !list_ && !(pk == TY_THING && qk == TY_THING)) break;
             for (u32 i = 1; i < t[s].count; i++) equal(arg(s, i), arg(d, i));
             if (object) { unsize(p, q); return e; }
@@ -299,10 +363,22 @@ struct Infer : Solver {
         const u32 m = look(g.merged);
         if (unknown(x) || unknown(m)) { spoil(x); spoil(m); g.merged = 0; return; }
         if (try_unify(x, m)) return;
-        if (is_ref(x) && is_ref(m)) {
+        // The earlier one can become the later one as well: &mut to &, and both to pointers.
+        const u32 from_ = t[m].kind, to_ = t[x].kind;
+        if ((from_ == TY_REF_MUT && to_ == TY_REF) || (from_ == TY_POINTER_MUT && to_ == TY_POINTER) || (is_ref(m) && (to_ == TY_POINTER || to_ == TY_POINTER_MUT))) { coerce(m, x); g.merged = x; return; }
+        if (is_ref(m) && is_ref(x) && !unify(arg(m, 0), arg(x, 0), true)) {
+            u32 y = arg(m, 0);
+            for (u32 k = 0; k < 16; k++) {
+                y = deref(y);
+                if (!y || y == NONE || unknown(y) || open_var(y)) break;
+                if (unify(y, arg(x, 0), true)) { coerce(m, x); g.merged = x; return; } // &Vec<A> to &[A]
+            }
+        }
+        if (is_pointer(to_) && is_pointer(from_)) {
             if (kind_of(arg(m, 0)) == TY_ARRAY && kind_of(arg(x, 0)) == TY_SLICE) { coerce(m, x); g.merged = x; } else coerce(x, m);
             return;
         }
+        if (t[x].kind == TY_THING && t[m].kind == TY_THING && t[x].count && t[m].count && kind_of(arg(x, 0)) == TY_DYN && kind_of(arg(m, 0)) != TY_DYN) { coerce(m, x); g.merged = x; return; }
         if (t[x].kind == TY_THING && t[m].kind == TY_THING) { coerce(x, m); return; } // Arc<A> and Arc<dyn B>
         // Two closures, or one and a function, become a pointer to a function.
         const u32 xk = t[x].kind, mk = t[m].kind, n = t[m].count;
@@ -314,6 +390,7 @@ struct Infer : Solver {
                 return;
             }
         }
+        if (xk != TY_ITEM && mk != TY_ITEM && xk != TY_CLOSURE && mk != TY_CLOSURE && mk != TY_NEVER) mismatch(x, m);
         spoil(x); spoil(m); g.merged = 0;
     }
     // What the values of a node are converted to
@@ -724,6 +801,9 @@ struct Infer : Solver {
         const u32 c = kids(j), open = f->w[f->to(j) - 1].partner;
         u32 name = after(c) + 1;
         while (invisible(at(name))) name++;
+        // Older editions skip these impls.
+        const u32 first = look(steps_[0]), edition = f->crates[f->crate_of(name)].edition;
+        if (((t[first].kind == TY_ARRAY && edition < 2021) || (t[first].kind == TY_THING && t[first].count && kind_of(arg(first, 0)) == TY_SLICE && edition < 2024)) && f->text(name, "into_iter")) return 0;
         find_members(f->from(j), name, steps_, n, true, NONE);
         u32 type = 0;
         const u32 k = choose(steps_, n, true, type);
@@ -755,6 +835,7 @@ struct Infer : Solver {
     LX void note(u32 node, u32 type) { if (type_of[node] == NONE) { seen[node] = last_seen; last_seen = node; } type_of[node] = type; }
     LX_NOINLINE void leave(Frame_& g, u32 type) {
         note(g.node, type);
+        last_left = g.node;
         const u32 n = kind(g.node), k = kind_of(type);
         // What is not known could be `!`, except for these.
         const bool value = n == E_PATH || n == E_FIELD || n == E_INDEX || n == E_BINARY || n == E_UNARY || n == E_ADDR_OF || n == E_LITERAL || n == E_CAST || n == E_STRUCT || n == E_CLOSURE || n == E_GEN;
@@ -795,6 +876,7 @@ struct Infer : Solver {
 
     LX_NOINLINE void step() {
         Frame_& g = frames[depth - 1];
+        site = g.node;
         const u32 k = kind(g.node);
         if (is_pattern(k)) { pattern(g, k); return; }
         if (g.how == TAKES) { takes(g, k); return; }
@@ -963,7 +1045,8 @@ struct Infer : Solver {
             }
             // The type of the elements
             if (g.z != NONE && unknown(g.z)) { g.y = 0; g.z = HAS; }
-            else if (g.z != NONE && (t[g.z].kind == TY_ARRAY || t[g.z].kind == TY_SLICE)) { g.y = arg(g.z, 0); g.z = HAS; }
+            // An open one would become that of the first element, and not what all have in common.
+            else if (g.z != NONE && (t[g.z].kind == TY_ARRAY || t[g.z].kind == TY_SLICE) && (k == E_REPEAT || !open_var(arg(g.z, 0)))) { g.y = arg(g.z, 0); g.z = HAS; }
             else { g.y = fresh(); g.z = NOTHING; }
             if (k == E_REPEAT) {
                 g.c = kids(g.node);
@@ -1296,6 +1379,24 @@ struct Infer : Solver {
         for (stack[n++] = x; n;) { x = look(stack[--n]); if (t[x].kind == TY_DYN) return true; if (n + t[x].count > 128) return true; for (u32 k = 0; k < t[x].count; k++) stack[n++] = arg(x, k); }
         return false;
     }
+    // Whether the field can be used at node j. Others are not there for it, and there can be one behind a Deref.
+    LX_NOINLINE bool visible_field(const Shape& s, u32 k, u64 name, u32 j) const {
+        if (s.node == NONE) return true;
+        for (u32 c = kids(s.node), n = 0; c != NONE; c = tree.next[c]) {
+            if (kind(c) != N_FIELD) continue;
+            const u32 y = field_type(c);
+            if (y == NONE) return true;
+            const u32 colon = f->word_before(y);
+            if (at(colon) == ':' ? f->hash(colon - 1) == name : n == k) {
+                u32 i = f->from(c);
+                while (at(i) == '#' || at(i) == W_DOC) i = at(i) == '#' ? after(i + 1) : i + 1;
+                if (at(i) == K_PUB || at(i) == G_VIS) return true;
+                return f->inside(f->around.scope_at(f->from(j)), f->t.scopes[f->around.scope_at(f->from(s.node))].normal);
+            }
+            n++;
+        }
+        return true;
+    }
     LX_NOINLINE void select_field(Frame_& g) {
         switch (g.line) {
         case 0:
@@ -1317,7 +1418,7 @@ struct Infer : Solver {
                     const Shape s = shape_of(x);
                     if (has_fields(s) && w.fact(t[x].value).flags & (W_STRUCT | W_UNION)) {
                         const u32 y = field(s, k, name);
-                        if (y != NONE) { leave(g, known(y)); return; }
+                        if (y != NONE && visible_field(s, k, name, g.node)) { leave(g, known(y)); return; }
                     }
                     x = deref(x);
                     if (x == NONE) x = 0;
@@ -1509,6 +1610,12 @@ struct Infer : Solver {
         }
     }
     LX bool has_semicolon(u32 c) const { return at(after(c)) == ';'; }
+    // Where the error is if block j has no value but needs one: for functions their result
+    LX u32 no_value(u32 j) const {
+        const u32 p = up(j);
+        if (p != NONE && kind(p) == N_ITEM) for (u32 c = tree.head[p]; c != NONE; c = tree.next[c]) if (is_type(kind(c)) && f->after_arrow(c)) return c;
+        return j;
+    }
     LX_NOINLINE void statements(Frame_& g) {
         switch (g.line) {
         case 0:
@@ -1528,6 +1635,7 @@ struct Infer : Solver {
             }
             {
                 u32 x;
+                if (!g.x) last_left = no_value(g.node);
                 if (!g.x && g.ends == 0) merge(g, term(TY_TUPLE, 0, 0));
                 if (g.pushed) x = g.merged;
                 else if (g.ends == 2) x = make(TY_NEVER);
@@ -1717,6 +1825,7 @@ struct Infer : Solver {
         leave(g, v ? x : 0);
     }
     LX_NOINLINE void pattern(Frame_& g, u32 k) {
+        last_left = g.node;
         switch (g.line) {
         case 0:
             g.c = kids(g.node);
@@ -1754,7 +1863,10 @@ struct Infer : Solver {
                 g.z = 0;
                 for (u32 c = g.c; c != NONE; c = tree.next[c], g.z++) if (kind(c) == P_REST) g.y = g.z;
                 if (open_var(g.x) && g.y == NONE) { const u32 x = term(TY_TUPLE, 0, g.z); for (u32 i = 0; i < g.z; i++) { const u32 v = fresh(); a[t[x].first + i] = v; } equal(g.x, x); g.x = x; }
-                if (t[g.x].kind != TY_TUPLE) { spoil(g.x); g.x = 0; }
+                {
+                    const u32 n = g.y == NONE ? g.z : g.z - 1, have = t[g.x].count;
+                    if (t[g.x].kind != TY_TUPLE || (g.y == NONE ? n != have : n > have)) { if (!unknown(g.x) && !open_var(g.x)) mismatch(g.x, g.x); spoil(g.x); g.x = 0; }
+                }
                 for (g.merged = 0; g.c != NONE; NEXT(g.c), g.merged++) {
                     if (kind(g.c) == P_REST) continue;
                     PATTERN(g.c, g.x ? element(g.x, g.merged, g.y, g.z) : 0, g.how);
@@ -1817,12 +1929,13 @@ struct Infer : Solver {
                 const u8* p = f->s + f->w[f->from(g.node)].start;
                 const bool text = *p == '"' || ((*p == 'b' || *p == 'r' || *p == 'c') && (p[1] == '"' || p[1] == '#' || (p[1] == 'r' && (p[2] == '"' || p[2] == '#'))));
                 const u32 x = text ? known(g.expect) : peel(g); // texts are references themselves
+                if (text && t[x].kind == TY_THING && !is(x, L_STR)) { mismatch(x, x); spoil(x); }
                 if (text && is_ref(x) && open_var(arg(x, 0))) equal(literal(f->from(g.node), NONE), x); // what .as_ref() gives
                 else if (number(x) || open_var(x)) {
                     bool all = true; // `A..=9` has a constant in it
                     for (u32 i = f->from(g.node); i < f->to(g.node); i++) if (is_literal(i)) equal(literal(i, NONE), x); else all &= at(i) == '-' || at(i) == '.' || at(i) == '=' || invisible(at(i));
                     if (!all) spoil(x);
-                }
+                } else if (!text && is_literal(f->from(g.node)) && f->to(g.node) == f->from(g.node) + 1 && !unknown(x)) equal(literal(f->from(g.node), NONE), x);
                 leave(g, x);
                 return;
             }
@@ -1844,7 +1957,7 @@ struct Infer : Solver {
     // Checks the body of an item. Its nodes are then in the list that starts at last_seen.
     LX_NOINLINE bool body(const World& world, Room* room, u32 j) {
         const u32 k = f->item_kind(j), value = f->body_of(tree, j);
-        last_seen = NONE; lacked = false;
+        last_seen = last_left = NONE; lacked = false; wrong_count = 0;
         if (value == NONE) return false;
         start(world, room);
         environment(f->fact_of(j));
@@ -1924,8 +2037,7 @@ struct Infer : Solver {
     LX_NOINLINE void end() {
         if (broken || over) { fail(__LINE__); return; }
         unsure = false;
-        from = NONE; steps = 0; cand_count = 0; forget_bounds();
-        if (run() == R_NO || over) { fail(__LINE__); return; }
+        if (run_all() == R_NO || over) { fail(__LINE__); return; }
         if (unsure) for (u32 k = 0; k < goal_count; k++) if (!r->goals[k].done) { spoil(r->goals[k].term); spoil(r->goals[k].target); }
         // Numbers in what is not fully known could be of any type.
         for (bool more = true; more && !broken;) {
@@ -1947,8 +2059,7 @@ struct Infer : Solver {
         }
         const u32 whole_ = language(L_I32), floating_ = language(L_F64);
         for (u32 v = 0; v < nv; v++) if (r->bind[v] == NONE && r->var_kind[v]) { r->bind[v] = r->var_kind[v] == 1 ? whole_ : floating_; if (trail < r->vars()) r->trail[trail++] = v; }
-        from = NONE; steps = 0; cand_count = 0;
-        if (run() == R_NO || over) { fail(__LINE__); return; }
+        if (run_all() == R_NO || over) { fail(__LINE__); return; }
         if (cast_count) {
             for (u32 k = 0; k + 1 < cast_count; k += 2) {
                 const u32 x = look(casts[k]), y = look(casts[k + 1]), from_ = t[x].kind, to = t[y].kind;

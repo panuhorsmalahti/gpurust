@@ -124,7 +124,7 @@ struct GpuTypes { rank: u64, param_at: u64, made_head: u64, made_next: u64, boun
 #[derive(Copy, Clone)]
 struct SolveInput { parts: u64, facts: u64, fact_at: u64, foreign: u32, pad: u32, lists: u64, impls: u64, head: u64, next: u64, trait_head: u64, trait_next: u64, buckets: u32, pad2: u32, lang: u64, written: u64, written_at: u64, first_part: u32, first_list: u32, first_impl: u32, items: u32, hidden_at: u64, lists_count: u32, pad3: u32 }
 /// `Room::words`, in bytes: what one thread needs to solve
-const fn check_room(size: usize) -> usize { 4 * ((768 * 4 + 1024 + 256 * 3 + 64 * 4 + 32 * 3 + 32 * 2 + 256 * 3) * size + 16 * 12) }
+const fn check_room(size: usize) -> usize { 4 * ((768 * 4 + 1024 + 256 * 3 + 64 * 5 + 32 * 3 + 32 * 2 + 256 * 3) * size + 16 * 12) }
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -141,8 +141,18 @@ const INFER_ROOM: usize = 8;
 struct Around { items: *const Item, around: *const u32, count: u32, at: *const u32, root: u32 }
 
 /// As in `kernels/resolve.h`
+/// Errors in bodies come between the types of their nodes, marked as in kernels/infer.h
+fn take_errors(items: &[Item], typed: &mut Vec<Checked>, found: &mut Vec<Checked>) {
+    found.extend(typed.iter().filter(|c| c.flags & 16 != 0).map(|c| Checked { flags: 0, types: 0, ..*c }));
+    typed.retain(|c| c.flags & 16 == 0);
+    // A macro that is not expanded can make any name and any impl.
+    const MACRO_CALL: u32 = 17;
+    if items.iter().any(|i| i.kind == MACRO_CALL) { found.retain(|c| !matches!(c.part, 271 | 277 | 404 | 405 | 422 | 423 | 425 | 432 | 433 | 531 | 532 | 573 | 574)) }
+}
+
 pub fn name_hash(name: &str) -> u64 {
-    let h = name.strip_prefix("r#").unwrap_or(name).bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    let raw = name.strip_prefix("'r#").filter(|n| !n.is_empty()).map(|n| format!("'{n}"));
+    let h = raw.as_deref().unwrap_or(name.strip_prefix("r#").unwrap_or(name)).bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
     h ^ h >> 32
 }
 
@@ -255,6 +265,7 @@ pub fn resolve_cpu(text: &Text, words: &[Word], from: usize, crates: &[Crate], f
                 constant.as_mut_ptr(), out.bindings.as_mut_ptr(), out.bodies.as_mut_ptr(), &mut left, types.as_ref().map_or(std::ptr::null(), |t| t))
         }
         if left != 0 { return None }
+        take_errors(&out.items, &mut out.typed, &mut out.found);
     }
     let asked = queries(&out);
     if !asked.is_empty() { (out.rounds, out.answers) = run(&asked, &mut meanings, &mut rules) }
@@ -586,9 +597,11 @@ impl GpuNames {
             }
         }
         let scopes: Vec<Scope> = g.download(scopes, scope_count)?;
+        let items: Vec<Item> = g.download(items, count)?;
+        take_errors(&items, &mut typed, &mut found);
         Ok(Some(Resolved {
             rules: g.download(rules, n)?,
-            items: g.download(items, count)?, item_scope: g.download(item_scope, count)?, own_scope: g.download(own_scope, count)?,
+            items, item_scope: g.download(item_scope, count)?, own_scope: g.download(own_scope, count)?,
             modules: scopes.iter().enumerate().skip(root).filter(|s| s.1.thing != NONE).map(|(i, s)| (s.thing, i as u32)).collect(), scopes,
             entries: g.download(entries, all)?, meanings: g.download(known, all)?,
             answers: g.download::<Meaning>(answers, asked)?.into_iter().zip(g.download::<u32>(several, asked)?).collect(), rounds, bindings, bodies: stands, signatures, signature_at, checked, checked_parts, typed, typed_parts, found,

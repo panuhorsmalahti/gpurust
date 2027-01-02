@@ -204,6 +204,7 @@ struct Checks : Flatten {
         if (need > 32 || (open != NONE && at(open) != '<')) return;
         u32 x[MAX_ARGS], count = 0, least = 0;
         const u32 found = open == NONE ? 0 : arguments(j, open, x);
+        if (open != NONE) for (u32 i = open + 1; i + 3 < to(j); i++) if (at(i) == '(' && at(i + 1) == '.' && at(i + 2) == '.' && at(i + 3) == ')') return; // Trait<f(..): Send>
         for (u32 i = 0; i < found; i++) if (kind(x[i]) != N_LIFETIME && kind(x[i]) != N_BOUND && at(word_before(x[i])) != '=') count++;
         for (u32 i = 0; i < need; i++) least += default_of(a.value, i + self) == NONE;
         if (!left && (count > need || count < least)) report(107, j);
@@ -273,19 +274,42 @@ struct Checks : Flatten {
         const u32 i = item_kind(p);
         if (i != I_STRUCT && i != I_ENUM && i != I_UNION) return;
         if (at(generics_of(bindings[j].word) - 1) == K_FOR) return;
-        for (u32 k = from(p); k < to(p); k++) if (at(k) == '!' || (k != bindings[j].word && at(k) == at(bindings[j].word) && hash(k) == bindings[j].name && (at(k + 1) != ':' || path_sep(k + 1)))) return;
+        for (u32 k = from(p); k < to(p); k++) if (at(k) == '!' || at(k) == K_SELF_TYPE || (k != bindings[j].word && (Parser::path_name(at(k)) || (at(k) & 0xFF) == T_LIFETIME || (at(k) & 0xFF) == T_RAW_LIFETIME) && hash(k) == bindings[j].name && (at(k + 1) != ':' || path_sep(k + 1)))) return;
         report(392, j);
     }
 
     // --- names that stand for nothing ---
+    // Names with other letters can be written in several ways.
+    LX bool ascii(u32 i) const { for (u32 k = w[i].start; k < w[i].end; k++) if (s[k] >= 128) return false; return true; }
+    // Whether a `macro` wrote word i. Its names count from where it is, which is not known here.
+    LX bool from_macro(u32 i) const {
+        for (u32 m = w[i].mark; m; m = marks[m].old) {
+            u32 k = marks[m].rules;
+            while (k && s[k - 1] <= ' ') k--;
+            while (k && (s[k - 1] >= 128 || s[k - 1] == '_' || s[k - 1] == '#' || (s[k - 1] >= '0' && s[k - 1] <= '9') || ((s[k - 1] | 32) >= 'a' && (s[k - 1] | 32) <= 'z'))) k--;
+            while (k && s[k - 1] <= ' ') k--;
+            if (!k || s[k - 1] != '!') return true;
+        }
+        return false;
+    }
     LX bool private_(u32 place, u32 i, u32 space) const { return place != NONE && direct(place, hash(i), space, NONE).res != NONE; }
+    // Whether a `pub use` of something private makes this name. That one has the error, if there is one.
+    LX bool reexported(u32 place, u32 i, u32 space) const {
+        if (place == NONE) return false;
+        const u64 h = hash(i);
+        for (u32 e = t.head[bucket(place, h, t.buckets)]; e != NONE; e = t.next[e]) {
+            const Entry& x = t.entries[e];
+            if (x.name == h && x.module == place && x.kind == E_IMPORT && x.vis == PUBLIC && known[e].res[space] != NONE && known[e].vis[space] != PUBLIC) return true;
+        }
+        return false;
+    }
     LX_NOINLINE void unresolved(u32 j) {
         const u32 k = kind(j);
         const Answer a = answers[j];
-        if (k == N_LIFETIME) { if (a.kind == A_NONE && !text(from(j), "'_")) report(261, j); return; }
+        if (k == N_LIFETIME) { if (a.kind == A_NONE && !text(from(j), "'_") && !text(from(j), "'r#static") && ascii(from(j))) report(261, j); return; }
         if (a.kind != A_NONE) {
             // Names of something else
-            if (k == N_BOUND && !a.rest && (a.kind == A_PARAM || a.kind == A_SELF || (a.kind == A_THING && kind_of(a.value) != INFO_TRAIT))) report(404, j);
+            if (k == N_BOUND && !a.rest && (a.kind == A_PARAM || a.kind == A_SELF || (a.kind == A_THING && kind_of(a.value) != INFO_TRAIT && kind_of(a.value) != INFO_OTHER))) report(404, j); // those can be aliases of traits
             return;
         }
         u32 p[32], count = 0, start = P_ANYWHERE, i = from(j);
@@ -294,6 +318,8 @@ struct Checks : Flatten {
         if (at(i) == '<') return;
         names(i, p, count, start, too_long);
         if (!count || too_long || failed_import(around.scope_at(p[0]), p[0])) return;
+        for (u32 q = 0; q < count; q++) if (!ascii(p[q]) || from_macro(p[q])) return;
+        if (k == N_BOUND && from(j) && text(word_before(j), "async")) return; // a module `async` of the edition 2015
         const bool value = k == E_PATH || k == P_PATH || k == P_TUPLE_STRUCT;
         const u32 space = value ? S_VALUE : S_TYPE, other = value ? S_TYPE : S_VALUE;
         const u32 nothing = k == N_BOUND ? 405 : k == E_STRUCT || k == P_STRUCT ? 422 : k == P_PATH || k == P_TUPLE_STRUCT ? 531 : 425;
@@ -311,6 +337,7 @@ struct Checks : Flatten {
             }
             if (m.kind != A_THING || m.rest) return;
             place = module(m.value);
+            if (reexported(place, p[count - 1], space)) return;
             if (private_(place, p[count - 1], space)) { report(603, j); return; }
         }
         report(Bodies::path(p, count, start, j, other).kind != A_NONE ? wrong : nothing, j);
@@ -365,7 +392,7 @@ struct Overlaps : Solver {
             if (f.at(k) == W_DOC || invisible(f.at(k))) continue;
             if (f.at(k) != '#' || f.at(k + 1) != '!' || f.w[k + 2].partner == NONE) return false;
             const u32 end = f.w[k + 2].partner;
-            for (k += 3; k < end; k++) if (f.text(k, "specialization") || f.text(k, "min_specialization")) return true;
+            for (k += 3; k < end; k++) if (f.text(k, "specialization") || f.text(k, "min_specialization") || f.text(k, "with_negative_coherence") || f.text(k, "generic_const_exprs")) return true;
         }
         return false;
     }
@@ -387,6 +414,7 @@ struct Overlaps : Solver {
         if (!unify(a_, b_) || over || unsure) return false;
         require(w.facts[x.fact], p, a_, x.bound == NONE);
         require(w.facts[y.fact], q, b_, y.bound == NONE);
+        supertraits(0);
         return possible();
     }
     LX u32 impl_of(const Member& x) const { return f->outer(f->node_of_thing(x.thing)); }
@@ -403,6 +431,7 @@ struct Overlaps : Solver {
         }
         if (!unify(self[0], self[1]) || over || unsure) return false;
         for (u32 i = 0; i < 2; i++) require(w.facts[f->fact_of(impl_of(*z[i]))], p[i], NONE, false);
+        supertraits(0);
         return possible();
     }
     LX u32 jobs() const { return impl_count - first_impl + member_count + f->t.count; }
@@ -441,6 +470,13 @@ struct Overlaps : Solver {
             return;
         }
     }
+    // Whether a condition of a local impl is about all lifetimes, which are not known here
+    LX bool about_lifetimes(u32 fact) const {
+        if (fact < f->t.foreign) return false;
+        const u32 j = f->l.node_of[fact - f->t.foreign];
+        for (u32 k = f->from(j); k < f->to(j) && f->at(k) != '{'; k++) if (f->at(k) == K_FOR && f->at(k + 1) == '<') return true;
+        return false;
+    }
     LX_NOINLINE void trait_impl(u32 i) {
         const Impl x = w.impls[i];
         if (x.trait == NONE || has_binder(x.bound) || (x.trait < f->t.foreign && !x.key)) return; // the last one is E0210
@@ -450,7 +486,7 @@ struct Overlaps : Solver {
             if (k == i || y.trait != x.trait || (x.key && y.key && x.key != y.key) || (x.negative && y.negative)) continue;
             // The later one has the error.
             if (y.fact >= f->t.foreign && (y.fact > x.fact || (y.fact == x.fact && k > i))) continue;
-            if ((y.negative && y.fact < f->t.foreign) || has_binder(y.bound) || !both(x, y)) continue;
+            if ((y.negative && y.fact < f->t.foreign) || has_binder(y.bound) || about_lifetimes(x.fact) || about_lifetimes(y.fact) || !both(x, y)) continue;
             const u32 trait = x.trait >= f->t.foreign ? f->node_of_thing(x.trait) : NONE;
             if ((trait != NONE && marked(f->which[trait], "marker")) || has_feature(*f)) return;
             code = x.negative != y.negative ? 751 : 119; node = f->l.node_of[number];
