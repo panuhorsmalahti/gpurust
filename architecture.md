@@ -323,7 +323,7 @@ First collect all item signatures, then check bodies in parallel, one per warp:
 - [x] Comparing the types of all expressions and patterns with rustc's
 - [x] Bodies: closures, `async` blocks, `.await`, functions as values, coercions to `dyn`, and what the body of a function with `impl Trait` in its result returns
 - [ ] Bodies: `gen` blocks and `async` closures, assignments to patterns, and the type of values that are never made
-- [x] Bodies on the GPU. Of 63,334 in the 96 crates, 453 need more time or memory than a GPU thread gets and go to the CPU
+- [x] Bodies on the GPU. Of 63,334 in the 96 crates, 442 need more time or memory than a GPU thread gets and go to the CPU
 - [ ] Making it faster than one core of the CPU, which it is not yet
 - [ ] Impls and bodies that derive macros and proc macros make
 - [ ] Checks that reject invalid code: missing trait items, overlapping impls, visibility, `unsafe`, exhaustive `match`
@@ -361,7 +361,7 @@ Nothing in the kernels may call itself: the compiler then reserves too little st
 
 **Bodies** are checked in `kernels/infer.h`. It follows the order of rustc, as types can depend on it: each node with its expected type, conversions at the same places, and goals for the solver that wait until enough is known. Nothing calls itself; each node being checked has a frame.
 
-What is not implemented yet gets the type "not known". That spreads to all variables that it meets, and an integer that could have got its type from there does not become `i32`. So a type is either what rustc finds or left open, and never a guess. Of the 570,533 types of expressions and patterns in the 96 crates that are written in the source (not those from macros, or of closures and functions), 565,596 (99%) are found, and the others are left open. None are different. In 48,671 of the 49,706 bodies (98%), none of these is left open. Another 31,735 types have closures or functions in them and are not compared, and neither is what macros make. Bodies where a search for a trait takes more than 20,000 steps are given up, which mostly happens in `zerocopy`, in what its macros make.
+What is not implemented yet gets the type "not known". That spreads to all variables that it meets, and an integer that could have got its type from there does not become `i32`. So a type is either what rustc finds or left open, and never a guess. Of the 570,533 types of expressions and patterns in the 96 crates that are written in the source (not those from macros, or of closures and functions), 567,194 (99.4%) are found, and the others are left open. None are different. In 48,980 of the 49,706 bodies (98%), none of these is left open. Another 31,735 types have closures or functions in them and are not compared, and neither is what macros make. Bodies where a search for a trait takes more than 20,000 steps are given up, which mostly happens in `zerocopy`, in what its macros make.
 
 Closures, async blocks and functions have types of their own, which only exist while a body is checked. What a closure gets and returns comes from the goals about its type that are still waiting, such as `F: FnMut(T) -> U`, so closures are checked after the other arguments of a call, as in rustc. Whether a closure is `Send` or `Copy` depends on what it captures, and has no answer yet.
 
@@ -371,7 +371,7 @@ On the GPU, workers take bodies from a list, and each has about 200 KB for its t
 - A body that takes more than about 0.15 seconds or needs more room is left to the CPU. That runs the same code, with a copy of the tables that the GPU has made. The screen can use the same GPU, and the driver stops what runs for too long.
 - Large functions of the kernels must not be inlined. Otherwise the kernel compiler needed more than 11 GB and did not finish in ten minutes.
 
-The tests compare the types of all 961,786 nodes, also those from macros, between the GPU and the CPU, and there are no differences. This meets the gate of M5 for these crates, as far as types of expressions go: rejecting invalid code is still missing. But it is no faster yet: names, signatures, traits and bodies of `tokio` together take 2.0 seconds, and 1.3 seconds on one core of the CPU.
+The tests compare the types of all 962,021 nodes, also those from macros, between the GPU and the CPU, and there are no differences. This meets the gate of M5 for these crates, as far as types of expressions go: rejecting invalid code is still missing. But it is no faster yet: names, signatures, traits and bodies of `tokio` together take 2.0 seconds, and 1.3 seconds on one core of the CPU.
 
 Methods are looked up in rustc's order: for each type that automatic dereferencing gives, by value, `&` and `&mut`, and each time first the methods of impls without a trait and of bounds, then those of traits in scope. For this there are tables of functions and constants by name, and of traits by module.
 

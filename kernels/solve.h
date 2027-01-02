@@ -20,7 +20,7 @@ enum Lang : u32 { L_SIZED, L_META_SIZED, L_POINTEE_SIZED, L_COPY, L_CLONE, L_FN_
     L_BOOL, L_CHAR, L_STR, L_I8, L_I16, L_I32, L_I64, L_I128, L_ISIZE, L_U16, L_U32, L_U64, L_U128, L_F16, L_F32, L_F64, L_F128,
     L_DEREF, L_DEREF_TARGET, L_INDEX, L_INDEX_OUTPUT, L_ITERATOR, L_ITERATOR_ITEM, L_INTO_ITERATOR, L_INTO_ITER, L_TRY, L_TRY_OUTPUT, L_NEG, L_NEG_OUTPUT, L_NOT, L_NOT_OUTPUT, L_EQ, L_ORD,
     L_RANGE, L_RANGE_FROM, L_RANGE_TO, L_RANGE_FULL, L_RANGE_INCLUSIVE, L_RANGE_TO_INCLUSIVE,
-    L_ADD, L_ADD_OUTPUT, L_ADD_ASSIGN = L_ADD + 20 /* the operators are in the order of Op, in infer.h */, L_INTO_FUTURE = L_ADD_ASSIGN + 10, L_INTO_FUTURE_OUTPUT, L_COUNT };
+    L_ADD, L_ADD_OUTPUT, L_ADD_ASSIGN = L_ADD + 20 /* the operators are in the order of Op, in infer.h */, L_INTO_FUTURE = L_ADD_ASSIGN + 10, L_INTO_FUTURE_OUTPUT, L_FROM, L_ARGUMENTS, L_CSTR, L_COUNT };
 // What is known of a struct, trait, function, impl and so on. Types are places in World::parts, and lists are in World::lists.
 struct Fact {
     u32 flags, params;       // params: with those of the impl or trait around it

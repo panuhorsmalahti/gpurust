@@ -362,7 +362,7 @@ impl Other {
         for o in [l.add_trait(), l.sub_trait(), l.mul_trait(), l.div_trait(), l.rem_trait(), l.bitxor_trait(), l.bitand_trait(), l.bitor_trait(), l.shl_trait(), l.shr_trait()] { list.extend([o, assoc(o, "Output")]) }
         list.extend([l.add_assign_trait(), l.sub_assign_trait(), l.mul_assign_trait(), l.div_assign_trait(), l.rem_assign_trait(), l.bitxor_assign_trait(), l.bitand_assign_trait(), l.bitor_assign_trait(), l.shl_assign_trait(), l.shr_assign_trait()]);
         let future = l.into_future_fn().map(|f| tcx.parent(f));
-        list.extend([future, assoc(future, "Output")]);
+        list.extend([future, assoc(future, "Output"), tcx.get_diagnostic_item(rustc_span::sym::From), l.format_arguments(), l.c_str()]);
         for id in list { let t = id.map_or(NONE, |id| self.def(tcx, id)); self.types.world.lang.push(t) }
         for (of, assoc) in questions(tcx) { let q = Question { of: self.def(tcx, of), assoc: assoc.map_or(NONE, |a| self.def(tcx, a)) }; self.types.world.questions.push(q) }
     }

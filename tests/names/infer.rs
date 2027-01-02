@@ -1,4 +1,4 @@
-// The types of expressions and patterns. Only the 99 in `mod open` can be left open, see tests/names.sh.
+// The types of expressions and patterns. Only the 97 in `mod open` can be left open, see tests/names.sh.
 #![allow(unused, dead_code, clippy::all)]
 #![feature(never_type, gen_blocks)]
 use std::collections::BTreeMap;
@@ -483,6 +483,33 @@ async fn futures(s: &str) -> Result<usize, std::fmt::Error> {
     let d = async move { 1 };
     let e: u64 = d.await;
     Ok(c + 1)
+}
+
+// Built-in macros, and what is only known at the end of a body
+struct Empty();
+enum Empties { A(), B }
+impl Empty { fn new() -> Self { Self() } }
+struct Pinned<T>(T);
+impl<T> Pinned<T> {
+    fn get(self: std::pin::Pin<&mut Self>) -> u8 { 1 }
+    fn twice(mut self: std::pin::Pin<&mut Self>) -> u8 { self.as_mut().get() + self.as_mut().get() }
+}
+fn to_float<T: Into<f32>>(t: T) -> f32 { t.into() }
+fn late(x: &mut u8, y: *const u16, n: u8) {
+    let a = (b"ab\n\x01\\", br#"a\n"#, c"a", b"a\
+        b", b'a');
+    let b = (cfg!(windows), line!(), stringify!(a b), concat!("a", 1), module_path!(), format_args!("{} {}", 1, n));
+    let c = x as *mut _ as *const u8;
+    let d = y as *const _;
+    let e: *const u16 = d;
+    let f = to_float(1.5);
+    let g = match 1 { 1 => 2u8, -2..=-1 => 3, 7..9 | 10.. => 4, _ => 5 };
+    let h = match 1.5 { 1.5f32 => 'a', _ => 'b' };
+    let i = |x| match x { 0..=9 => 1, _ => 2 };
+    i(1u16);
+    let j = (Empties::A(), Empties::B, Empty());
+    let k = match a.0 { b"ab\n\x01\\" => 1, _ => 2 };
+    let l = if n == 1 { return } else { panic!() };
 }
 
 // What is not known must not lead to something wrong. Here it is what `gen` makes.

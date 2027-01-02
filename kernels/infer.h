@@ -209,15 +209,20 @@ struct Infer : Solver {
         if (k == TY_NONE || k == TY_VAR || k == TY_OPAQUE) return number(x) ? NONE : 0;
         if (k != TY_THING && k != TY_PARAM && k != TY_RIGID) return NONE;
         if (k == TY_THING && !(w.fact(t[x].value).flags & W_ADT)) return NONE;
+        if (waiting() && has_vars(x)) solve(); // like Pin<&mut _>
         return associated(L_DEREF, L_DEREF_TARGET, x);
     }
     LX static bool is_pointer(u32 k) { return k == TY_REF || k == TY_REF_MUT || k == TY_POINTER || k == TY_POINTER_MUT; }
     // Converts a value of type x to type e where the language does that, and returns what it is then
+    // For the end of the body: variables that are `!` if nothing else is known, and casts to types with `_` in them (pairs)
+    enum { KEPT = 64 };
+    u32 nevers[KEPT], casts[KEPT], never_count, cast_count;
+    LX void keep(u32* list, u32& n, u32 x) { if (n < KEPT) list[n++] = x; else spoil(x); }
     LX_NOINLINE u32 coerce(u32 x, u32 e) {
         x = look(x); e = known(e);
         const u32 k = t[x].kind, to = t[e].kind;
         if (k == TY_NONE || to == TY_NONE) { spoil(x); spoil(e); return e; }
-        if (k == TY_NEVER) return e;
+        if (k == TY_NEVER) { if (open_var(e)) keep(nevers, never_count, e); return e; }
         if ((k == TY_ITEM || k == TY_CLOSURE) && to == TY_FN && t[x].count == t[e].count) { for (u32 i = 0; i < t[x].count; i++) equal(arg(x, i), arg(e, i)); return e; }
         if (k == TY_VAR || to == TY_VAR) { equal(x, e); return e; }
         if (is_pointer(k) && is_pointer(to)) {
@@ -400,7 +405,12 @@ struct Infer : Solver {
         a[t[x].first + n] = s.type;
         return x;
     }
-    LX bool tuple_like(u32 node) const { for (u32 c = kids(node); c != NONE; c = tree.next[c]) if (kind(c) == N_FIELD) { const u32 y = field_type(c); return y != NONE && at(f->word_before(y)) != ':'; } return false; }
+    LX bool tuple_like(u32 node) const { for (u32 c = kids(node); c != NONE; c = tree.next[c]) if (kind(c) == N_FIELD) { const u32 y = field_type(c); return y != NONE && at(f->word_before(y)) != ':'; } return empty_tuple(node); }
+    LX bool empty_tuple(u32 node) const { // struct A();
+        u32 i = f->to(node) - 1;
+        if (at(i) == ';') i--;
+        return at(i) == ')' && f->w[i].partner == i - 1 && Parser::path_name(at(i - 2)) && (kind(node) != N_VARIANT || f->variant_name(node) == i - 2);
+    }
     // Conditions of a function, and of the impl or trait around it
     LX_NOINLINE void conditions_of(u32 fact, u32 params) {
         for (u32 k = fact; k != NONE; k = w.facts[k].parent) {
@@ -741,7 +751,7 @@ struct Infer : Solver {
         const u32 k = kind(g.node);
         if (is_pattern(k)) { pattern(g, k); return; }
         switch (k) {
-        case E_LITERAL: leave(g, literal(g)); return;
+        case E_LITERAL: leave(g, literal(f->from(g.node), g.how == NOTHING ? NONE : known(g.expect))); return;
         case E_PATH: { const u32 x = value(g.node); leave(g, x); return; }
         case E_PAREN: one(g); return;
         case E_TUPLE: case E_ARRAY: case E_REPEAT: list(g, k); return;
@@ -768,7 +778,7 @@ struct Infer : Solver {
         case E_CLOSURE: closure(g); return;
         case E_GEN: async_block(g); return;
         case E_AWAIT: awaited(g); return;
-        case E_BUILTIN: formatted(g); return;
+        case E_BUILTIN: case E_MACRO: formatted(g); return;
         }
         ignore(g.node);
         if (g.expect != NONE) spoil(g.expect);
@@ -789,11 +799,24 @@ struct Infer : Solver {
             leave(g, 0);
         }
     }
+    // What a call of a macro that is built into rustc becomes, or 0
+    LX_NOINLINE u32 builtin_type(u32 j) {
+        u32 i = f->from(j);
+        if (kind(j) == E_BUILTIN) { while (i < f->to(j) && at(i) != '#') i++; i++; }
+        else { while (i < f->to(j) && at(i) != '!') i++; i--; while (i > f->from(j) && invisible(at(i))) i--; }
+        if (f->text(i, "format_args") || f->text(i, "const_format_args") || f->text(i, "format_args_nl")) return language(L_ARGUMENTS);
+        if (f->text(i, "stringify") || f->text(i, "concat") || f->text(i, "env") || f->text(i, "include_str") || f->text(i, "file") || f->text(i, "module_path")) return make(TY_REF, 0, language(L_STR));
+        if (f->text(i, "cfg")) return language(L_BOOL);
+        if (f->text(i, "line") || f->text(i, "column")) return language(L_U32);
+        return 0;
+    }
     LX void formatted(Frame_& g) {
         switch (g.line) {
         case 0:
-            for (g.c = kids(g.node); g.c != NONE; NEXT(g.c)) if (is_expr(kind(g.c))) VISIT(g.c, NONE, NOTHING);
-            leave(g, 0);
+            g.x = builtin_type(g.node);
+            if (!g.x && kind(g.node) == E_MACRO) { ignore(g.node); if (g.expect != NONE) spoil(g.expect); g.ends = 1; }
+            else for (g.c = kids(g.node); g.c != NONE; NEXT(g.c)) if (is_expr(kind(g.c))) VISIT(g.c, NONE, NOTHING);
+            leave(g, g.x);
         }
     }
     LX_NOINLINE void one(Frame_& g) {
@@ -806,8 +829,28 @@ struct Infer : Solver {
     }
 
     // --- values ---
-    LX_NOINLINE u32 literal(const Frame_& g) {
-        const u32 i = f->from(g.node);
+    // How many bytes b"..", br".." and the like have
+    LX_NOINLINE u32 byte_length(const u8* p, const u8* end) const {
+        const bool raw = p[1] == 'r';
+        u32 marks = 0, n = 0;
+        p += raw ? 2 : 1;
+        while (*p == '#') { marks++; p++; }
+        p++; end -= marks + 1;
+        while (p < end) {
+            if (*p == '\r' && p + 1 < end && p[1] == '\n') { p++; continue; }
+            if (raw || *p != '\\') { p++; n++; continue; }
+            p++;
+            if (*p == '\n' || *p == '\r') { while (p < end && (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t')) p++; continue; }
+            p += *p == 'x' ? 3 : 1; n++;
+        }
+        return n;
+    }
+    LX bool is_literal(u32 i) const {
+        const u8* p = f->s + f->w[i].start;
+        return (*p >= '0' && *p <= '9') || *p == '\'' || *p == '"' || (*p == 'b' && (p[1] == '\'' || p[1] == '"'));
+    }
+    // The type of the literal at word i, where type e is expected, or NONE
+    LX_NOINLINE u32 literal(u32 i, u32 e) {
         const u8 *p = f->s + f->w[i].start, *end = f->s + f->w[i].end;
         if (f->text(i, "true") || f->text(i, "false")) return language(L_BOOL);
         const bool digits = *p >= '0' && *p <= '9';
@@ -815,6 +858,12 @@ struct Infer : Solver {
             if (*p == '\'') return language(L_CHAR);
             if (*p == 'b' && p[1] == '\'') return language(L_U8);
             if (*p == '"' || *p == 'r') return make(TY_REF, 0, language(L_STR));
+            if (*p == 'c') return make(TY_REF, 0, language(L_CSTR));
+            if (*p == 'b') {
+                const u32 x = term(TY_ARRAY, 0, 2), u = language(L_U8), n = make(TY_VALUE, byte_length(p, end));
+                a[t[x].first] = u; a[t[x].first + 1] = n;
+                return make(TY_REF, 0, x);
+            }
             return 0;
         }
         // The type after the number
@@ -832,7 +881,6 @@ struct Infer : Solver {
         }
         bool is_float = false;
         if (!hex) for (const u8* q = p; q < end; q++) is_float |= *q == '.' || ((*q | 32) == 'e');
-        const u32 e = g.how == NOTHING ? NONE : known(g.expect);
         if (e != NONE) {
             if (unknown(e)) return 0;
             const u32 x = flags_of(e), kind = number(e);
@@ -1217,6 +1265,7 @@ struct Infer : Solver {
             g.c = kids(g.node);
             g.x = written_type(tree.next[g.c]);
             VISIT(g.c, g.x, HINT);
+            if (has_vars(g.x)) { if (cast_count + 2 <= KEPT) keep(casts, cast_count, got(g.c)); keep(casts, cast_count, g.x); }
             leave(g, g.x);
         }
     }
@@ -1675,7 +1724,11 @@ struct Infer : Solver {
                 const u8* p = f->s + f->w[f->from(g.node)].start;
                 const bool text = *p == '"' || ((*p == 'b' || *p == 'r' || *p == 'c') && (p[1] == '"' || p[1] == '#' || (p[1] == 'r' && (p[2] == '"' || p[2] == '#'))));
                 const u32 x = text ? known(g.expect) : peel(g); // texts are references themselves
-                if (number(x) || open_var(x)) spoil(x);
+                if (number(x) || open_var(x)) {
+                    bool all = true; // `A..=9` has a constant in it
+                    for (u32 i = f->from(g.node); i < f->to(g.node); i++) if (is_literal(i)) equal(literal(i, NONE), x); else all &= at(i) == '-' || at(i) == '.' || at(i) == '=' || invisible(at(i));
+                    if (!all) spoil(x);
+                }
                 leave(g, x);
                 return;
             }
@@ -1701,7 +1754,7 @@ struct Infer : Solver {
         if (value == NONE) return false;
         start(world, room);
         environment(f->fact_of(j));
-        broken = over ? __LINE__ : 0; item = j; depth = 0; own_count = slot_count = 0;
+        broken = over ? __LINE__ : 0; item = j; depth = 0; own_count = slot_count = never_count = cast_count = 0;
         u32 p = f->place(j);
         from = NONE;
         const u32 x = read(p, NONE);
@@ -1791,10 +1844,27 @@ struct Infer : Solver {
                 more |= trail != n;
             }
         }
+        for (u32 k = 0; k < never_count; k++) if (open_var(nevers[k])) equal(nevers[k], make(TY_NEVER));
+        // Before f16 had From<f16> for f32, this was the only choice, and it stays like that.
+        for (u32 k = 0; k < goal_count; k++) {
+            const Goal& g = r->goals[k];
+            if (g.done || t[g.term].kind != TY_BOUND || t[g.term].value != w.lang[L_FROM] || !is(arg(g.term, 0), L_F32) || number(arg(g.term, 1)) != 2) continue;
+            equal(arg(g.term, 1), arg(g.term, 0));
+        }
         const u32 whole_ = language(L_I32), floating_ = language(L_F64);
         for (u32 v = 0; v < nv; v++) if (r->bind[v] == NONE && r->var_kind[v]) { r->bind[v] = r->var_kind[v] == 1 ? whole_ : floating_; if (trail < r->vars()) r->trail[trail++] = v; }
         from = NONE; steps = 0; cand_count = 0;
         if (run() == R_NO || over) { fail(__LINE__); return; }
+        if (cast_count) {
+            for (u32 k = 0; k + 1 < cast_count; k += 2) {
+                const u32 x = look(casts[k]), y = look(casts[k + 1]), from_ = t[x].kind, to = t[y].kind;
+                if (!is_pointer(from_) || !is_pointer(to) || !open_var(arg(y, 0))) continue;
+                const bool reads = from_ == TY_REF || from_ == TY_POINTER;
+                if (!reads || to == TY_POINTER) equal(arg(y, 0), arg(x, 0));
+            }
+            from = NONE; steps = 0; cand_count = 0;
+            if (broken || run() == R_NO || over) { fail(__LINE__); return; }
+        }
         for (u32 v = 0; v < nv; v++) if (r->bind[v] == NONE) r->bind[v] = 0;
     }
 };
