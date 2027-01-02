@@ -389,7 +389,7 @@ static void infer_types(const LocalFacts& facts, const World& world, const Asked
     room.place(memory.data(), SMALL_ROOM); // as on the GPU, so that both find the same
     Overlaps q;
     q.f = &r; q.m = &x.m; q.first_impl = o.impl_count; q.impl_count = impl_count; q.member_count = (u32)members.size();
-    for (u32 j = 0; j < q.jobs(); j++) { q.job(world, &room, j); if (q.code) { const Checked y = {q.node, q.code, 0, {}, 0, 0}; o.keep(o.found_to, &y, 1); } }
+    for (u32 j = 0; j < q.jobs(); j++) { q.job(world, &room, j); if (q.code) { const Checked y = {q.node, q.code, q.word, {}, 0, 0}; o.keep(o.found_to, &y, 1); } }
     std::vector<u32> jobs;
     for (u32 j = 0; j < nodes; j++) if (r.body_of(x.tree, j) != NONE) jobs.push_back(j);
     check_bodies(x, r, world, jobs.data(), (u32)jobs.size(), o.keep, o.typed_to, o.keep_parts, o.typed_parts_to);

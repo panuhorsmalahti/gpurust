@@ -941,7 +941,7 @@ impl Compare {
         let Some(mut r) = resolved else { println!("left to rustc"); return 1 };
         let errors = |r: &Resolved| {
             let mut all: Vec<(u32, u32, usize, usize)> = r.found.iter().map(|e| {
-                let byte = world.words[parsed.2.nodes[e.node as usize].start as usize + from].start;
+                let byte = world.words[if e.flags != 0 { e.node as usize } else { parsed.2.nodes[e.node as usize].start as usize + from }].start;
                 let (file, start) = world.text.starts.iter().enumerate().take_while(|s| *s.1 <= byte).last().unwrap();
                 (e.node, e.part, file, world.text.bytes[*start as usize..byte as usize].iter().filter(|b| **b == b'\n').count() + 1)
             }).collect();

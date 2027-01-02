@@ -461,7 +461,7 @@ extern "C" __global__ void c_overlaps(const Input* in, const Meaning* known, con
                                       u32 impl_count, u32 member_count, u32 end, u32* rooms, u32 workers) {
     const u32 me = self();
     if (me >= workers) return;
-    const Flatten r = flatten(*in, known, *b, *x, *s);
+    Flatten r = flatten(*in, known, *b, *x, *s);
     Room room;
     room.place(rooms + me * Room::words(SMALL_ROOM), SMALL_ROOM);
     Overlaps c;
@@ -470,6 +470,6 @@ extern "C" __global__ void c_overlaps(const Input* in, const Meaning* known, con
         const u32 j = atomicAdd(&state[1], 1);
         if (j >= end) return;
         c.job(s->world, &room, j);
-        if (c.code) { const u32 at = atomicAdd(state, 1); if (at < room_out) out[at] = {c.node, c.code, 0, {}, 0, 0}; }
+        if (c.code) { const u32 at = atomicAdd(state, 1); if (at < room_out) out[at] = {c.node, c.code, c.word, {}, 0, 0}; }
     }
 }

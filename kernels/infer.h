@@ -52,6 +52,17 @@ struct Flatten : LocalFacts {
         }
         return NONE;
     }
+    // Whether an import that stands for nothing has this name. It already has an error.
+    LX bool failed_import(u32 m, u32 i, u32 except = NONE) const {
+        for (;;) {
+            for (u32 e = t.head[bucket(m, hash(i), t.buckets)]; e != NONE; e = t.next[e]) {
+                const Entry& x = t.entries[e];
+                if (e != except && x.name == hash(i) && x.module == m && (x.kind == E_IMPORT || x.kind == E_MODULE_ITSELF) && known[e].res[0] == NONE && known[e].res[1] == NONE && known[e].res[2] == NONE) return true;
+            }
+            if (t.scopes[m].normal == m || t.scopes[m].parent == NONE) return false;
+            m = t.scopes[m].parent;
+        }
+    }
     LX u32 outer_of(u32 j) const { return kind(j) == N_ITEM ? outer(j) : NONE; }
     // Whether node j is a member of a trait or an impl without one
     LX_NOINLINE bool is_member(u32 j) const {

@@ -293,7 +293,7 @@ struct Checks : Flatten {
         while (invisible(at(i))) i++;
         if (at(i) == '<') return;
         names(i, p, count, start, too_long);
-        if (!count || too_long) return;
+        if (!count || too_long || failed_import(around.scope_at(p[0]), p[0])) return;
         const bool value = k == E_PATH || k == P_PATH || k == P_TUPLE_STRUCT;
         const u32 space = value ? S_VALUE : S_TYPE, other = value ? S_TYPE : S_VALUE;
         const u32 nothing = k == N_BOUND ? 405 : k == E_STRUCT || k == P_STRUCT ? 422 : k == P_PATH || k == P_TUPLE_STRUCT ? 531 : 425;
@@ -343,8 +343,9 @@ struct Checks : Flatten {
 // Two impls that could be for the same type: of one trait, or without a trait and with functions of the same name.
 // The solver says when they cannot, so what it does not know is not an error.
 struct Overlaps : Solver {
-    const Flatten* f; const Members* m; u32 first_impl, impl_count, member_count;
+    Flatten* f; const Members* m; u32 first_impl, impl_count, member_count;
     u32 code, node; // what was found. code: or 0
+    bool word; // whether node is a word
 
     // The attributes of an item have this word in them.
     LX bool marked(u32 item, const char* name) const {
@@ -404,11 +405,41 @@ struct Overlaps : Solver {
         for (u32 i = 0; i < 2; i++) require(w.facts[f->fact_of(impl_of(*z[i]))], p[i], NONE, false);
         return possible();
     }
-    LX u32 jobs() const { return impl_count - first_impl + member_count; }
+    LX u32 jobs() const { return impl_count - first_impl + member_count + f->t.count; }
     LX_NOINLINE void job(const World& world, Room* room, u32 j) {
-        code = 0;
+        code = 0; word = false;
         w = world; r = room;
-        if (j < impl_count - first_impl) trait_impl(first_impl + j); else member(j - (impl_count - first_impl));
+        if (j < impl_count - first_impl) { trait_impl(first_impl + j); return; }
+        j -= impl_count - first_impl;
+        if (j < member_count) member(j); else import(j - member_count);
+    }
+    // An import that stands for nothing in any space
+    LX_NOINLINE void import(u32 e) {
+        const Entry& x = f->t.entries[e];
+        const Meaning& y = f->known[e];
+        if (!(x.kind == E_IMPORT || x.kind == E_MODULE_ITSELF || x.kind == E_GLOB) || x.a == NONE || y.res[0] != NONE || y.res[1] != NONE || y.res[2] != NONE) return;
+        code = 432; node = x.a; word = true;
+        // Its path, backwards, also in a::{b, c}
+        u32 path[32], count = 0;
+        for (u32 k = x.a; count < 32;) {
+            path[count++] = k;
+            while (k && invisible(f->at(k - 1))) k--;
+            if (k >= 3 && f->path_sep(k - 2)) { if (!Parser::path_name(f->at(k - 3))) break; k -= 3; continue; }
+            u32 b = k - 1;
+            while (b && (f->at(b) == ',' || f->at(b) == '*' || f->at(b) == ':' || f->at(b) == K_AS || Parser::path_name(f->at(b)) || f->at(b) == K_UNDERSCORE || f->at(b) == '}' || invisible(f->at(b)))) b = f->at(b) == '}' && f->w[b].partner != NONE && f->w[b].partner ? f->w[b].partner - 1 : b - 1;
+            if (f->at(b) != '{' || b < 3 || !f->path_sep(b - 2) || !Parser::path_name(f->at(b - 3))) break;
+            k = b - 3;
+        }
+        if (count == 32) return;
+        u32 place = NONE;
+        for (u32 n = 1; n <= count; n++) {
+            const Meaning z = f->follow(path + count - n, n, x.module, x.b, PUBLIC, n == count, S_TYPE, e);
+            if (n < count && z.res[S_TYPE] != NONE) { place = f->module(z.res[S_TYPE]); if (place == NONE) return; continue; }
+            const u32 i = path[count - n];
+            if (n == 1 && f->failed_import(x.module, i, e)) { code = 0; return; }
+            for (u32 space = 0; space < SPACES && place != NONE; space++) if ((n == count || space == S_TYPE) && f->direct(place, f->hash(i), space, NONE).res != NONE) { code = 603; node = i; }
+            return;
+        }
     }
     LX_NOINLINE void trait_impl(u32 i) {
         const Impl x = w.impls[i];

@@ -524,7 +524,7 @@ impl GpuNames {
                     g.run("c_outer", nodes, &[input, known, b, t, si, outer])?;
                     let (item_head, item_next) = list(outer, nodes, nodes, key)?;
                     g.run("c_check", nodes, &[input, known, b, t, si, oi, errors, error_list, ERRORS as u64, item_head, item_next])?;
-                    let jobs_of = impls - f.impls.len() + members;
+                    let jobs_of = impls - f.impls.len() + members + all;
                     g.with_memory(CHECKERS * check_room(2), |rooms| {
                         for from in (0..jobs_of).step_by(8192) {
                             g.upload(errors + 4, &[from as u32])?;

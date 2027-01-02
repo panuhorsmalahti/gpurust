@@ -50,3 +50,4 @@ rejects() { # name, file, edition
 rejects names_errors tests/names/errors.rs 2021
 rejects names_twice tests/names/twice.rs 2021
 rejects names_unknown tests/names/unknown.rs 2021
+rejects names_imports tests/names/imports.rs 2021
