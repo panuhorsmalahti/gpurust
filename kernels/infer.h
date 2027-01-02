@@ -205,7 +205,7 @@ struct Infer : Solver {
     LX_NOINLINE u32 deref(u32 x) {
         x = known(x);
         const u32 k = t[x].kind;
-        if (k == TY_REF || k == TY_REF_MUT) return look(arg(x, 0));
+        if (k == TY_REF || k == TY_REF_MUT) return known(arg(x, 0));
         if (k == TY_NONE || k == TY_VAR || k == TY_OPAQUE) return number(x) ? NONE : 0;
         if (k != TY_THING && k != TY_PARAM && k != TY_RIGID) return NONE;
         if (k == TY_THING && !(w.fact(t[x].value).flags & W_ADT)) return NONE;
@@ -219,6 +219,7 @@ struct Infer : Solver {
     u32 nevers[KEPT], casts[KEPT], never_count, cast_count;
     LX void keep(u32* list, u32& n, u32 x) { if (n < KEPT) list[n++] = x; else spoil(x); }
     LX_NOINLINE u32 coerce(u32 x, u32 e) {
+        if (waiting() && ((is_pointer(kind_of(x)) && has_vars(x)) || (is_pointer(kind_of(e)) && has_vars(e)))) solve(); // what &_ is decides how it is converted
         x = look(x); e = known(e);
         const u32 k = t[x].kind, to = t[e].kind;
         if (k == TY_NONE || to == TY_NONE) { spoil(x); spoil(e); return e; }
@@ -284,7 +285,10 @@ struct Infer : Solver {
         const u32 m = look(g.merged);
         if (unknown(x) || unknown(m)) { spoil(x); spoil(m); g.merged = 0; return; }
         if (try_unify(x, m)) return;
-        if (is_ref(x) && is_ref(m)) { coerce(x, m); return; }
+        if (is_ref(x) && is_ref(m)) {
+            if (kind_of(arg(m, 0)) == TY_ARRAY && kind_of(arg(x, 0)) == TY_SLICE) { coerce(m, x); g.merged = x; } else coerce(x, m);
+            return;
+        }
         // Two closures, or one and a function, become a pointer to a function.
         const u32 xk = t[x].kind, mk = t[m].kind, n = t[m].count;
         if ((xk == TY_CLOSURE && (mk == TY_CLOSURE || mk == TY_ITEM)) || (xk == TY_ITEM && mk == TY_CLOSURE)) {

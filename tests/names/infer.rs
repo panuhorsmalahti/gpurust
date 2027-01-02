@@ -572,3 +572,17 @@ mod fronts {
     fn param<T: Sized2, U: Add<Output = T>>(a: U, b: U) -> T::Size { let x = <U as Add>::Output::own() + T::Size::U64; let y = T::Size::new(9); let z = y; let _ = a + b; y }
     fn owned<C: ToOwned<Owned: Default>>() -> Cow<'static, C> { let o = C::Owned::default(); Cow::Owned(o) }
 }
+// Conversions of what is only known after solving
+mod solved_first {
+    use std::{io::{self, BufRead}, mem::ManuallyDrop, ops::Deref};
+    struct NoDrop<T: ?Sized>(ManuallyDrop<T>);
+    impl<T: ?Sized> Deref for NoDrop<T> { type Target = T; fn deref(&self) -> &Self::Target { &self.0 } }
+    fn fill<R: BufRead>(mut r: R, drain: bool) -> io::Result<usize> { let input = if drain { &[] } else { r.fill_buf()? }; Ok(input.len()) }
+    struct Id(u32); impl Id { fn as_usize(&self) -> usize { self.0 as usize } }
+    struct Pattern<'a>(&'a [u8]);
+    struct Patterns { by_id: Vec<Vec<u8>> }
+    impl Patterns { unsafe fn at(&self, id: Id) -> Pattern<'_> { Pattern(self.by_id.get_unchecked(id.as_usize())) } }
+    trait Core { type Item; type Results: AsRef<[Self::Item]> + Default; }
+    struct Block<R: Core<Item = u32>> { results: R::Results, index: usize }
+    impl<R: Core<Item = u32>> Block<R> { fn next(&mut self) -> u32 { let value = self.results.as_ref()[self.index]; self.index += 1; value } fn two(&self) -> u64 { let r = self.results.as_ref(); let x = u64::from(r[0]); x } }
+}
