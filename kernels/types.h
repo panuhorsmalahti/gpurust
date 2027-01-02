@@ -867,8 +867,10 @@ struct Types : Bodies {
 
     // Whether an expression can be T::Name::value, where T::Name is needed as a type
     LX static bool has_front(const Answer& a) { return ((a.kind == A_PARAM || a.kind == A_SELF) && a.rest == 2) || (a.kind == A_THING && a.rest == 1); }
+    // Self::Name { .. }, where Self::Name can be an associated type
+    LX static bool has_struct(u32 k, const Answer& a) { return (k == E_STRUCT || k == P_STRUCT) && (a.kind == A_SELF || a.kind == A_PARAM) && a.rest == 1; }
     // Also the types in bodies, see infer.h
-    LX static bool has_signature(u32 k, const Answer& a) { return (k == E_PATH && has_front(a)) || k == N_ITEM || k == N_FIELD || k == N_BOUND || (k >= Y_SLICE && k <= Y_VARIADIC); }
+    LX static bool has_signature(u32 k, const Answer& a) { return (k == E_PATH && has_front(a)) || has_struct(k, a) || k == N_ITEM || k == N_FIELD || k == N_BOUND || (k >= Y_SLICE && k <= Y_VARIADIC); }
     // extra: the first of its other terms
     LX static u32 signature(u32 k, u32 main, u32 extra) { return k == N_BOUND ? extra : main; }
     // The terms of node j: its main one, and as many others as it needs
@@ -932,6 +934,7 @@ struct Types : Bodies {
         // Constants
         case E_LITERAL: literal(j); return;
         case E_UNARY: if (at(from(j)) == '-' && j > first(j)) { main(TY_MINUS, 0, term(j - 1)); return; } break;
+        case E_STRUCT: case P_STRUCT: if (has_struct(kind(j), answers[j])) path(j); else main(TY_CONST); return;
         case E_PATH: {
             const Answer a = answers[j];
             if (has_front(a) && !used_in_type(j)) { if (a.kind != A_THING || kind_of(a.value) == INFO_ASSOCIATED) path(j, 1); else main(TY_NONE); return; }

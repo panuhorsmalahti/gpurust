@@ -630,3 +630,28 @@ mod tails {
     impl<T, P> Punct<T, P> { pub fn iter(&self) -> Iter<T> { Iter { inner: Box::new(NoDrop::new(PrivateIter { inner: self.inner.iter(), last: self.last.as_ref().map(Box::as_ref).into_iter() })) } } }
     pub fn red<I: Iterator>(i: I, op: impl Fn(I::Item, I::Item) -> I::Item) -> Option<I::Item> { fn opt<T>(op: impl Fn(T, T) -> T) -> impl Fn(Option<T>, T) -> Option<T> { move |a, b| match a { Some(a) => Some(op(a, b)), None => Some(b) } } i.fold(<_>::default(), opt(&op)) }
 }
+// Arguments of traits in paths, struct literals of associated types, casts to fn(_) -> _, and what is indexed before its elements are known
+mod written {
+    use std::sync::Arc; use std::collections::HashMap;
+    pub trait Parser: Sized { fn parse_from<I, T>(itr: I) -> Self where I: IntoIterator<Item = T>, T: Into<String> + Clone; fn try_from2<I, T>(itr: I) -> Result<Self, u8> where I: IntoIterator<Item = T>, T: Into<String> + Clone; }
+    impl<T: Parser> Parser for Box<T> { fn parse_from<I, It>(itr: I) -> Self where I: IntoIterator<Item = It>, It: Into<String> + Clone { Box::new(<T as Parser>::parse_from(itr)) } fn try_from2<I, It>(itr: I) -> Result<Self, u8> where I: IntoIterator<Item = It>, It: Into<String> + Clone { <T as Parser>::try_from2(itr).map(Self::new) } }
+    pub fn arcs(p: &[String], v: &Vec<String>) -> usize { let a = Arc::from(p[0].as_str()); let b = Arc::from(v.as_slice()); take(&a, &b) }
+    pub fn take(a: &Arc<str>, b: &Arc<[String]>) -> usize { a.len() + b.len() }
+    pub fn stack(t: &[(u8, Vec<u8>)]) -> u8 { let mut stack = Vec::new(); let mut cur = Vec::new(); loop { let last = match stack.last() { Some((d, _)) => *d, None => 0u8 }; if let Some(frame) = stack.pop() { let (open, mut b): (u8, Vec<u8>) = frame; b.push(open); cur = b; } else { return last } stack.push((last, cur)); cur = Vec::new(); } }
+    pub fn slices(bufs: &[&[u8]]) -> usize { let buf = bufs.iter().find(|b| !b.is_empty()).map_or(&[][..], |b| &**b); buf.len() }
+    pub fn field_i(i: usize) -> String { i.to_string() }
+    pub fn casts(fields: &[u8]) -> usize { let vars = (0..fields.len()).map(field_i as fn(_) -> _); vars.clone().zip(fields).count() }
+    pub fn ids(s: &[u8]) -> u32 { const SIZE: usize = 4; let bytes = s[..SIZE].try_into().unwrap(); u32::from_ne_bytes(bytes) }
+    pub fn contains(args: &[String], m: &HashMap<String, Vec<String>>) -> Vec<String> { let args = m.keys().filter(|k| !args.contains(k)).cloned().collect::<Vec<_>>(); m.values().flatten().filter(|n| !args.contains(n)).cloned().collect() }
+    pub trait Dist<T> { fn sample(&self) -> T; fn iter(self, n: u8) -> std::iter::Once<T> where Self: Sized { std::iter::once(self.sample()) } }
+    pub struct Uniform; impl Dist<char> for Uniform { fn sample(&self) -> char { 'a' } } impl Dist<u8> for Uniform { fn sample(&self) -> u8 { 1 } } impl<'a, T, D: Dist<T> + ?Sized> Dist<T> for &'a D { fn sample(&self) -> T { (**self).sample() } }
+    impl Uniform { pub fn text(&self, s: &mut String) { s.extend(Dist::<char>::iter(self, 3).take(2)) } }
+    pub struct Reader<T> { core: T, buffer: Vec<u8> } pub trait Open { type Reader; fn open(self) -> Self::Reader; } impl Open for u8 { type Reader = Reader<u8>; fn open(self) -> Self::Reader { let buffer = Default::default(); Self::Reader { core: self, buffer } } }
+    pub fn ends<T>(me: &[T]) -> *const T { let begin = me.as_ptr(); let end = if size_of::<T>() == 0 { begin.cast::<u8>().wrapping_add(me.len()).cast() } else { begin.wrapping_add(me.len()) }; end }
+    pub trait Pq: Sized { const N: u8; fn a() -> Self; fn b<I>(itr: I) -> Self; fn c<I>(self, itr: I) -> u8; }
+    pub trait Qp<A, B = A> { fn one<I>(x: A, y: B, i: I) -> I; fn two(&self) -> (A, B); type Out; }
+    impl Qp<u8> for char { fn one<I>(x: u8, y: u8, i: I) -> I { i } fn two(&self) -> (u8, u8) { (1, 2) } type Out = u8; } impl Qp<u16, u32> for char { fn one<I>(x: u16, y: u32, i: I) -> I { i } fn two(&self) -> (u16, u32) { (1, 2) } type Out = char; }
+    pub fn paths<T: Pq>(t: T, u: T) -> char { let a = <T as Pq>::a(); let b = <T as Pq>::b(3u8); let c = <T as Pq>::b::<u16>(3); let d = <T as Pq>::c(t, 1i8); let e = Pq::c::<u32>(u, 1); let n = <T as Pq>::N + 1;
+        let f = <char as Qp<u8>>::one(1, 2, 3i8); let g = <char as Qp<_, u32>>::one(1, 2, 'a'); let h = Qp::<u16, _>::two(&'a'); let i = <char as Qp<u16, u32>>::two(&g); let j = <char as Qp<u8>>::one::<char>(1, 2, 'a'); g }
+    pub trait Make { type Made; type Kept; fn make(self) -> Self::Made; } pub struct Two<A, B> { a: A, b: B } impl<X: Clone> Make for Vec<X> { type Made = Two<Self, u8>; type Kept = (); fn make(self) -> Self::Made { let Self::Made { a, b: _ } = Self::Made { a: self.clone(), b: 1 }; Self::Made { b: 2, a } } }
+}

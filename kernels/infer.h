@@ -182,6 +182,8 @@ struct Infer : Solver {
         unsure = before; from = NONE;
         if (over) { fail(__LINE__); return 0; }
         if (x == R_NO) { undo(s); return NONE; }
+        // What [_; 0][..] gives is known before the type of its elements is.
+        if (x == R_MAYBE && sure && t[look(v)].kind != TY_VAR) return look(v);
         if (x == R_MAYBE || !sure) { undo(s); return 0; }
         goal_count = first;
         return look(v);
@@ -320,7 +322,29 @@ struct Infer : Solver {
         return x;
     }
     // The parameters of a thing with this fact, as in `f::<A, B>` at node j
+    // The same for a function or constant of a trait: <Self as Trait<A>>::name::<B>, or Trait::<A>::name::<B>
+    LX_NOINLINE u32 trait_parameters(u32 j, const Fact& x) {
+        const u32 before = w.facts[x.parent].params, s = fresh_slice(x.params);
+        u32 p[32], count = 0, start = 0, as = NONE, i = f->from(j), own = before, of_trait = 1;
+        bool too_long = false, good = true, self = false;
+        while (invisible(at(i))) i++;
+        const bool typed = at(i) == '<';
+        f->names(typed ? f->skip_angles(i, as) + 2 : i, p, count, start, too_long);
+        if (!count || too_long) good = false;
+        for (u32 c = kids(j); good && c != NONE; c = tree.next[c]) {
+            const u32 k = kind(c);
+            if (k == N_LIFETIME) continue;
+            if (!is_type(k) && !is_expr(k) && k != N_BLOCK) { good = false; break; }
+            u32& to = f->from(c) > p[count - 1] ? own : of_trait;
+            const u32 y = is_type(k) ? written_type(c) : length(c);
+            if (typed && !self) { a[s] = y; self = true; continue; }
+            if (to >= (&to == &own ? x.params : before)) good = false; else a[s + to++] = y;
+        }
+        if (!good) for (u32 k = 0; k < x.params; k++) a[s + k] = 0;
+        return s;
+    }
     LX_NOINLINE u32 parameters(u32 j, const Fact& x) {
+        if (j != NONE && x.parent != NONE && w.facts[x.parent].flags & W_TRAIT && kind(j) == E_PATH) return trait_parameters(j, x);
         u32 written[32], n = 0;
         bool good = true;
         if (j != NONE) for (u32 c = kids(j); c != NONE; c = tree.next[c]) {
@@ -455,10 +479,11 @@ struct Infer : Solver {
         if ((thing - foreign) & 1 || node == NONE) { const Shape s = shape(j, thing & ~0u); return s.type ? constructor(s, tuple_like(s.node)) : 0; }
         const u32 k = f->item_kind(node);
         was_const = k == I_CONST;
-        if (k == I_CONST || k == I_STATIC) return f->outer(node) == NONE ? read_at(f->place(node), NONE) : 0;
-        if (k != I_FN) return 0;
+        if (f->outer(node) == NONE && (k == I_CONST || k == I_STATIC)) return read_at(f->place(node), NONE);
+        if ((k != I_FN && k != I_CONST) || w.fact_at[word] == NONE) return 0;
         const u32 fact = w.fact_at[word], args = parameters(j, w.facts[fact]), x = read_at(f->place(node), args);
         conditions_of(fact, args);
+        if (was_const) return x;
         if (t[x].kind != TY_FN) return 0;
         t[x].kind = TY_ITEM; t[x].value = own_count++;
         return x;
@@ -698,6 +723,7 @@ struct Infer : Solver {
     LX Shape shape_at(u32 j) {
         const Answer& p = f->answers[j];
         if (p.kind == A_SELF && !p.rest) return shape_of(self_type(p.value));
+        if (p.rest == 1 && Types::has_struct(kind(j), p)) { const u32 x = front(j); if (x) return shape_of(known(x)); } // Self::Name { .. }
         if (p.rest == 1) { const Path q = path_of(j); return q.count && q.type ? variant_of(q.type, q.name) : Shape{0, NONE, NONE}; }
         return p.kind == A_THING && !p.rest ? shape(j, p.value) : Shape{0, NONE, NONE};
     }
@@ -1914,6 +1940,7 @@ struct Infer : Solver {
         if (cast_count) {
             for (u32 k = 0; k + 1 < cast_count; k += 2) {
                 const u32 x = look(casts[k]), y = look(casts[k + 1]), from_ = t[x].kind, to = t[y].kind;
+                if ((from_ == TY_ITEM || from_ == TY_CLOSURE) && to == TY_FN) { coerce(x, y); continue; } // f as fn(_) -> _
                 if (!is_pointer(from_) || !is_pointer(to) || !open_var(arg(y, 0))) continue;
                 const bool reads = from_ == TY_REF || from_ == TY_POINTER;
                 if (!reads || to == TY_POINTER) equal(arg(y, 0), arg(x, 0));
