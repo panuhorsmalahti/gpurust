@@ -414,8 +414,9 @@ extern "C" __global__ void i_trait_group(const TraitName* m, u32 n, u32 buckets,
 struct Work { u32 end, size, cycles, workers, out_room, parts_room, stride, pad; }; // cycles: after this much time a body is left to the CPU
 extern "C" __global__ void i_check(const Input* in, const Meaning* known, const BodiesInput* b, const TypesInput* x, const SolveInput* s, const InferInput* o, const Work* k, const u32* jobs,
                                    u8* rooms, u32* state, Checked* out, Part* parts, u32* again) {
-    const u32 me = self();
-    if (me >= k->workers) return;
+    // The threads of a warp take turns when they do different things, so only one of each has work.
+    const u32 me = self() / 32;
+    if (self() % 32 || me >= k->workers) return;
     const Flatten r = flatten(*in, known, *b, *x, *s);
     rooms += (u64)me * k->stride;
     Infer& c = *(Infer*)rooms; // too large for the stack

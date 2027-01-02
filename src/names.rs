@@ -525,7 +525,7 @@ impl GpuNames {
                             g.upload(state, &[from as u32])?;
                             g.upload(wi, &[w])?;
                             let begin = std::time::Instant::now();
-                            g.run("i_check", w.workers as usize, &[input, known, b, t, si, oi, wi, jobs, rooms, state, out, to, left])?;
+                            g.run("i_check", 32 * w.workers as usize, &[input, known, b, t, si, oi, wi, jobs, rooms, state, out, to, left])?;
                             g.download::<u32>(state, 1)?;
                             if std::env::var_os("TIMES").is_some() { eprintln!("bodies {from}..{} of {count}: {:?}", w.end, begin.elapsed()) }
                         }

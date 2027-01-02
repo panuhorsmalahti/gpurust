@@ -356,6 +356,16 @@ struct Solver {
     LX bool impls(u32 b, u32 self) {
         const u32 trait = t[b].value;
         bool any = false;
+        if (t[self].kind == TY_VAR && r->var_kind[t[self].value]) { // a number of a type that is not known yet
+            static constexpr u32 whole_[] = {L_I8, L_I16, L_I32, L_I64, L_I128, L_ISIZE, L_U8, L_U16, L_U32, L_U64, L_U128, L_USIZE}, floats[] = {L_F16, L_F32, L_F64, L_F128};
+            const bool int_ = r->var_kind[t[self].value] == 1;
+            for (u32 k = 0; k < (int_ ? 13u : 5u); k++) {
+                const u32 l = k ? w.lang[int_ ? whole_[k - 1] : floats[k - 1]] : NONE, key = k ? impl_key(TY_THING, l, 0) : 0;
+                if (k && l == NONE) continue;
+                for (u32 i = w.head[impl_bucket(trait, key, w.buckets)]; i != NONE; i = w.next[i]) if (w.impls[i].trait == trait && w.impls[i].key == key && could_match(b, C_IMPL, i)) { candidate(C_IMPL, i); any = true; }
+            }
+            return any;
+        }
         if (t[self].kind == TY_VAR) {
             for (u32 i = w.trait_head[impl_bucket(trait, 0, w.buckets)]; i != NONE; i = w.trait_next[i]) if (w.impls[i].trait == trait && could_match(b, C_IMPL, i)) { candidate(C_IMPL, i); any = true; }
             return any;
