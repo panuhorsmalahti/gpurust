@@ -3,3 +3,5 @@
 /.cache
 __pycache__/
 /tests/cargo-project/target
+# Written by a UI test of rustc
+/{{build-base}}/
