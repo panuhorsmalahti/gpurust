@@ -14,7 +14,7 @@ enum {
 };
 enum FactFlags : u32 { W_INT = 1, W_FLOAT = 2, W_STR = 4, W_STRUCT = 8, W_ADT = 16, W_PHANTOM = 32, W_EXTERN_TYPE = 64, W_TRAIT = 128, W_AUTO = 256, W_TRAIT_ALIAS = 512, W_DERIVE = 1024 /* value: the trait */, W_OPAQUE = 2048, W_ASYNC = 4096,
     W_VARIANT = 8192 /* value: the enum */, W_VALUE = 16384 /* functions, constants and so on. value: their type */, W_UNION = 32768, W_CONST = 65536, W_ALIAS = 131072 /* value: what it is */, W_FUNDAMENTAL = 262144 /* Box and Pin, which count as what is in them, and traits such as Fn, for which a new impl is a breaking change */,
-    W_SPECIAL = 524288 /* traits that the language knows */ };
+    W_SPECIAL = 524288 /* traits that the language knows */, W_UNSAFE = 1048576 /* statics that need `unsafe` */, W_DEFAULT = 2097152 /* the trait Default */ };
 // Traits and others that the language knows, by their place in World::lang
 enum Lang : u32 { L_SIZED, L_META_SIZED, L_POINTEE_SIZED, L_COPY, L_CLONE, L_FN_ONCE, L_FN_MUT, L_FN, L_OUTPUT, L_TUPLE, L_POINTEE, L_METADATA, L_DISCRIMINANT_KIND, L_DISCRIMINANT, L_DESTRUCT,
     L_UNSIZE, L_FN_PTR, L_FUTURE, L_FUTURE_OUTPUT, L_USIZE, L_U8,
@@ -470,6 +470,8 @@ struct Solver {
     // around: how many of the parameters are of the trait or impl around it, which has conditions of its own about them
     LX void require(const Fact& f, u32 params, u32 header, bool derived, u32 around = 0) {
         u64 may_not = 0, no_meta = 0;
+        // #[derive(Default)] asks nothing of the parameters of an enum
+        const bool default_enum = derived && w.fact(t[header].value).flags & W_DEFAULT && !(f.flags & (W_STRUCT | W_UNION));
         for (u32 k = 0; k < f.cond_count; k++) {
             u32 at = w.lists[f.conds + k];
             const Part p = w.parts[at++], bound = w.parts[at], s = w.parts[at + 1];
@@ -483,7 +485,7 @@ struct Solver {
             if (k < 32 && f.consts >> k & 1) continue;
             const u32 type = a[params + k];
             if (!(k < 64 && no_meta >> k & 1)) { const u32 s = term(TY_BOUND, w.lang[k < 64 && may_not >> k & 1 ? L_META_SIZED : L_SIZED], 1); a[t[s].first] = type; goal(s, NONE); }
-            if (derived) need(header, type, true);
+            if (derived && !default_enum) need(header, type, true);
         }
     }
     LX bool commit(u32 gi, const Cand& c) {

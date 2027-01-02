@@ -374,18 +374,7 @@ struct Overlaps : Solver {
     u32 code, node; // what was found. code: or 0
     bool word; // whether node is a word
 
-    // The attributes of an item have this word in them.
-    LX bool marked(u32 item, const char* name) const {
-        for (u32 i = f->around.items[item].start; i > 2;) {
-            const u32 c = f->at(i - 1);
-            if (c == W_DOC || c == G_ITEM) { i--; continue; }
-            const u32 open = c == ']' ? f->w[i - 1].partner : NONE;
-            if (open == NONE || !open || f->at(open - 1) != '#') return false;
-            for (u32 k = open + 1; k < i - 1; k++) if (f->text(k, name)) return true;
-            i = open - 1;
-        }
-        return false;
-    }
+    LX bool marked(u32 item, const char* name) const { return f->marked(item, name); }
     // With specialization some impls can overlap.
     LX static bool has_feature(const Flatten& f) {
         for (u32 k = f.shift; k + 2 < f.n; k++) {

@@ -657,3 +657,7 @@ mod written {
 }
 macro_rules! from_to { ($a:literal, $b:expr) => { { let mut v = Vec::new(); for i in $a .. $b { v.push(i); } let w = ..$b; let x = $a..; v.len() } }; }
 fn ranges_in_macros() { let a = from_to!(3, 5); let b = from_to!(-3, 2 + 2); }
+#[derive(Default)]
+enum Maybe<T> { #[default] Nothing, Something(T) }
+struct NoDefault;
+fn default_of_enums() { let a = Maybe::<NoDefault>::default(); let b: Maybe<NoDefault> = Default::default(); }

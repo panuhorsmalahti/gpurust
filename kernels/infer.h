@@ -63,6 +63,18 @@ struct Flatten : LocalFacts {
             m = t.scopes[m].parent;
         }
     }
+    // The attributes of an item have this word in them.
+    LX bool marked(u32 item, const char* name) const {
+        for (u32 i = around.items[item].start; i > 2;) {
+            const u32 c = at(i - 1);
+            if (c == W_DOC || c == G_ITEM) { i--; continue; }
+            const u32 open = c == ']' ? w[i - 1].partner : NONE;
+            if (open == NONE || !open || at(open - 1) != '#') return false;
+            for (u32 k = open + 1; k < i - 1; k++) if (text(k, name)) return true;
+            i = open - 1;
+        }
+        return false;
+    }
     // Whether the crate starts with #![feature(..)]. Then other rules can count than those known here.
     LX_NOINLINE bool uses_features() const {
         for (u32 k = shift; k + 2 < n; k++) {
@@ -122,6 +134,7 @@ struct Infer : Solver {
     enum { CHOICES = 64, STEPS = 24 };
     Members m;
     Choice choices[CHOICES]; u32 choice_count;
+    bool private_choice; // whether there are others of this crate that are private
     bool hidden_choice; // whether there are others that are unstable or private
     bool was_const; // whether the last value() is a constant
     u32 own_count;  // how many types of their own functions have got
@@ -137,6 +150,7 @@ struct Infer : Solver {
     u32 *type_of, *seen;  // for each node: its type, and the one seen before it
     u32* type_of_word;    // for the names of variables
     u32 last_seen, depth, item, result;
+    bool unsafe_body;     // whether all of it can do what needs `unsafe`
     bool lacked;          // whether a limit was met
     u32 broken;           // where something did not fit, so that nothing is known, or 0
     Frame_ frames[DEEP_NODES];
@@ -552,8 +566,8 @@ struct Infer : Solver {
     LX bool has_fields(const Shape& s) const { return s.node != NONE || s.fact != NONE; }
     // A function from its fields to it, or the type alone if it has none
     // Functions have types of their own. TAKES_MORE: after its parameters, as in C
-    enum : u32 { TAKES_MORE = 1u << 31 };
-    LX void own_type(u32 x) { const u32 more = t[x].value & 2 ? (u32)TAKES_MORE : 0; t[x].kind = TY_ITEM; t[x].value = own_count++ | more; }
+    enum : u32 { TAKES_MORE = 1u << 31, NEEDS_UNSAFE = 1u << 30 };
+    LX void own_type(u32 x) { const u32 more = (t[x].value & F_VARIADIC ? (u32)TAKES_MORE : 0) | (t[x].value & F_UNSAFE ? (u32)NEEDS_UNSAFE : 0); t[x].kind = TY_ITEM; t[x].value = own_count++ | more; }
     LX_NOINLINE u32 constructor(const Shape& s, bool call) {
         if (!s.type) return 0;
         if (!call) return s.type;
@@ -718,7 +732,7 @@ struct Infer : Solver {
     LX_NOINLINE void find_members(u32 i, u32 name, const u32* steps, u32 n, bool method, u32 trait) {
         const u64 h = f->hash(name);
         choice_count = 0;
-        hidden_choice = false;
+        hidden_choice = private_choice = false;
         for (u32 k = m.head[bucket(0, h, m.buckets)]; k != NONE; k = m.next[k]) {
             const Member& x = m.list[k];
             if (x.flags & M_HIDDEN) {
@@ -729,6 +743,7 @@ struct Infer : Solver {
             }
             if (x.name != h || (method && !(x.flags & M_METHOD)) || (trait != NONE && x.of != trait)) continue;
             if (x.of == NONE) {
+                if (!visible_member(x.thing, i)) { for (u32 s = 0; s < n; s++) private_choice |= key_of(steps[s]) == x.key; continue; }
                 for (u32 s = 0; s < n; s++) if (key_of(steps[s]) == x.key) { choice(k, NONE, true); break; }
                 continue;
             }
@@ -827,7 +842,7 @@ struct Infer : Solver {
         if (q.trait == NONE && unknown(x)) return 0;
         find_members(f->from(j), q.name, &x, 1, false, q.trait);
         u32 type = x, c = q.trait != NONE ? choice_count == 1 ? 0 : NONE : choose(&x, 1, false, type);
-        if (c == NONE && q.trait == NONE && !hidden_choice && sure(x) && !open_var(x)) wrong_name(599, q.name);
+        if (c == NONE && q.trait == NONE && !hidden_choice && sure(x) && !open_var(x)) wrong_name(private_choice ? 624 : 599, q.name);
         if (c == NONE || c == CHOICES) return 0;
         return member_type(choices[c], type, false, j, q.name, f->to(j));
     }
@@ -858,7 +873,7 @@ struct Infer : Solver {
         if (k == NONE && !cut && !hidden_choice) {
             bool all = true;
             for (u32 s = 0; s < n; s++) all &= sure(steps_[s]);
-            if (all) wrong_name(599, name);
+            if (all) wrong_name(private_choice ? 624 : 599, name);
         }
         if (k == NONE || k == CHOICES) return 0;
         const u32 z = member_type(choices[k], type, true, j, name, open);
@@ -935,7 +950,7 @@ struct Infer : Solver {
         if (g.how == TAKES) { takes(g, k); return; }
         switch (k) {
         case E_LITERAL: leave(g, literal(f->from(g.node), g.how == NOTHING ? NONE : known(g.expect))); return;
-        case E_PATH: { const u32 x = value(g.node); leave(g, x); return; }
+        case E_PATH: { const u32 x = value(g.node); if (unsafe_static(g.node) && !raw_borrow(up_from(g.node))) needs_unsafe(g.node); leave(g, x); return; }
         case E_PAREN: case E_CONST_BLOCK: one(g); return;
         case E_TUPLE: case E_ARRAY: case E_REPEAT: list(g, k); return;
         case E_BINARY: binary(g); return;
@@ -1195,6 +1210,7 @@ struct Infer : Solver {
                 const u32 k = t[x].kind;
                 x = k == TY_POINTER || k == TY_POINTER_MUT ? look(arg(x, 0)) : deref(x);
                 if (x == NONE) x = 0;
+                if ((k == TY_POINTER || k == TY_POINTER_MUT) && !raw_borrow(up_from(g.node))) needs_unsafe(g.node);
                 if (x == 0 && sure(got(g.c)) && !open_var(got(g.c)) && deref(known(got(g.c))) == NONE) wrong(614, g.node);
                 if (!x) spoil(got(g.c));
                 leave(g, x);
@@ -1410,6 +1426,7 @@ struct Infer : Solver {
                 u32 n = has_self;
                 for (u32 c = kids(g.node); c != NONE; c = tree.next[c]) n += is_argument(g.node, c);
                 const u32 k = kind_of(got(g.c));
+                if (unsafe_call(g.x)) needs_unsafe(g.node);
                 if (n != t[g.x].count - 1 && !variadic(g.x, g.c)) {
                     if (has_self) wrong_name(61, name_after(g.c)); else wrong(k == TY_ITEM || k == TY_FN ? 61 : 57, g.c);
                     g.x = 0;
@@ -1517,6 +1534,20 @@ struct Infer : Solver {
         }
         wrong(pat ? 27 : 63, j);
     }
+    // Whether word j is where the thing at node `of` can be used, whose `pub` can be at word i
+    LX bool visible_at(u32 i, u32 of, u32 word) const {
+        while (at(i) == '#' || at(i) == W_DOC) i = at(i) == '#' ? after(i + 1) : i + 1;
+        if (at(i) == G_VIS) return true;
+        const bool pub = at(i) == K_PUB, in = pub && at(i + 1) == '(';
+        if (pub && !(in && (f->text(i + 2, "self") || f->text(i + 2, "super")) && at(i + 3) == ')')) return true;
+        u32 m_ = f->t.scopes[f->around.scope_at(f->from(of))].normal;
+        if (pub && f->text(i + 2, "super")) { const u32 up_ = f->t.scopes[m_].parent; if (up_ == NONE) return true; m_ = f->t.scopes[up_].normal; }
+        return f->inside(f->around.scope_at(word), m_);
+    }
+    LX bool visible_member(u32 thing, u32 word) const {
+        const u32 node = thing < w.foreign ? NONE : f->node_of_thing(thing);
+        return node == NONE || visible_at(f->around.items[f->which[node]].start, node, word);
+    }
     LX_NOINLINE bool visible_field(const Shape& s, u32 k, u64 name, u32 j) const {
         if (s.node == NONE) return true;
         for (u32 c = kids(s.node), n = 0; c != NONE; c = tree.next[c]) {
@@ -1525,10 +1556,7 @@ struct Infer : Solver {
             if (y == NONE) return true;
             const u32 colon = f->word_before(y);
             if (at(colon) == ':' ? f->hash(colon - 1) == name : n == k) {
-                u32 i = f->from(c);
-                while (at(i) == '#' || at(i) == W_DOC) i = at(i) == '#' ? after(i + 1) : i + 1;
-                if (at(i) == K_PUB || at(i) == G_VIS) return true;
-                return f->inside(f->around.scope_at(f->from(j)), f->t.scopes[f->around.scope_at(f->from(s.node))].normal);
+                return visible_at(f->from(c), s.node, f->from(j));
             }
             n++;
         }
@@ -1558,7 +1586,7 @@ struct Infer : Solver {
                     const Shape s = shape_of(x);
                     if (has_fields(s) && w.fact(t[x].value).flags & (W_STRUCT | W_UNION)) {
                         const u32 y = field(s, k, name);
-                        if (y != NONE && visible_field(s, k, name, g.node)) { leave(g, known(y)); return; }
+                        if (y != NONE && visible_field(s, k, name, g.node)) { if (flags_of(x) & W_UNION && g.how != TAKES && !not_read(g.node)) needs_unsafe(g.node); leave(g, known(y)); return; }
                         hidden |= y != NONE;
                     } else if (has_fields(s)) all = false;
                     x = deref(x);
@@ -1754,6 +1782,49 @@ struct Infer : Solver {
             }
         }
     }
+
+    // --- unsafe ---
+    // Something at node j that is only allowed where `unsafe` is
+    LX_NOINLINE void needs_unsafe(u32 j) {
+        if (unsafe_body) return;
+        for (u32 p = f->parent[j]; p != NONE && kind(p) != N_ITEM; p = f->parent[p]) {
+            if (kind(p) != E_BLOCK) continue;
+            for (u32 i = f->from(p); i < f->to(p) && at(i) != '{'; i++) if (at(i) == K_UNSAFE) return;
+        }
+        wrong(133, j);
+    }
+    // &raw const x
+    LX bool raw_borrow(u32 p) const {
+        if (p == NONE || kind(p) != E_ADDR_OF) return false;
+        for (u32 i = f->from(p); i < f->from(kids(p)); i++) if (f->text(i, "raw") && (at(i + 1) == K_MUT || at(i + 1) == K_CONST)) return true;
+        return false;
+    }
+    LX u32 up_from(u32 c) const { u32 p = up(c); while (p != NONE && kind(p) == E_PAREN) p = up(p); return p; }
+    // Whether j, a field of a union, is only written or only its address is taken
+    LX bool not_read(u32 j) const {
+        bool raw = true;
+        for (u32 c = j, p; ; c = p) {
+            p = up(c);
+            if (p == NONE) return false;
+            if (raw && raw_borrow(p)) return true;
+            if (kind(p) == E_ASSIGN) return kids(p) == c;
+            if (kind(p) == E_FIELD) raw = raw && flags_of(look(type_of[c] == NONE ? 0 : type_of[c])) & W_UNION;
+            else if (kind(p) != E_PAREN) return false;
+        }
+    }
+    LX_NOINLINE bool unsafe_static(u32 j) const {
+        const Answer& p = f->answers[j];
+        if (kind(j) != E_PATH || p.kind != A_THING || p.rest) return false;
+        if (p.value < w.foreign) return w.facts[p.value].flags & W_UNSAFE;
+        const u32 node = f->node_of_thing(p.value);
+        if ((p.value - w.foreign) & 1 || node == NONE || f->item_kind(node) != I_STATIC) return false;
+        const Item& it = f->around.items[f->which[node]];
+        bool safe = false;
+        for (u32 i = it.start; i < it.name; i++) { if (at(i) == K_MUT) return true; safe |= at(i) == K_SAFE; }
+        return !safe && f->owner[node] != NONE && f->item_kind(f->owner[node]) == I_FOREIGN_MOD;
+    }
+    // Whether calls of a function of this type need `unsafe`
+    LX bool unsafe_call(u32 x) const { const u32 k = t[look(x)].kind, v = t[look(x)].value; return k == TY_FN ? v & F_UNSAFE : k == TY_ITEM && v & NEEDS_UNSAFE; }
 
     // --- control flow ---
     LX bool is_unsafe_or_plain(u32 j) const { const u32 i = f->from(j); return at(i) == '{' || at(i) == K_UNSAFE || (at(i) & 0xFF) == T_LIFETIME || invisible(at(i)); }
@@ -2067,6 +2138,7 @@ struct Infer : Solver {
                         const u32 i = f->word_before(g.c), n = at(i) == ':' ? number_of_field(i - 1) : NONE;
                         u32 e = g.expect ? field(s, n, name_of_field(g.c)) : 0;
                         g.merged = e == NONE ? 0 : e;
+                        if (g.expect && flags_of(look(g.expect)) & W_UNION && kind(g.c) != P_WILD && kind(g.c) != P_OR && kind(g.c) != P_PAREN && kind(g.c) != P_MACRO) needs_unsafe(g.c);
                     }
                     PATTERN(g.c, g.merged, g.how);
                 }
@@ -2117,7 +2189,7 @@ struct Infer : Solver {
     // Checks the body of an item. Its nodes are then in the list that starts at last_seen.
     LX_NOINLINE bool body(const World& world, Room* room, u32 j) {
         const u32 k = f->item_kind(j), value = f->body_of(tree, j);
-        last_seen = last_left = NONE; lacked = false; wrong_count = 0;
+        last_seen = last_left = NONE; lacked = unsafe_body = false; wrong_count = 0;
         if (value == NONE) return false;
         start(world, room);
         environment(f->fact_of(j));
@@ -2128,6 +2200,7 @@ struct Infer : Solver {
         result = x;
         if (k == I_FN) {
             if (t[x].kind != TY_FN) return false;
+            unsafe_body = t[x].value & F_UNSAFE || f->marked(f->which[j], "target_feature");
             result = look(arg(x, t[x].count - 1));
             // For `async`, this is what it is in the end.
             if (t[result].kind == TY_OPAQUE && w.fact(t[result].value).flags & W_ASYNC) result = look(arg(result, t[result].count - 1));
@@ -2145,7 +2218,14 @@ struct Infer : Solver {
         go(0);
         coerce(type_of[value] == NONE ? 0 : type_of[value], result);
         end();
+        only_unsafe();
         return true;
+    }
+    // What needs `unsafe` is only looked for where everything else is right.
+    LX void only_unsafe() {
+        u32 n = 0;
+        for (u32 k = 0; k < wrong_count; k++) if (wrong_code[k] != 133) { wrong_code[n] = wrong_code[k]; wrong_node[n] = wrong_node[k]; wrong_flags[n++] = wrong_flags[k]; }
+        if (n) wrong_count = n;
     }
     // Inside of a function, `impl Trait` in its result stands for what the body returns: something with these traits.
     LX_NOINLINE u32 reveal(u32 x) {

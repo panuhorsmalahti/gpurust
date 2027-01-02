@@ -262,7 +262,8 @@ impl Other {
                 (f.list, f.list_count) = self.fields(tcx, of, v.fields.iter());
                 return f
             }
-            f.flags = 16384 | if matches!(kind, DefKind::Const { .. } | DefKind::AssocConst { .. }) { 65536 } else { 0 };
+            f.flags = 16384 | if matches!(kind, DefKind::Const { .. } | DefKind::AssocConst { .. }) { 65536 } else { 0 }
+                | if let DefKind::Static { safety, .. } = kind && (tcx.is_mutable_static(id) || (tcx.is_foreign_item(id) && safety.is_unsafe())) { 1048576 } else { 0 };
             let function = matches!(kind, DefKind::Fn | DefKind::AssocFn | DefKind::Ctor(_, CtorKind::Fn));
             let t = if function { self.signature(tcx, of, tcx.fn_sig(id).skip_binder().skip_binder()) } else { self.ty(tcx, of, tcx.type_of(id).skip_binder()) };
             f.value = self.place(t);
@@ -298,6 +299,7 @@ impl Other {
                 f.flags = 128 | if kind == DefKind::TraitAlias { 512 } else if tcx.trait_is_auto(id) { 256 } else { 0 };
                 f.value = self.def(tcx, id);
                 if tcx.trait_def(id).is_fundamental { f.flags |= 262144 }
+                if tcx.get_diagnostic_item(rustc_span::sym::Default) == Some(id) { f.flags |= 2097152 }
                 if tcx.as_lang_item(id).is_some() { f.flags |= 524288 }
                 // Its items, see TraitItem in kernels/checks.h
                 let mut items = vec![];

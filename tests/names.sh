@@ -31,7 +31,7 @@ compare names_main tests/names/main.rs 2021 --extern "names_dep=$out/libnames_de
 compare names_old tests/names/old.rs 2015 --extern "names_dep=$out/libnames_dep-1.rmeta"
 compare names_bodies tests/names/bodies.rs 2024
 LATER=9 compare names_types tests/names/types.rs 2024 --extern "names_dep=$out/libnames_dep-1.rmeta"
-OPEN=97 compare names_infer tests/names/infer.rs 2024 --crate-type=lib
+OPEN=98 compare names_infer tests/names/infer.rs 2024 --crate-type=lib
 compare macros_dep tests/macros_dep.rs 2018 --crate-type=lib
 compare macros_user tests/macros_user.rs 2021 --extern "macros_dep=$out/libmacros_dep-1.rmeta"
 compare syntax tests/syntax.rs 2018
@@ -53,3 +53,4 @@ rejects names_unknown tests/names/unknown.rs 2021
 rejects names_imports tests/names/imports.rs 2021
 rejects names_mismatched tests/names/mismatched.rs 2021
 rejects names_members tests/names/members.rs 2021
+rejects names_unsafe tests/names/unsafe.rs 2021
