@@ -1,6 +1,6 @@
 # A Rust compiler on the GPU: architecture plan
 
-Status: M1 is in progress. Ordinary `std` programs compile with GPU-generated machine code (section 14). Performance statements are hypotheses until a milestone gate confirms them.
+Status: see the milestones (section 9). Ordinary `std` programs compile with GPU-generated machine code (section 14). Performance statements are hypotheses until a milestone gate confirms them.
 
 ## 1. Summary
 
@@ -487,15 +487,15 @@ The optimizations were developed with these six programs, so they look better he
 
 Each milestone ends in a gate. If a gate fails, stop and reconsider rather than continuing.
 
-| | Deliverable | Gate |
-|---|---|---|
-| **M0** | Profile rustc on ~10 crates; GMIR draft; exporter; CPU reference backend | Backend share justifies the work; `hello world` runs via `cpu-ref` |
-| **M1** | GPU codegen for monomorphized MIR, `panic=abort` | Small `no_std` programs, then `std` programs, match rustc's output |
-| **M2** | GPU monomorphization, simplification, function merging | Instance set matches rustc; **backend stages beat Cranelift on a modern GPU** |
-| **M3** | Unwinding, wider coverage, fallback merging, daemon | `ripgrep` and `regex` build and pass their tests |
-| **M4** | GPU lexing, parsing, `macro_rules!`, name resolution | AST and resolutions match rustc on the top 100 crates |
-| **M5** | GPU type checking prototype | At least 90% of bodies checked without fallback, with no disagreements with rustc |
-| **M6** | GPU borrow checking, const evaluation, MIR building | End-to-end build with rustc used only for fallback |
+| | Deliverable | Gate | Done? |
+|---|---|---|---|
+| **M0** | Profile rustc on ~10 crates; GMIR draft; exporter; CPU reference backend | Backend share justifies the work; `hello world` runs via `cpu-ref` | Yes, but only part of the gate is met: `hello world` runs, while the backend share is too small for ordinary debug builds (section 8) |
+| **M1** | GPU codegen for monomorphized MIR, `panic=abort` | Small `no_std` programs, then `std` programs, match rustc's output | Yes, also with unwinding |
+| **M2** | GPU monomorphization, simplification, function merging | Instance set matches rustc; **backend stages beat Cranelift on a modern GPU** | No. Simplification works, but on the CPU; monomorphization is not started |
+| **M3** | Unwinding, wider coverage, fallback merging, daemon | `ripgrep` and `regex` build and pass their tests | Mostly. Unwinding, coverage and the daemon work, and `regex` builds; the gate itself, with the tests of `ripgrep` and `regex`, has not been run |
+| **M4** | GPU lexing, parsing, `macro_rules!`, name resolution | AST and resolutions match rustc on the top 100 crates | Mostly. All four match rustc for 96 crates; builds do not use them yet, and derive and proc macros are missing |
+| **M5** | GPU type checking prototype | At least 90% of bodies checked without fallback, with no disagreements with rustc | Gate met for 96 crates: over 99% of bodies, with no disagreements. Rejecting invalid code is in progress |
+| **M6** | GPU borrow checking, const evaluation, MIR building | End-to-end build with rustc used only for fallback | No |
 
 **M2 is the main go/no-go point.** M5 is the main research risk. M0-M3 remain a useful product if M5 fails.
 
