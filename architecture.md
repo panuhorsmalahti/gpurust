@@ -118,24 +118,41 @@ Unoptimized Rust is unusually slow, so a few cheap passes are worthwhile:
 
 Each pass is local to a function, except inlining, which only reads already finished callees.
 
-**Implemented** in `src/opt.rs` and `src/values.rs`, for builds with optimizations only, and on the CPU so far. After inlining, these passes repeat until nothing changes:
+**Implemented** in `src/opt.rs` and `src/values.rs`, for builds with optimizations only, and on the CPU so far.
 
-- follow constants and the addresses of variables through variables that are written once, which turns most loads and stores into copies
-- read constants like vtables at compile time, which makes calls through known function pointers direct, so they can be inlined as well
-- replace small `memcpy` calls with a load and a store
-- split structs that no record needs as a whole
-- read the source of a copy instead of the copy, and fold added constants into addresses
-- compute when each variable is needed; remove unread results, give unrelated values separate variables, and merge both sides of a copy
-- replace a branch that only chooses a value by a conditional move, and test the original value instead of a bool or number made from it, also through the `Option<Ordering>` of a comparison
-- load a value before a loop instead of in every round, and reuse values that were already computed or loaded, as far as the promises of Rust's references show that nothing changes them
-- remove cleanup code that does nothing, also if it calls functions without any effect
-- where a path already decides the next test, like after returning `Some`, go to the outcome directly
-- remove comparisons that an earlier branch has decided, like most bounds checks in `while i < v.len()`
-- fill and copy large values where they end up, instead of in temporary variables
+Before the passes:
 
-Small recursive functions are inlined into themselves twice, so that one call does several levels. Private functions and constants that nothing uses any more are dropped.
+- [x] Inline small functions. Small recursive ones are inlined into themselves twice, so that one call does several levels
+- [x] Drop private functions and constants that nothing uses any more
 
-Last, blocks are ordered so that loops test their condition at the end and code that panics is out of the way, and variables get registers. Unlike the allocator for debug builds (section 14), this one knows exactly when each variable is needed. It also uses registers that calls change, for variables that no call interrupts, and vector registers for floating point and 16-byte vectors. Array indexes become part of the address, and divisions by constants become multiplications or shifts. Variables that stay in memory share it with others that are never needed at the same time.
+These repeat until nothing changes:
+
+- [x] Follow constants and the addresses of variables through variables that are written once, which turns most loads and stores into copies
+- [x] Read constants like vtables at compile time, which makes calls through known function pointers direct, so they can be inlined as well
+- [x] Replace small `memcpy` calls with a load and a store
+- [x] Split structs that no record needs as a whole
+- [x] Read the source of a copy instead of the copy, and fold added constants into addresses
+- [x] Compute when each variable is needed; remove unread results, give unrelated values separate variables, and merge both sides of a copy
+- [x] Replace a branch that only chooses a value by a conditional move, and test the original value instead of a bool or number made from it, also through the `Option<Ordering>` of a comparison
+- [x] Load a value before a loop instead of in every round, and reuse values that were already computed or loaded, as far as the promises of Rust's references show that nothing changes them
+- [x] Remove cleanup code that does nothing, also if it calls functions without any effect
+- [x] Where a path already decides the next test, like after returning `Some`, go to the outcome directly
+- [x] Remove comparisons that an earlier branch has decided, like most bounds checks in `while i < v.len()`
+- [x] Fill and copy large values where they end up, instead of in temporary variables
+
+At the end:
+
+- [x] Order blocks so that loops test their condition at the end and code that panics is out of the way
+- [x] Give variables registers. Unlike the allocator for debug builds (section 14), this one knows exactly when each variable is needed. It also uses registers that calls change, for variables that no call interrupts, and vector registers for floating point and 16-byte vectors
+- [x] Make array indexes part of the address, and divisions by constants multiplications or shifts
+- [x] Let variables that stay in memory share it with others that are never needed at the same time
+
+Not done:
+
+- [ ] Run these passes on the GPU (see below)
+- [ ] Optimize across crates (LTO), which is ignored with a warning
+- [ ] Unroll loops
+- [ ] Use vector instructions for ordinary loops (automatic vectorization)
 
 **On the GPU, these passes need another design.** They walk through a function from start to end, so the simple port is one GPU thread per function. A prototype of one pass, on the 34,301 functions (1.7 million records) of a release build of `tests/crates`, took on a GTX 1060:
 
