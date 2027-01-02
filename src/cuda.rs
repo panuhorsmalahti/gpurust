@@ -4,6 +4,7 @@ use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 
 use crate::gmir::*;
 
@@ -244,6 +245,8 @@ pub struct Gpu {
     /// Memory that units take turns to use: buffers, of which only the last has room left.
     arena: RefCell<Vec<(DevPtr, usize)>>,
     used: Cell<usize>,
+    /// How long each piece of it is
+    pieces: RefCell<HashMap<DevPtr, usize>>,
 }
 // All use goes through the mutex below, and the context is made current on each use.
 unsafe impl Send for Gpu {}
@@ -267,7 +270,7 @@ impl Gpu {
                 let n = CString::new(*n).unwrap();
                 chk("cuModuleGetFunction", (cu.get_function)(f, m, n.as_ptr()))?;
             }
-            Ok(Gpu { cu, ctx, f, program, arena: RefCell::default(), used: Cell::new(0) })
+            Ok(Gpu { cu, ctx, f, program, arena: RefCell::default(), used: Cell::new(0), pieces: RefCell::default() })
         }
     }
 
@@ -277,6 +280,7 @@ impl Gpu {
         let at = self.used.get().next_multiple_of(256);
         if let Some(&(p, size)) = arena.last() && at + bytes <= size {
             self.used.set(at + bytes);
+            self.pieces.borrow_mut().insert(p + at as u64, bytes);
             return Ok(p + at as u64);
         }
         let size = (2 * arena.last().map_or(0, |a| a.1)).max(bytes).max(16 << 20);
@@ -284,7 +288,13 @@ impl Gpu {
         chk("cuMemAlloc", unsafe { (self.cu.alloc)(&mut p, size) })?;
         arena.push((p, size));
         self.used.set(bytes);
+        self.pieces.borrow_mut().insert(p, bytes);
         Ok(p)
+    }
+    /// A copy of what `alloc` gave, for the CPU
+    pub fn copy(&self, p: DevPtr) -> R<Vec<u64>> {
+        let bytes = *self.pieces.borrow().get(&p).ok_or("not the start of a piece of memory")?;
+        self.download(p, bytes.div_ceil(8))
     }
     /// Memory that is given back right after `f`, for what needs so much that other processes would have too little.
     pub fn with_memory<T>(&self, bytes: usize, f: impl FnOnce(DevPtr) -> R<T>) -> R<T> {
@@ -315,6 +325,12 @@ impl Gpu {
             chk("cuMemcpyDtoH", unsafe { (self.cu.d2h)(v.as_mut_ptr().cast(), p, n * size_of::<T>()) })?;
         }
         Ok(v)
+    }
+
+    pub fn download_one<T: Copy>(&self, p: DevPtr) -> R<T> {
+        let mut v = std::mem::MaybeUninit::<T>::uninit();
+        chk("cuMemcpyDtoH", unsafe { (self.cu.d2h)(v.as_mut_ptr().cast(), p, size_of::<T>()) })?;
+        Ok(unsafe { v.assume_init() })
     }
 
     /// Launches kernel `k` with one thread per item. Every argument is passed as 8 bytes; the
@@ -356,6 +372,7 @@ impl Gpu {
             chk("cuMemFree", unsafe { (self.cu.free)(p) })?;
         }
         self.used.set(0);
+        self.pieces.borrow_mut().clear();
         Ok(())
     }
 

@@ -1,6 +1,6 @@
 #include <cstring>
 // The lexer for the CPU, for differential testing.
-#include "infer.h"
+#include "inputs.h"
 #include <algorithm>
 #include <vector>
 
@@ -326,76 +326,64 @@ extern "C" void cpu_check(const World* world, const Question* questions, u32 que
     }
 }
 // The types of everything in bodies
-static void infer_types(const LocalFacts& r, const World& world, const Asked& o) {
-    const u32 nodes = r.node_count;
-    std::vector<u32> up(nodes, NONE), order, head(nodes, NONE), next(nodes, NONE), named(r.n, NONE), type_of(nodes, NONE), seen(nodes, NONE), type_of_word(r.n, NONE);
-    for (u32 j = 0; j < nodes; j++) {
-        if (r.kind(j) == N_GROUP) continue;
-        u32 p = r.parent[j];
-        while (p != NONE && r.kind(p) == N_GROUP) p = r.parent[p];
-        up[j] = p; order.push_back(j);
-        if (r.kind(j) == N_VARIANT) for (u32 i = r.from(j); i < r.to(j); i++) { // after attributes and `pub`
-            const u32 c = r.at(i);
-            if (c == '#') { i = r.w[i + 1].partner; continue; }
-            if (c == G_VIS) { i = r.w[i].partner; continue; }
-            if (c == K_PUB) { if (r.at(i + 1) == '(') i = r.w[i + 1].partner; continue; }
-            if (Parser::path_name(c)) { named[i] = j; break; }
+using Keep = void (*)(void*, const Checked*, u32);
+using KeepParts = void (*)(void*, const Part*, u32);
+static void check_bodies(Infer& x, const Flatten& r, const World& world, const u32* jobs, u32 count, Keep keep, void* to, KeepParts keep_parts, void* parts_to) {
+    enum { SIZE = 128 };
+    std::vector<u32> memory(Room::words(SIZE)), type_of(r.node_count, NONE), seen(r.node_count, NONE), type_of_word(r.n, NONE);
+    Room room;
+    room.place(memory.data(), SIZE);
+    x.f = &r; x.type_of = type_of.data(); x.seen = seen.data(); x.type_of_word = type_of_word.data();
+    u32 all = 0;
+    for (u32 k = 0; k < count; k++) {
+        if (!x.body(world, &room, jobs[k])) continue;
+        for (u32 c = x.last_seen; c != NONE; c = seen[c]) {
+            Checked y = {c, x.broken, 0, {}, all, 0};
+            if (!x.broken) y.type_count = x.write(x.look(type_of[c]), room.out, room.out_room());
+            all += y.type_count;
+            keep(to, &y, 1); keep_parts(parts_to, room.out, y.type_count);
         }
     }
-    // In the order of the source
-    std::sort(order.begin(), order.end(), [&](u32 a, u32 b) { return r.from(a) != r.from(b) ? r.from(a) > r.from(b) : a > b; });
-    for (u32 j : order) if (up[j] != NONE) { next[j] = head[up[j]]; head[up[j]] = j; }
-    // Members by name, and traits by module
-    std::vector<Member> members(o.members, o.members + o.member_count);
+}
+static void infer_types(const LocalFacts& facts, const World& world, const Asked& o) {
+    Flatten r;
+    (LocalFacts&)r = facts;
+    const u32 nodes = r.node_count;
+    std::vector<u32> up(nodes), order, head(nodes, NONE), next(nodes, NONE), named(r.n, NONE);
     for (u32 j = 0; j < nodes; j++) {
-        const u32 k = r.item_kind(j), in = r.kind(j) == N_ITEM ? r.outer(j) : NONE;
-        if (in == NONE || r.which[j] == NONE || !(k == I_FN || k == I_CONST)) continue;
-        Member y = {r.hash(r.around.items[r.which[j]].name), r.thing_of_item(j), NONE, NONE, 0, r.place(j), k == I_CONST ? (u32)M_CONST : 0u};
-        if (r.is_trait(in)) y.of = r.thing_of_item(in);
-        else if (r.item_kind(in) == I_IMPL) {
-            u32 type, trait;
-            r.impl_parts(in, type, trait);
-            if (trait != NONE) continue;
-            y.self = r.place(in) + (world.parts[r.place(in)].kind == TY_IMPL);
-            const Part& p = world.parts[y.self];
-            y.key = impl_key(p.kind, p.value, p.count);
-        } else continue;
-        u32 c = head[j];
-        while (c != NONE && r.kind(c) != N_PARAM) c = next[c];
-        if (c != NONE) for (u32 i = r.from(c); i < r.to(c) && (head[c] == NONE || i < r.from(head[c]) || !Infer::is_pattern(r.kind(head[c]))); i++) if (r.at(i) == K_SELF) { y.flags |= M_METHOD; break; }
-        members.push_back(y);
+        up[j] = r.up(j);
+        if (up[j] != NONE) order.push_back(j);
+        const u32 i = r.variant_name(j);
+        if (i != NONE) named[i] = j;
     }
+    // In the order of the source. Backwards, as each goes in front
+    std::sort(order.begin(), order.end(), [&](u32 a, u32 b) { return r.from(a) != r.from(b) ? r.from(a) > r.from(b) : a > b; });
+    for (u32 j : order) { next[j] = head[up[j]]; head[up[j]] = j; }
+    std::vector<Member> members(o.members, o.members + o.member_count);
+    for (u32 j = 0; j < nodes; j++) if (r.is_member(j)) members.push_back(r.member_info(j, world.parts, head.data(), next.data()));
     u32 buckets = 1, trait_buckets = 1;
     while (buckets < members.size()) buckets *= 2;
     std::vector<u32> member_head(buckets, NONE), member_next(members.size());
     for (u32 i = (u32)members.size(); i--;) { u32& h = member_head[bucket(0, members[i].name, buckets)]; member_next[i] = h; h = i; }
     std::vector<TraitName> traits;
-    for (u32 e = 0; e < r.t.count; e++) {
-        const Entry& x = r.t.entries[e];
-        const u32 thing = x.kind == E_DEFINED ? x.a : x.kind == E_IMPORT ? r.known[e].res[S_TYPE] : NONE;
-        if (thing == NONE || (thing >= world.foreign && ((thing - world.foreign) & 1 || world.fact_at[(thing - world.foreign) / 2] == NONE)) || !(world.fact(thing).flags & W_TRAIT)) continue;
-        traits.push_back({x.module, thing, x.kind == E_DEFINED ? x.vis : r.known[e].vis[S_TYPE]});
-    }
+    for (u32 e = 0; e < r.t.count; e++) { TraitName y; if (r.trait_name(world, e, y)) traits.push_back(y); }
     while (trait_buckets < traits.size()) trait_buckets *= 2;
     std::vector<u32> trait_head(trait_buckets, NONE), trait_next(traits.size());
-    for (u32 i = 0; i < traits.size(); i++) { u32& h = trait_head[bucket(traits[i].module, traits[i].trait, trait_buckets)]; trait_next[i] = h; h = i; }
-    static Infer x;
+    for (u32 i = (u32)traits.size(); i--;) { u32& h = trait_head[bucket(traits[i].module, traits[i].trait, trait_buckets)]; trait_next[i] = h; h = i; }
+    Infer x;
     x.m = {members.data(), member_head.data(), member_next.data(), buckets, traits.data(), trait_head.data(), trait_next.data(), trait_buckets};
-    enum { SIZE = 128 };
-    std::vector<u32> memory(Room::words(SIZE));
-    Room room;
-    room.place(memory.data(), SIZE);
-    x.f = &r; x.tree = {head.data(), next.data(), named.data()}; x.type_of = type_of.data(); x.seen = seen.data(); x.type_of_word = type_of_word.data();
-    u32 all = 0;
-    for (u32 j = 0; j < nodes; j++) {
-        if (r.kind(j) != N_ITEM || !x.body(world, &room, j)) continue;
-        for (u32 c = x.last_seen; c != NONE; c = seen[c]) {
-            Checked y = {c, x.broken, 0, {}, all, 0};
-            if (!x.broken) { const u32 v = x.look(type_of[c]); y.type_count = x.write(v, room.out, room.out_room()); }
-            all += y.type_count;
-            o.keep(o.typed_to, &y, 1); o.keep_parts(o.typed_parts_to, room.out, y.type_count);
-        }
-    }
+    x.tree = {head.data(), next.data(), named.data()};
+    std::vector<u32> jobs;
+    for (u32 j = 0; j < nodes; j++) if (r.body_of(x.tree, j) != NONE) jobs.push_back(j);
+    check_bodies(x, r, world, jobs.data(), (u32)jobs.size(), o.keep, o.typed_to, o.keep_parts, o.typed_parts_to);
+}
+// For the bodies that the GPU leaves, with what it has made
+extern "C" void cpu_infer(const on_gpu::Input* in, const Meaning* known, const on_gpu::BodiesInput* b, const on_gpu::TypesInput* x, const on_gpu::SolveInput* s, const on_gpu::InferInput* o, const u32* jobs, u32 count,
+                          Keep keep, void* to, KeepParts keep_parts, void* parts_to) {
+    const Flatten r = on_gpu::flatten(*in, known, *b, *x, *s);
+    Infer c;
+    c.m = o->m; c.tree = o->tree;
+    check_bodies(c, r, s->world, jobs, count, keep, to, keep_parts, parts_to);
 }
 static void check_types(const Types& types, const std::vector<Part>& written, const u32* written_at, const Asked& o) {
     LocalFacts r;

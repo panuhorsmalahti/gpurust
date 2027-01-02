@@ -1,4 +1,5 @@
 //! Resolves the imports of a crate (`kernels/resolve.h`).
+use std::collections::HashMap;
 use crate::cuda::{Gpu, Program, R, SCAN};
 use crate::{lexer::*, macros::*};
 
@@ -39,6 +40,8 @@ pub struct Places { pub root: u32, pub all_crates: u32, pub extern_prelude: u32,
 
 unsafe extern "C" {
     fn cpu_check(world: *const SolveInput, questions: *const Question, question_count: u32, list: *mut Checked, count: u32, used: u32, parts_to: *mut std::ffi::c_void, keep_parts: extern "C" fn(*mut std::ffi::c_void, *const Part, u32));
+    fn cpu_infer(input: *const Input, known: *const Meaning, b: *const GpuBodiesInput, x: *const GpuTypes, s: *const SolveInput, o: *const InferInput, jobs: *const u32, count: u32,
+        keep: extern "C" fn(*mut std::ffi::c_void, *const Checked, u32), to: *mut std::ffi::c_void, keep_parts: extern "C" fn(*mut std::ffi::c_void, *const Part, u32), parts_to: *mut std::ffi::c_void);
     fn cpu_items(words: *const Word, n: u32, items: *mut Item) -> u32;
     fn cpu_all_items(s: *const u8, words: *const Word, n: u32, from: u32, items: *const Item, count: u32, out: *mut Item) -> u32;
     fn cpu_scopes(s: *const u8, words: *const Word, n: u32, items: *const Item, count: u32, crates: *const Crate, crate_count: u32, foreign: u32, root: u32,
@@ -125,6 +128,16 @@ const fn check_room(size: usize) -> usize { 4 * ((768 * 4 + 1024 + 256 * 3 + 64 
 
 #[repr(C)]
 #[derive(Copy, Clone)]
+struct InferInput { members: u64, member_head: u64, member_next: u64, member_buckets: u32, pad: u32, traits: u64, trait_head: u64, trait_next: u64, trait_buckets: u32, pad2: u32, head: u64, next: u64, named: u64, type_of: u64, seen: u64, type_of_word: u64 }
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct Work { end: u32, size: u32, cycles: u32, workers: u32, out_room: u32, parts_room: u32, stride: u32, pad: u32 }
+/// In bytes, how much `Infer` takes
+const INFER: usize = 16384;
+const INFER_ROOM: usize = 8;
+
+#[repr(C)]
+#[derive(Copy, Clone)]
 struct Around { items: *const Item, around: *const u32, count: u32, at: *const u32, root: u32 }
 
 /// As in `kernels/resolve.h`
@@ -152,7 +165,7 @@ pub struct Resolved {
     pub signatures: Vec<Part>, pub signature_at: Vec<u32>,
     /// The answers to the questions of `ForeignWorld`
     pub checked: Vec<Checked>, pub checked_parts: Vec<Part>,
-    /// The types of expressions and patterns in bodies. Only on the CPU for now. part: where in infer.h the body was given up, or 0
+    /// The types of expressions and patterns in bodies. part: where in infer.h the body was given up, or 0
     pub typed: Vec<Checked>, pub typed_parts: Vec<Part>,
 }
 
@@ -250,9 +263,10 @@ static NAMES: Program = Program {
     name: "names",
     source: include_str!("../kernels/names.cu"),
     headers: &[("lexer.h", include_str!("../kernels/lexer.h")), ("items.h", include_str!("../kernels/items.h")), ("syntax.h", include_str!("../kernels/syntax.h")),
-        ("macros.h", include_str!("../kernels/macros.h")), ("resolve.h", include_str!("../kernels/resolve.h")), ("bodies.h", include_str!("../kernels/bodies.h")), ("types.h", include_str!("../kernels/types.h")), ("solve.h", include_str!("../kernels/solve.h")), ("chain.h", include_str!("../kernels/chain.h")), SCAN],
+        ("macros.h", include_str!("../kernels/macros.h")), ("resolve.h", include_str!("../kernels/resolve.h")), ("bodies.h", include_str!("../kernels/bodies.h")), ("types.h", include_str!("../kernels/types.h")), ("solve.h", include_str!("../kernels/solve.h")), ("infer.h", include_str!("../kernels/infer.h")), ("inputs.h", include_str!("../kernels/inputs.h")), ("chain.h", include_str!("../kernels/chain.h")), SCAN],
     kernels: &["l_exits", "l_files", "l_roots", "l_places", "l_follow", "l_entries", "l_starts", "l_list", "i_next", "i_real", "i_items",
         "n_steps", "n_in_modules", "n_in_bodies", "n_blocks", "n_is_item", "n_items", "n_ends", "n_largest", "n_around", "n_is_scope", "n_scopes", "n_visible", "n_collect", "n_lists", "n_definitions", "n_macros", "n_resolve", "n_answer", "n_calls", "b_parents", "b_owners", "b_constants", "b_bindings", "b_answers", "t_is_param", "t_params", "t_bounds", "t_order", "t_lower", "t_write", "s_hides", "s_count", "s_fill", "s_sort", "s_tables", "s_check",
+        "i_sizes", "i_group", "i_link", "i_tree", "i_count", "i_fill", "i_traits", "i_member_group", "i_trait_group", "i_check",
         "k_scan_reduce", "k_scan_totals", "k_scan_apply"],
 };
 
@@ -365,6 +379,7 @@ impl GpuNames {
         g.run("n_calls", n, &[input, known, depth, from as u64, items, around, k, scope_at, root as u64, rules, left])?;
         if g.download::<u32>(left, 1)?[0] != 0 { return Ok(None) }
         let (mut bindings, mut stands, mut signatures, mut signature_at, mut checked, mut checked_parts) = (vec![], vec![], vec![], vec![], vec![], vec![]);
+        let (mut typed, mut typed_parts): (Vec<Checked>, Vec<Part>) = (vec![], vec![]);
         if let Some(Bodies { syntax, marks, types }) = bodies {
             let nodes = syntax.nodes.len();
             let buckets = nodes.next_power_of_two();
@@ -469,6 +484,85 @@ impl GpuNames {
                         }
                         break
                     }
+                    // Bodies, as in infer_types
+                    let list = |group: u64, n: usize, groups: usize, key: u64| -> R<(u64, u64)> {
+                        let (starts, filled, list, head, next) = (g.zeros(groups + 1)?, g.zeros(groups)?, g.alloc(4 * n.max(1))?, none(groups)?, none(n)?);
+                        g.run("i_sizes", n, &[group, n as u64, starts])?;
+                        total(starts, groups)?;
+                        g.run("i_group", n, &[group, n as u64, starts, filled, list])?;
+                        g.run("i_link", groups, &[groups as u64, starts, list, key, head, next])?;
+                        Ok((head, next))
+                    };
+                    let (up, key, named) = (none(nodes)?, none(nodes)?, none(n)?);
+                    g.run("i_tree", nodes, &[input, known, b, t, si, up, key, named])?;
+                    let (head, next) = list(up, nodes, nodes, key)?;
+                    let mut o = InferInput { members: 0, member_head: 0, member_next: 0, member_buckets: 1, pad: 0, traits: 0, trait_head: 0, trait_next: 0, trait_buckets: 1, pad2: 0, head, next, named, type_of: none(nodes)?, seen: none(nodes)?, type_of_word: none(n)? };
+                    let oi = put(g, &[o])?;
+                    let (member_at, job_at, trait_at) = (g.zeros(nodes + 1)?, g.zeros(nodes + 1)?, g.zeros(all + 1)?);
+                    g.run("i_count", nodes, &[input, known, b, t, si, oi, member_at, job_at])?;
+                    g.run("i_traits", all, &[input, known, b, t, si, trait_at, 0])?;
+                    let (new, count, traits) = (total(member_at, nodes)?, total(job_at, nodes)?, total(trait_at, all)?);
+                    o.members = room(g, &f.members, new)?;
+                    let mut jobs = g.alloc(4 * count.max(1))?;
+                    g.run("i_fill", nodes, &[input, known, b, t, si, oi, member_at, o.members + size_of_val(&f.members[..]) as u64, job_at, jobs])?;
+                    o.traits = g.alloc(12 * traits.max(1))?;
+                    g.run("i_traits", all, &[input, known, b, t, si, trait_at, o.traits])?;
+                    let members = f.members.len() + new;
+                    (o.member_buckets, o.trait_buckets) = (members.next_power_of_two() as u32, traits.next_power_of_two() as u32);
+                    let (member_group, trait_group) = (none(members)?, none(traits)?);
+                    g.run("i_member_group", members, &[o.members, members as u64, o.member_buckets as u64, member_group])?;
+                    g.run("i_trait_group", traits, &[o.traits, traits as u64, o.trait_buckets as u64, trait_group])?;
+                    (o.member_head, o.member_next) = list(member_group, members, o.member_buckets as usize, 0)?;
+                    (o.trait_head, o.trait_next) = list(trait_group, traits, o.trait_buckets as usize, 0)?;
+                    g.upload(oi, &[o])?;
+                    let (left, out, stride) = (g.alloc(4 * count.max(1))?, g.alloc(size_of::<Checked>() * nodes)?, INFER + check_room(INFER_ROOM));
+                    const BODIES: usize = 1024;
+                    let mut w = Work { end: 0, size: INFER_ROOM as u32, cycles: 300_000_000, workers: BODIES.min(count) as u32, out_room: nodes as u32, parts_room: 16 * nodes as u32, stride: stride as u32, pad: 0 };
+                    let (wi, to, state) = (put(g, &[w])?, g.alloc(size_of::<Part>() * 16 * nodes)?, g.zeros(4)?);
+                    g.with_memory(w.workers as usize * stride, |rooms| {
+                        for from in (0..count).step_by(BODIES) {
+                            w.end = (from + BODIES).min(count) as u32;
+                            g.upload(state, &[from as u32])?;
+                            g.upload(wi, &[w])?;
+                            let begin = std::time::Instant::now();
+                            g.run("i_check", w.workers as usize, &[input, known, b, t, si, oi, wi, jobs, rooms, state, out, to, left])?;
+                            g.download::<u32>(state, 1)?;
+                            if std::env::var_os("TIMES").is_some() { eprintln!("bodies {from}..{} of {count}: {:?}", w.end, begin.elapsed()) }
+                        }
+                        Ok(())
+                    })?;
+                    let [_, parts, done, more] = g.download::<u32>(state, 4)?[..] else { unreachable!() };
+                    if parts > w.parts_room || done > w.out_room { return Err("too little room for the types in bodies".into()) }
+                    (typed, typed_parts) = (g.download(out, done as usize)?, g.download(to, parts as usize)?);
+                    if more > 0 {
+                        // Few bodies need much room or time. The CPU does these, with copies of all that the GPU has made.
+                        let begin = std::time::Instant::now();
+                        let mut copies: HashMap<u64, Vec<u64>> = HashMap::new();
+                        let mut host = |p: &mut u64| -> R<()> {
+                            if *p == 0 { return Ok(()) }
+                            if !copies.contains_key(p) { copies.insert(*p, g.copy(*p)?); }
+                            *p = copies[p].as_ptr() as u64;
+                            Ok(())
+                        };
+                        fn address<T>(p: &mut *const T) -> &mut u64 { unsafe { &mut *(&raw mut *p).cast() } }
+                        let mut i = g.download_one::<Input>(input)?;
+                        for p in [&mut i.s, &mut i.w, &mut i.crates, &mut i.crate_root, &mut i.macros] { host(p)? }
+                        let m = &mut i.names;
+                        for p in [address(&mut m.scopes), address(&mut m.entries), address(&mut m.head), address(&mut m.next), address(&mut m.globs), address(&mut m.module_of), address(&mut m.macro_word)] { host(p)? }
+                        let mut y = g.download_one::<GpuBodiesInput>(b)?;
+                        for p in [address(&mut y.input.nodes), address(&mut y.input.groups), address(&mut y.input.marks), address(&mut y.input.constant), &mut y.parent, &mut y.owner, &mut y.which, &mut y.constant, &mut y.bindings, &mut y.head, &mut y.next,
+                            address(&mut y.around.items), address(&mut y.around.around), address(&mut y.around.at)] { host(p)? }
+                        for p in [&mut x.rank, &mut x.param_at, &mut x.made_head, &mut x.made_next, &mut x.bound_head, &mut x.bound_next, &mut x.node_of, &mut x.param_node, &mut x.info, &mut x.defaults, &mut x.supers, &mut x.answers, &mut x.terms] { host(p)? }
+                        for p in [&mut s.parts, &mut s.facts, &mut s.fact_at, &mut s.lists, &mut s.impls, &mut s.head, &mut s.next, &mut s.trait_head, &mut s.trait_next, &mut s.lang, &mut s.written, &mut s.written_at, &mut s.hidden_at] { host(p)? }
+                        for p in [&mut o.members, &mut o.member_head, &mut o.member_next, &mut o.traits, &mut o.trait_head, &mut o.trait_next, &mut o.head, &mut o.next, &mut o.named] { host(p)? }
+                        let (mut meanings, rest) = (known, g.download::<u32>(left, more as usize)?);
+                        host(&mut meanings)?;
+                        let (mut last, mut last_parts): (Vec<Checked>, Vec<Part>) = (vec![], vec![]);
+                        unsafe { cpu_infer(&i, meanings as _, &y, &x, &s, &o, rest.as_ptr(), more, keep_checked, (&raw mut last).cast(), keep, (&raw mut last_parts).cast()) }
+                        typed.extend(last.into_iter().map(|c| Checked { types: c.types + parts, ..c }));
+                        typed_parts.extend(last_parts);
+                        if std::env::var_os("TIMES").is_some() { eprintln!("{more} bodies on the CPU: {:?}", begin.elapsed()) }
+                    }
                 }
             }
         }
@@ -478,7 +572,7 @@ impl GpuNames {
             items: g.download(items, count)?, item_scope: g.download(item_scope, count)?, own_scope: g.download(own_scope, count)?,
             modules: scopes.iter().enumerate().skip(root).filter(|s| s.1.thing != NONE).map(|(i, s)| (s.thing, i as u32)).collect(), scopes,
             entries: g.download(entries, all)?, meanings: g.download(known, all)?,
-            answers: g.download::<Meaning>(answers, asked)?.into_iter().zip(g.download::<u32>(several, asked)?).collect(), rounds, bindings, bodies: stands, signatures, signature_at, checked, checked_parts, typed: vec![], typed_parts: vec![],
+            answers: g.download::<Meaning>(answers, asked)?.into_iter().zip(g.download::<u32>(several, asked)?).collect(), rounds, bindings, bodies: stands, signatures, signature_at, checked, checked_parts, typed, typed_parts,
         }))
     }
 }

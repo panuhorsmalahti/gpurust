@@ -1,13 +1,14 @@
 // Resolves the imports of a crate on the GPU. The code is in resolve.h, which the CPU uses as well.
-#include "solve.h"
+#include "inputs.h"
 #include "chain.h"
 #define FAN 16u
+using namespace on_gpu;
 
 struct Query { u64 name; u32 module, pad; };
-struct Input { const u8* s; const Word* w; const Crate* crates; const u32* crate_root; const Macro* macros; Names t; u32 n, crate_count, macro_count, pad; };
+
 
 // Items in bodies, see cpu_all_items. mark: what starts at each word. body: whether the brackets there are those of a module, trait or impl
-enum Start : u32 { NOTHING, IN_MODULE, IN_BODY, BLOCK };
+enum Start : u32 { NO_START, IN_MODULE, IN_BODY, BLOCK };
 extern "C" __global__ void n_steps(const u8* s, const Word* w, u32 n, u32* depth) {
     const u32 i = self();
     if (i >= n) return;
@@ -33,7 +34,7 @@ extern "C" __global__ void n_blocks(const u8* s, const Word* w, u32 n, const u32
     const u32 b = i < n && mark[i] == IN_BODY ? finder(s, w, n).braces(i) : NONE;
     if (b != NONE && !body[b] && !mark[b]) mark[b] = BLOCK;
 }
-extern "C" __global__ void n_is_item(const u32* mark, u32 n, u32* is) { const u32 i = self(); if (i < n) is[i] = mark[i] != NOTHING; }
+extern "C" __global__ void n_is_item(const u32* mark, u32 n, u32* is) { const u32 i = self(); if (i < n) is[i] = mark[i] != NO_START; }
 // at: the prefix sum of `is`
 extern "C" __global__ void n_items(const u8* s, const Word* w, u32 n, const u32* mark, const u32* at, Item* items) {
     const u32 i = self();
@@ -139,12 +140,6 @@ extern "C" __global__ void n_macros(const u8* s, const Word* w, u32 n, const u32
     out[at[i]] = r.macro(i);
 }
 
-static __device__ Resolver resolver(const Input& in, const Meaning* known) {
-    Resolver r;
-    r.w = in.w; r.n = in.n; r.s = in.s; r.crates = in.crates; r.crate_count = in.crate_count; r.t = in.t; r.crate_root = in.crate_root;
-    r.macros = in.macros; r.macro_count = in.macro_count; r.known = known; r.left = false;
-    return r;
-}
 // changed: whether any import is different now, and whether this is for rustc
 extern "C" __global__ void n_resolve(const Input* in, const u32* before, const Meaning* known, Meaning* now, u32* changed) {
     const u32 e = self();
@@ -181,19 +176,6 @@ extern "C" __global__ void n_calls(const Input* in, const Meaning* known, const 
 }
 
 // --- bodies --- see cpu_bodies, which has the same steps
-struct BodiesInput {
-    const Node* nodes; const u32* groups; u32 node_count, group_count, shift, pad; const Mark* marks; const u32* foreign_constant;
-    const u32 *parent, *owner, *which, *constant; const Binding* bindings; const u32 *head, *next; u32 buckets, pad2;
-    Around around;
-};
-static __device__ Bodies bodies(const Input& in, const Meaning* known, const BodiesInput& b) {
-    Bodies r;
-    (Resolver&)r = resolver(in, known);
-    r.nodes = b.nodes; r.node_count = b.node_count; r.groups = b.groups; r.group_count = b.group_count; r.shift = b.shift; r.marks = b.marks; r.foreign_constant = b.foreign_constant;
-    r.parent = b.parent; r.owner = b.owner; r.which = b.which; r.around = b.around; r.constant = b.constant;
-    r.bindings = b.bindings; r.binding_head = b.head; r.binding_next = b.next; r.binding_buckets = b.buckets;
-    return r;
-}
 extern "C" __global__ void b_parents(const Input* in, const Meaning* known, const BodiesInput* b, u32* parent, u32* which, u32* node_of) {
     const u32 j = self();
     if (j >= b->node_count) return;
@@ -230,14 +212,6 @@ extern "C" __global__ void b_answers(const Input* in, const Meaning* known, cons
 }
 
 // --- types --- see lower_types
-struct TypesInput { TypeLists l; const Answer* answers; const Term* foreign_terms; };
-static __device__ Types types(const Input& in, const Meaning* known, const BodiesInput& b, const TypesInput& x) {
-    Types r;
-    (Bodies&)r = bodies(in, known, b);
-    r.l = x.l; r.answers = x.answers; r.foreign_terms = x.foreign_terms;
-    r.terms = nullptr; r.args = nullptr; r.next_term = r.next_arg = 0;
-    return r;
-}
 extern "C" __global__ void t_is_param(const Input* in, const Meaning* known, const BodiesInput* b, const TypesInput* x, u32* rank) {
     const u32 j = self();
     if (j < b->node_count) rank[j] = types(*in, known, *b, *x).is_param(j);
@@ -286,13 +260,6 @@ extern "C" __global__ void t_write(const Node* nodes, u32 count, u32 first_node,
 }
 
 // --- traits --- see check_types, which has the same steps
-struct SolveInput { World world; const Part* written; const u32* written_at; u32 first_part, first_list, first_impl, items; const u32* hidden_at; u32 lists, pad; }; // lists: how many facts have some
-static __device__ LocalFacts local_facts(const Input& in, const Meaning* known, const BodiesInput& b, const TypesInput& x, const SolveInput& s) {
-    LocalFacts r;
-    (Types&)r = types(in, known, b, x);
-    r.written = s.written; r.written_at = s.written_at; r.first_part = s.first_part; r.foreign_facts = s.world.facts; r.hidden_at = s.hidden_at; r.items = s.items;
-    return r;
-}
 extern "C" __global__ void s_hides(const Input* in, const Meaning* known, const BodiesInput* b, const TypesInput* x, const SolveInput* s, u32* hides) {
     const u32 j = self();
     if (j < b->node_count) hides[j] = local_facts(*in, known, *b, *x, *s).hides(j);
@@ -385,5 +352,90 @@ extern "C" __global__ void s_check(const Input* in, const Meaning* known, const 
         y.types = atomicAdd(&state[1], y.type_count);
         if (y.types + y.type_count <= parts_room) for (u32 q = 0; q < y.type_count; q++) parts[y.types + q] = room.out[q];
         out[i] = y;
+    }
+}
+
+// --- bodies --- see infer_types, which has the same steps
+// Lists of things by their group: how many each group has, then which (starts: the sums of these), and then in order of `key`, linked
+extern "C" __global__ void i_sizes(const u32* group, u32 n, u32* sizes) { const u32 i = self(); if (i < n && group[i] != NONE) atomicAdd(&sizes[group[i]], 1); }
+extern "C" __global__ void i_group(const u32* group, u32 n, const u32* starts, u32* filled, u32* list) {
+    const u32 i = self();
+    if (i < n && group[i] != NONE) list[starts[group[i]] + atomicAdd(&filled[group[i]], 1)] = i;
+}
+// key: null if the order is that of the numbers. Sorts with a heap, as some groups are long.
+extern "C" __global__ void i_link(u32 groups, const u32* starts, u32* list, const u32* key, u32* head, u32* next) {
+    const u32 g = self();
+    if (g >= groups || starts[g] == starts[g + 1]) return;
+    u32* v = list + starts[g];
+    const u32 n = starts[g + 1] - starts[g];
+    auto less = [&](u32 a, u32 b) { return key && key[a] != key[b] ? key[a] < key[b] : a < b; };
+    for (u32 top = n / 2, end = n; end > 1;) {
+        u32 x;
+        if (top) x = v[--top]; else { x = v[--end]; v[end] = v[0]; }
+        u32 hole = top;
+        for (u32 c; (c = 2 * hole + 1) < end; hole = c) { if (c + 1 < end && less(v[c], v[c + 1])) c++; if (!less(x, v[c])) break; v[hole] = v[c]; }
+        v[hole] = x;
+    }
+    head[g] = v[0];
+    for (u32 k = 0; k < n; k++) next[v[k]] = k + 1 < n ? v[k + 1] : NONE;
+}
+extern "C" __global__ void i_tree(const Input* in, const Meaning* known, const BodiesInput* b, const TypesInput* x, const SolveInput* s, u32* up, u32* key, u32* named) {
+    const u32 j = self();
+    if (j >= b->node_count) return;
+    const Flatten r = flatten(*in, known, *b, *x, *s);
+    up[j] = r.up(j); key[j] = r.from(j);
+    const u32 i = r.variant_name(j);
+    if (i != NONE) named[i] = j;
+}
+extern "C" __global__ void i_count(const Input* in, const Meaning* known, const BodiesInput* b, const TypesInput* x, const SolveInput* s, const InferInput* o, u32* members, u32* jobs) {
+    const u32 j = self();
+    if (j >= b->node_count) return;
+    const Flatten r = flatten(*in, known, *b, *x, *s);
+    members[j] = r.is_member(j); jobs[j] = r.body_of(o->tree, j) != NONE;
+}
+extern "C" __global__ void i_fill(const Input* in, const Meaning* known, const BodiesInput* b, const TypesInput* x, const SolveInput* s, const InferInput* o, const u32* member_at, Member* members, const u32* job_at, u32* jobs) {
+    const u32 j = self();
+    if (j >= b->node_count) return;
+    const Flatten r = flatten(*in, known, *b, *x, *s);
+    if (member_at[j] != member_at[j + 1]) members[member_at[j]] = r.member_info(j, s->world.parts, o->tree.head, o->tree.next);
+    if (job_at[j] != job_at[j + 1]) jobs[job_at[j]] = j;
+}
+// Runs twice: to count, where out is null, and to write
+extern "C" __global__ void i_traits(const Input* in, const Meaning* known, const BodiesInput* b, const TypesInput* x, const SolveInput* s, u32* at, TraitName* out) {
+    const u32 e = self();
+    if (e >= in->t.count) return;
+    TraitName y;
+    if (!flatten(*in, known, *b, *x, *s).trait_name(s->world, e, y)) return;
+    if (out) out[at[e]] = y; else at[e] = 1;
+}
+extern "C" __global__ void i_member_group(const Member* m, u32 n, u32 buckets, u32* group) { const u32 i = self(); if (i < n) group[i] = bucket(0, m[i].name, buckets); }
+extern "C" __global__ void i_trait_group(const TraitName* m, u32 n, u32 buckets, u32* group) { const u32 i = self(); if (i < n) group[i] = bucket(m[i].module, m[i].trait, buckets); }
+// Each thread takes bodies until none are left. state: the next one, how many parts and nodes were written, and how many bodies are left to cpu_infer
+struct Work { u32 end, size, cycles, workers, out_room, parts_room, stride, pad; }; // cycles: after this much time a body is left to the CPU
+extern "C" __global__ void i_check(const Input* in, const Meaning* known, const BodiesInput* b, const TypesInput* x, const SolveInput* s, const InferInput* o, const Work* k, const u32* jobs,
+                                   u8* rooms, u32* state, Checked* out, Part* parts, u32* again) {
+    const u32 me = self();
+    if (me >= k->workers) return;
+    const Flatten r = flatten(*in, known, *b, *x, *s);
+    rooms += (u64)me * k->stride;
+    Infer& c = *(Infer*)rooms; // too large for the stack
+    static_assert(sizeof(Infer) <= 16384, "INFER in names.rs");
+    Room room;
+    room.place((u32*)(rooms + 16384), k->size);
+    c.m = o->m; c.f = &r; c.tree = o->tree; c.type_of = o->type_of; c.seen = o->seen; c.type_of_word = o->type_of_word;
+    for (;;) {
+        const u32 i = atomicAdd(&state[0], 1);
+        if (i >= k->end) return;
+        room.until = clock64() + k->cycles;
+        if (!c.body(s->world, &room, jobs[i])) continue;
+        if (c.lacked || c.broken) { again[atomicAdd(&state[3], 1)] = jobs[i]; continue; }
+        for (u32 j = c.last_seen; j != NONE; j = o->seen[j]) {
+            Checked y = {j, c.broken, 0, {}, 0, 0};
+            if (!c.broken) y.type_count = c.write(c.look(o->type_of[j]), room.out, room.out_room());
+            y.types = atomicAdd(&state[1], y.type_count);
+            if (y.types + y.type_count <= k->parts_room) for (u32 q = 0; q < y.type_count; q++) parts[y.types + q] = room.out[q];
+            const u32 at = atomicAdd(&state[2], 1);
+            if (at < k->out_room) out[at] = y;
+        }
     }
 }

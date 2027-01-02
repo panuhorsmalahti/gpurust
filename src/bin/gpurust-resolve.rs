@@ -768,7 +768,7 @@ impl Compare {
             }
         }
         if std::env::var_os("KINDS").is_some() { for (k, [all, good]) in kinds { println!("kind {k}: {good} of {all}") }; for (line, n) in why { println!("given up at line {line} of infer.h: {n}") } }
-        println!("{same} of {} types of expressions and patterns found (only by the CPU build so far), {open} left open, {different} different; {special} are of closures or functions, and {left} of all, also from macros, in bodies that were given up", same + open + different);
+        println!("{same} of {} types of expressions and patterns found, {open} left open, {different} different; {special} are of closures or functions, and {left} of all, also from macros, in bodies that were given up", same + open + different);
         let allowed = std::env::var("OPEN").ok().and_then(|m| m.parse().ok()).unwrap_or(usize::MAX);
         if open > allowed { println!("DIFFERENT: only {allowed} types can be left open") }
         println!("{} of {} bodies have all types", all_bodies.len() - incomplete.len(), all_bodies.len());
@@ -886,7 +886,7 @@ impl Compare {
             for m in (root..r.scopes.len()).filter(|m| !in_block[*m]) { for n in own[m].iter().filter(|n| **n != name_hash("_")) { asked.push((m as u32, spelled.get(n).cloned().unwrap_or_else(|| "?".into()))) } }
             asked.iter().map(|(m, n)| Query { name: name_hash(n), module: *m, pad: 0 }).collect()
         });
-        let Some(r) = resolved else { println!("left to rustc"); return 1 };
+        let Some(mut r) = resolved else { println!("left to rustc"); return 1 };
         // Those in bodies are found without the parser.
         let mut syntax = 0;
         let found: BTreeSet<u32> = r.items.iter().filter(|i| !matches!(i.kind, 0 | 1 | 19 | 20)).map(|i| i.start).collect();
@@ -902,7 +902,17 @@ impl Compare {
             let time = std::time::Instant::now();
             g.resolve(&world.text, &world.words, from, &world.crates, &other.all, Some(&bodies), &[]).unwrap_or_else(|e| fail(e));
             println!("Names: CPU {:.1} ms, GPU {:.1} ms", on_cpu.as_secs_f64() * 1e3, time.elapsed().as_secs_f64() * 1e3);
-            let Some(g) = gpu else { fail("left to rustc on the GPU") };
+            let Some(mut g) = gpu else { fail("left to rustc on the GPU") };
+            // The types of each node, in any order
+            let by_node = |r: &Resolved| {
+                let mut all: Vec<(u32, bool, Vec<Part>)> = r.typed.iter().map(|c| (c.node, c.part > 0, r.typed_parts[c.types as usize..(c.types + c.type_count) as usize].to_vec())).collect();
+                all.sort_by_key(|a| a.0);
+                all
+            };
+            let (here, there) = (by_node(&g), by_node(&r));
+            let other_types = here.iter().zip(&there).filter(|(a, b)| a != b).count() + here.len().abs_diff(there.len());
+            println!("{} types in bodies on the GPU, {other_types} of them not as on the CPU", here.len());
+            (r.typed, r.typed_parts) = (std::mem::take(&mut g.typed), std::mem::take(&mut g.typed_parts));
             if let Some(k) = (0..g.signature_at.len().min(r.signature_at.len()).saturating_sub(1)).find(|k| {
                 let of = |r: &Resolved| r.signatures[r.signature_at[*k] as usize..r.signature_at[*k + 1] as usize].to_vec();
                 of(&g) != of(&r)
@@ -912,7 +922,7 @@ impl Compare {
                 println!("signature of {}: {:?} on the GPU, or {:?}", concat(&world.text, &parsed.0[n.start as usize..(n.end as usize).min(n.start as usize + 60)]), of(&g), of(&r));
             }
             for (what, same) in [("items", g.items == r.items), ("modules", g.scopes == r.scopes && g.item_scope == r.item_scope && g.own_scope == r.own_scope), ("entries", g.entries == r.entries),
-                ("imports", g.meanings == r.meanings), ("names", g.answers == r.answers), ("macros", g.rules == r.rules), ("variables", g.bindings == r.bindings), ("paths", g.bodies == r.bodies), ("signatures", g.signatures == r.signatures && g.signature_at == r.signature_at), ("traits", same_checks(&g, &r)), ("rounds", g.rounds == r.rounds)] { if !same { fail(format!("DIFFERENT {what} on the GPU")) } }
+                ("types in bodies", other_types == 0), ("imports", g.meanings == r.meanings), ("names", g.answers == r.answers), ("macros", g.rules == r.rules), ("variables", g.bindings == r.bindings), ("paths", g.bodies == r.bodies), ("signatures", g.signatures == r.signatures && g.signature_at == r.signature_at), ("traits", same_checks(&g, &r)), ("rounds", g.rounds == r.rounds)] { if !same { fail(format!("DIFFERENT {what} on the GPU")) } }
         }
         let mut path = vec![String::from("?"); r.scopes.len()];
         path[other.all.scopes.len()] = "crate".into();

@@ -74,6 +74,12 @@ struct Room {
     LX u32 cand_room() const { return 32 * size; }
     LX u32 deep() const { return 16; }
     LX u32 patience() const { return size < BIG_ROOM ? 500 : 20000; } // steps for one question
+    u64 until = 0; // when to give up, in cycles of the GPU, or 0
+#ifdef __CUDA_ARCH__
+    LX bool late() const { return until && (u64)clock64() > until; }
+#else
+    LX bool late() const { return false; }
+#endif
     LX u32 bound_room() const { return 32 * size; }
     LX u32 out_room() const { return 256 * size; }
     // In words. The same as in names.rs
@@ -142,7 +148,7 @@ struct Solver {
     LX void skip(u32& at) const { for (u32 left = 1; left; left--) left += w.parts[at++].count; }
     // Makes terms of the parts at `at`. params: where in `a` the parameters are, or NONE to keep them. Associated types become variables
     // with a goal. raw: not the outermost one
-    LX u32 read(u32& at, u32 params, bool raw = false) {
+    LX_NOINLINE u32 read(u32& at, u32 params, bool raw = false) {
         struct Hole { u32 arg, left; bool object; } stack[64];
         u32 depth = 0, root = 0;
         for (bool first = true;; first = false) {
@@ -194,7 +200,7 @@ struct Solver {
         return true;
     }
     // only: whether they are the same already
-    LX bool unify(u32 x, u32 y, bool only = false) {
+    LX_NOINLINE bool unify(u32 x, u32 y, bool only = false) {
         enum { ROOM = 160 };
         u32 stack[ROOM], depth = 0;
         stack[depth++] = x; stack[depth++] = y;
@@ -271,7 +277,7 @@ struct Solver {
     }
     LX u32 identity(u32 params) { const u32 s = slice(params); for (u32 k = 0; k < params; k++) a[s + k] = term(TY_PARAM, k, 0); return s; }
     // What counts inside of an item
-    LX void environment(u32 f) {
+    LX_NOINLINE void environment(u32 f) {
         for (u32 i = f; i != NONE; i = w.facts[i].parent) {
             const Fact& x = w.facts[i];
             if (x.flags & W_TRAIT) {
@@ -701,7 +707,7 @@ struct Solver {
         return found;
     }
     // Goes through all goals until nothing changes. R_MAYBE: some have to wait for variables
-    LX u32 run(u32 first_goal = 0) {
+    LX_NOINLINE u32 run(u32 first_goal = 0) {
         Frame* f = r->frames;
         u32 depth = 0;
         f[0] = {first_goal, first_goal, false, false, unsure, {}, 0, 0, 0, 0};
@@ -709,7 +715,7 @@ struct Solver {
         for (;;) {
             Frame& x = f[depth];
             u32 result;
-            if (over || ++steps > r->patience()) { over = true; unsure = true; return R_MAYBE; }
+            if (over || ++steps > r->patience() || r->late()) { over = true; unsure = true; return R_MAYBE; }
             if (x.next == goal_count) {
                 bool waits = false;
                 for (u32 k = x.first; k < goal_count; k++) waits |= !r->goals[k].done;
@@ -768,7 +774,7 @@ struct Solver {
 
     // --- results ---
     // Writes a term as in types.h. Returns the size. keep: variables with a smaller number stay what they are
-    LX u32 write(u32 x, Part* out, u32 room, u32 keep = 0) {
+    LX_NOINLINE u32 write(u32 x, Part* out, u32 room, u32 keep = 0) {
         struct Level { u32 first, left; } stack[96];
         u32 depth = 0, size = 0;
         for (;;) {
