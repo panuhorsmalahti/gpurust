@@ -19,3 +19,5 @@ pub type Shown<'a, T = u8, const N: usize = 2> = (&'a Hidden<T>, [T; N]);
 pub trait Fixed<T>: Iterator<Item = (T, <u8 as Sort>::Name)> {}
 pub trait Sort { type Name; }
 impl Sort for u8 { type Name = u16; }
+pub const WIDTH: usize = 3 * 5 + 1;
+pub const NARROW: u8 = WIDTH as u8 / 2;

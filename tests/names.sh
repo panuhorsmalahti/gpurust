@@ -30,7 +30,7 @@ compare names_dep tests/names/dep.rs 2021 --crate-type=lib
 compare names_main tests/names/main.rs 2021 --extern "names_dep=$out/libnames_dep-1.rmeta"
 compare names_old tests/names/old.rs 2015 --extern "names_dep=$out/libnames_dep-1.rmeta"
 compare names_bodies tests/names/bodies.rs 2024
-compare names_types tests/names/types.rs 2024 --extern "names_dep=$out/libnames_dep-1.rmeta"
+LATER=9 compare names_types tests/names/types.rs 2024 --extern "names_dep=$out/libnames_dep-1.rmeta"
 OPEN=97 compare names_infer tests/names/infer.rs 2024 --crate-type=lib
 compare macros_dep tests/macros_dep.rs 2018 --crate-type=lib
 compare macros_user tests/macros_user.rs 2021 --extern "macros_dep=$out/libmacros_dep-1.rmeta"

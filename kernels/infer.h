@@ -323,7 +323,7 @@ struct Infer : Solver {
             if (k == N_LIFETIME) continue;
             if (k == E_LITERAL || k == E_BLOCK || k == E_UNARY) { if (kind(j) == E_STRUCT && !before_fields(c)) break; }
             if (!is_type(k) && !(k == E_LITERAL || k == E_BLOCK || k == N_BLOCK || k == E_UNARY)) break;
-            if (n == 32) good = false; else written[n++] = is_type(k) ? written_type(c) : make(TY_CONST);
+            if (n == 32) good = false; else written[n++] = is_type(k) ? written_type(c) : length(c);
         }
         const u32 s = slice(x.params);
         for (u32 k = 0; k < x.params; k++) a[s + k] = good && n == x.params ? written[k] : n ? 0 : x.consts >> (k & 31) & 1 && k < 32 ? fresh() : fresh();
@@ -510,7 +510,7 @@ struct Infer : Solver {
             if (f->from(c) < from_ || f->from(c) > to || kind(c) == N_LIFETIME) continue;
             if (!is_type(kind(c)) && !is_expr(kind(c)) && kind(c) != N_BLOCK) continue;
             if (k == n) { for (u32 i = 0; i < n; i++) a[s + i] = 0; return s; }
-            a[s + k++] = is_type(kind(c)) ? written_type(c) : make(TY_CONST);
+            a[s + k++] = is_type(kind(c)) ? written_type(c) : length(c);
         }
         for (; k < n; k++) { const u32 v = fresh(); a[s + k] = v; }
         return s;
@@ -927,12 +927,14 @@ struct Infer : Solver {
             { const u32 x = term(TY_ARRAY, 0, 2); a[t[x].first] = g.pushed ? g.merged : g.y; a[t[x].first + 1] = make(TY_VALUE, g.x); leave(g, x); }
         }
     }
-    LX u32 length(u32 c) {
-        if (c == NONE || kind(c) != E_LITERAL) return make(TY_CONST);
-        const u32 i = f->from(c);
-        u32 v = 0;
-        for (u32 p = f->w[i].start; p < f->w[i].end; p++) { const u8 x = f->s[p]; if (x == '_') continue; if (x < '0' || x > '9' || v > 100000000) return make(TY_CONST); v = v * 10 + x - '0'; }
-        return make(TY_VALUE, v);
+    LX_NOINLINE u32 length(u32 c) { // or another constant in a type
+        // {N} is N
+        while (c != NONE && (kind(c) == E_BLOCK || kind(c) == N_BLOCK || kind(c) == E_PAREN) && kids(c) != NONE && tree.next[kids(c)] == NONE) c = kids(c);
+        if (c == NONE) return make(TY_CONST);
+        if (kind(c) == E_PATH && !f->answers[c].rest && f->answers[c].kind == A_PARAM) { const u32 n = f->l.param_node[f->answers[c].value]; return n == NONE ? make(TY_CONST) : make(TY_PARAM, f->param_number(n)); }
+        i64 v;
+        if (!f->evaluate(c, v)) return make(TY_CONST);
+        return v < 0 ? make(TY_MINUS, 0, make(TY_VALUE, (u32)-v)) : make(TY_VALUE, (u32)v);
     }
     enum Op : u32 { O_ADD, O_SUB, O_MUL, O_DIV, O_REM, O_BIT_XOR, O_BIT_AND, O_BIT_OR, O_SHL, O_SHR, O_LAZY, O_EQUAL, O_ORDER, O_NONE };
     LX_NOINLINE Op op_at(u32 k) const {

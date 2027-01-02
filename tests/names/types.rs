@@ -141,3 +141,37 @@ mod opaque {
     impl<T> Clone for Ordinary<T> where Auto<T>: Send { fn clone(&self) -> Self { loop {} } }
     pub fn cycle(_: Auto<u8>, _: Ordinary<u8>, _: (Auto<u8>, Ordinary<u8>)) {}
 }
+// Constants in types are evaluated, except for `SAME` and the eight in `later`.
+mod values {
+    use names_dep::WIDTH;
+    pub const A: usize = 4;
+    const B: usize = 2 * A + 1;
+    const C: usize = (B - 1) / 2 << 3;
+    const D: u32 = 7;
+    const MINUS: i32 = 3 - 5;
+    const BIG: u64 = 1 << 40;
+    const SAME: usize = { const B: usize = 100; B + A };
+    mod inner { pub const E: usize = { super::B % 4 }; }
+    pub struct Arrays { a: [u8; A], b: [[u8; B]; 2 + 1], c: [u8; C], d: [u8; D as usize], e: [u8; inner::E | 8], f: [u8; 1 + 2 * 3], g: [u8; (1 + 2) * 3], h: [u8; 0xFF & 0x1F ^ 1], i: [u8; SAME] }
+    pub struct Foreign { a: [u8; WIDTH], b: [u8; names_dep::WIDTH * 2], c: [u8; names_dep::NARROW as usize] }
+    pub struct Order { a: [u8; 100 - 10 - 1], b: [u8; 100 / 10 / 2], c: [u8; 1 << 2 + 1], d: [u8; 64 >> 2 >> 1], e: [u8; 7 & 3 | 8 ^ 1], f: [u8; 17 % 7 * 2], g: [u8; 0b101 + 0o17 + 1_0usize], h: [u8; (BIG >> 39) as usize], i: [u8; true as usize] }
+    pub struct Number<const X: usize, const Y: i32 = { -3 }>;
+    pub fn arguments(_: Number<A>, _: Number<{ B + 1 }, -2>, _: Number<{ WIDTH }, { MINUS }>, _: Number<{ A - 4 }, { 2 + -5 }>) {}
+    impl Number<{ A * A }, 0> { fn own(&self) -> [u8; A * A] { [0; A * 4] } }
+    pub fn bodies<const Z: usize>() -> [u8; Z] {
+        let (a, b) = ([0u8; B], [1u16; 3 * A]);
+        let c: Number<{ A * 2 }, 5> = Number;
+        let d: [u8; C] = [0; WIDTH * 2];
+        let e = [a, a];
+        let f = Number::<{ A + 1 }, 1>;
+        for x in b {}
+        [0u8; Z]
+    }
+}
+mod later {
+    const fn twice(x: usize) -> usize { x * 2 }
+    trait Size { const SIZE: usize; }
+    impl Size for u8 { const SIZE: usize = 3; }
+    pub struct Later { a: [u8; size_of::<u32>()], b: [u8; twice(4)], c: [u8; <u8 as Size>::SIZE], d: [u8; usize::BITS as usize], e: [u8; !0 & 7], f: [u8; 300usize as u8 as usize], g: [u8; if true { 1 } else { 2 }],
+        h: [u8; "four".len()] }
+}

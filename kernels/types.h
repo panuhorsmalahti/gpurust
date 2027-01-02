@@ -32,7 +32,7 @@ enum { F_UNSAFE = 1, F_VARIADIC = 2, F_ABI = 4 /* times a hash of its name, or 0
 struct Term { u32 kind, value, first, count; };
 // Of a thing of another crate. params: where its defaults are, a term or NONE each. body: for aliases. parent: the trait of an associated type.
 // supers: the traits that a trait needs, as TY_BOUND, and TY_BINDING for their associated types
-enum InfoKind : u32 { INFO_TYPE, INFO_ALIAS, INFO_TRAIT, INFO_ASSOCIATED, INFO_OTHER };
+enum InfoKind : u32 { INFO_TYPE, INFO_ALIAS, INFO_TRAIT, INFO_ASSOCIATED, INFO_OTHER, INFO_CONST /* body: its value */ };
 struct Info { u32 kind, params, param_count, body, parent, supers, super_count; };
 struct Part { u32 kind, value, count; };
 
@@ -416,7 +416,8 @@ struct Types : Bodies {
             return;
         }
         }
-        main(TY_CONST);
+        i64 v;
+        if (constant_of(a.value, v)) number(v); else main(TY_CONST);
     }
     LX u32 bound(u32 j, u32 trait, u32 open, u32 self_term) {
         u32 out[MAX_ARGS], count = 0;
@@ -691,26 +692,123 @@ struct Types : Bodies {
         for (u32 k = 1; k <= more; k++) v = v << 6 | (p[k] & 0x3F);
         return v;
     }
-    LX void literal(u32 j) {
+    LX void literal(u32 j) { u32 v; const u32 k = literal_of(j, v); main(k, v); }
+    // TY_VALUE or TY_LITERAL, and its value
+    LX u32 literal_of(u32 j, u32& value) const {
         const u32 i = from(j);
         const u8 *p = s + w[i].start, *end = s + w[i].end;
-        if (text(i, "true") || text(i, "false")) { main(TY_VALUE, *p == 't'); return; }
-        if (*p == '\'') { main(TY_VALUE, character(p + 1)); return; }
-        if (*p == 'b' && p[1] == '\'') { main(TY_VALUE, character(p + 2)); return; }
+        if (text(i, "true") || text(i, "false")) { value = *p == 't'; return TY_VALUE; }
+        if (*p == '\'') { value = character(p + 1); return TY_VALUE; }
+        if (*p == 'b' && p[1] == '\'') { value = character(p + 2); return TY_VALUE; }
         u32 base = 10;
         if (*p == '0' && end - p > 2) { base = p[1] == 'x' ? 16 : p[1] == 'o' ? 8 : p[1] == 'b' ? 2 : 10; if (base != 10) p += 2; }
-        if (*p < '0' || (*p > '9' && base != 16)) { main(TY_LITERAL, i); return; }
+        if (*p < '0' || (*p > '9' && base != 16)) { value = i; return TY_LITERAL; }
         u64 v = 0;
         for (; p < end; p++) {
             if (*p == '_') continue;
             const u32 d = digit(*p);
             if (d >= (base == 16 ? 16 : 10)) break;
             v = v * base + d;
-            if (v >> 32) { main(TY_LITERAL, i); return; }
+            if (v >> 32) { value = i; return TY_LITERAL; }
         }
-        if (p < end && *p != 'u' && *p != 'i') { main(TY_LITERAL, i); return; }
-        main(TY_VALUE, (u32)v);
+        if (p < end && *p != 'u' && *p != 'i') { value = i; return TY_LITERAL; }
+        value = (u32)v;
+        return TY_VALUE;
     }
+    LX void number(i64 v) { if (v < 0) main(TY_MINUS, 0, make(TY_VALUE, (u32)-v)); else main(TY_VALUE, (u32)v); }
+    // The value of a constant without parameters, if it is a number that fits
+    LX bool constant_of(u32 thing, i64& v) const {
+        if (thing < t.foreign) { v = l.info[thing].body; return l.info[thing].kind == INFO_CONST; }
+        const u32 e = constant_node(thing);
+        return e != NONE && evaluate(e, v);
+    }
+    LX u32 constant_node(u32 thing) const {
+        const u32 j = node_of_thing(thing);
+        if (j == NONE || item_kind(j) != I_CONST || outer(j) != NONE || j == first(j)) return NONE;
+        const u32 e = peel(j - 1);
+        return e != NONE && (kind(e) < Y_SLICE || kind(e) == N_BLOCK) ? e : NONE;
+    }
+    // Arithmetic in the lengths of arrays and the like. Without calls and names of associated constants.
+    LX bool evaluate(u32 j, i64& result) const {
+        struct Step { u32 node, stage; i64 left; } stack[24];
+        const i64 limit = (i64)1 << 62;
+        u32 depth = 0;
+        i64 v = 0;
+        stack[depth++] = {j, 0, 0};
+        for (u32 n = 0; depth; n++) {
+            if (n == 256) return false;
+            Step& x = stack[depth - 1];
+            const u32 e = peel(x.node);
+            if (e == NONE) return false;
+            const u32 k = kind(e);
+            u32 next = NONE;
+            switch (k) {
+            case E_PAREN: case E_BLOCK: case N_BLOCK: case E_CONST_BLOCK:
+                if (x.stage) break;
+                if (e == first(e) || before(e - 1) + 1 != first(e)) return false;
+                next = e - 1;
+                break;
+            case E_LITERAL: { u32 y; if (literal_of(e, y) != TY_VALUE) return false; v = y; break; }
+            case E_UNARY:
+                if (at(from(e)) != '-' || e == first(e)) return false;
+                if (x.stage) v = -v; else next = e - 1;
+                break;
+            case E_CAST: {
+                if (e == first(e)) return false;
+                if (!x.stage) { const u32 c = before(e - 1); if (c + 1 <= first(e)) return false; next = c; break; }
+                const u32 y = peel(e - 1);
+                if (y == NONE || kind(y) != Y_PATH || to(y) != from(y) + 1) return false;
+                const u32 i = from(y);
+                const i64 end = text(i, "usize") || text(i, "u64") ? limit : text(i, "u32") ? (i64)1 << 32 : text(i, "u16") ? 1 << 16 : text(i, "u8") ? 1 << 8 : 0;
+                if (v < 0 || v >= end) return false;
+                break;
+            }
+            case E_BINARY: {
+                const u32 b = e - 1, a = before(b);
+                if (e == first(e) || a + 1 <= first(e) || a == NONE) return false;
+                if (x.stage == 0) { next = a; break; }
+                if (x.stage == 1) { x.left = v; next = b; break; }
+                u32 i = to(a);
+                while (invisible(at(i))) i++;
+                const u32 op = at(i);
+                const i64 p = x.left, size = p < 0 ? -p : p, other = v < 0 ? -v : v;
+                if (at(i + 1) == op ? op != '<' && op != '>' : op == '<' || op == '>') return false; // && and comparisons
+                if (op == '+') v = p + v;
+                else if (op == '-') v = p - v;
+                else if (op == '*') { if (size >> 31 && other >> 31) return false; if (size >> 31 ? other && size > limit / other : size && other > limit / size) return false; v = p * v; }
+                else if (op == '/' || op == '%') { if (!v) return false; v = op == '/' ? p / v : p % v; }
+                else if (p < 0 || v < 0) return false;
+                else if (op == '&') v = p & v;
+                else if (op == '|') v = p | v;
+                else if (op == '^') v = p ^ v;
+                else if (op == '>') v = v > 62 ? 0 : p >> v;
+                else if (op == '<') { if (v > 62 || p > limit >> v) return false; v = p << v; }
+                else return false;
+                break;
+            }
+            case E_PATH: {
+                if (x.stage) break;
+                const Answer a = answers[e];
+                if (a.kind != A_THING || a.rest) return false;
+                if (a.value < t.foreign) { if (!constant_of(a.value, v)) return false; break; }
+                next = constant_node(a.value);
+                if (next == NONE) return false;
+                break;
+            }
+            default: return false;
+            }
+            if (v >= limit || v <= -limit) return false;
+            if (next == NONE) { depth--; continue; }
+            x.stage++;
+            if (depth == 24) return false;
+            stack[depth++] = {next, 0, 0};
+        }
+        result = v;
+        return v < (i64)1 << 32 && v > -((i64)1 << 32);
+    }
+    // Whether an expression is in a type, or a default of a parameter
+    LX bool used_in_type(u32 j) const { while (above(j) != NONE && (kind(above(j)) == E_BLOCK || kind(above(j)) == N_BLOCK || kind(above(j)) == E_CONST_BLOCK)) j = above(j); return in_type(j); }
+    LX bool in_type(u32 j) const { const u32 p = above(j), k = p == NONE ? (u32)N_ITEM : kind(p); return (k >= Y_SLICE && k <= Y_VARIADIC) || k == N_BOUND || k == N_GENERIC; }
 
     // Also the types in bodies, see infer.h
     LX static bool has_signature(u32 k) { return k == N_ITEM || k == N_FIELD || k == N_BOUND || (k >= Y_SLICE && k <= Y_VARIADIC); }
@@ -779,18 +877,18 @@ struct Types : Bodies {
         case E_UNARY: if (at(from(j)) == '-' && j > first(j)) { main(TY_MINUS, 0, term(j - 1)); return; } break;
         case E_PATH: {
             const Answer a = answers[j];
-            if (a.kind == A_PARAM && !a.rest && l.param_node[a.value] != NONE) same(term(l.param_node[a.value])); else main(TY_CONST);
+            if (a.kind == A_PARAM && !a.rest && l.param_node[a.value] != NONE) same(term(l.param_node[a.value])); else lower_constant(j);
             return;
         }
         case E_BLOCK: case N_BLOCK: { // {N}
             const u32 p = only(j);
-            same_or_const(p);
+            if (p != NONE && (kind(p) == E_PATH || kind(p) == E_LITERAL || kind(p) == E_UNARY)) same(term(p)); else lower_constant(j);
             return;
         }
         }
-        main(kind(j) < Y_SLICE ? TY_CONST : TY_NONE);
+        if (kind(j) < Y_SLICE) lower_constant(j); else main(TY_NONE);
     }
-    LX void same_or_const(u32 p) { if (p != NONE && (kind(p) == E_PATH || kind(p) == E_LITERAL || kind(p) == E_UNARY)) same(term(p)); else main(TY_CONST); }
+    LX void lower_constant(u32 j) { i64 v; if (used_in_type(j) && evaluate(j, v)) number(v); else main(TY_CONST); }
     // The only thing in these blocks and brackets, or NONE
     LX u32 only(u32 j) const {
         while (kind(j) == N_GROUP || kind(j) == E_BLOCK || kind(j) == N_BLOCK) {

@@ -108,6 +108,10 @@ impl Other {
                 let t = match u32::try_from(size) { Ok(v) => self.term(term::VALUE, v, vec![]), Err(_) => self.term(term::LITERAL, 0, vec![]) };
                 if negative { self.term(term::MINUS, 0, vec![t]) } else { t }
             }
+            ty::ConstKind::Alias(_, a) => {
+                let value = if ty::TypeVisitableExt::has_non_region_param(&c) { None } else { tcx.const_eval_resolve_for_typeck(ty::TypingEnv::fully_monomorphized(), a, rustc_span::DUMMY_SP).ok().and_then(|v| v.ok()) };
+                match value { Some(v) => { let c = ty::Const::new_value(tcx, v, a.type_of(tcx).skip_norm_wip()); self.constant(tcx, item, c) } None => self.term(term::CONST, 0, vec![]) }
+            }
             _ => self.term(term::CONST, 0, vec![]),
         }
     }
@@ -374,6 +378,9 @@ impl Other {
             if let Res::PrimTy(_) = self.list[k] { info.kind = 0 }
             if let Res::Def(kind, id) = self.list[k] {
                 info.kind = match kind { DefKind::Struct | DefKind::Enum | DefKind::Union | DefKind::ForeignTy => 0, DefKind::TyAlias => 1, DefKind::Trait => 2, DefKind::AssocTy => 3, _ => 4 };
+                if matches!(kind, DefKind::Const { .. }) && self.wanted.contains(&name_hash(tcx.item_name(id).as_str())) && tcx.generics_of(id).is_empty() && matches!(tcx.type_of(id).skip_binder().kind(), ty::Uint(_)) {
+                    if let Some(v) = tcx.const_eval_poly(id).ok().and_then(|v| v.try_to_scalar_int()).and_then(|v| u32::try_from(v.to_bits_unchecked()).ok()) { (info.kind, info.body) = (5, v) }
+                }
                 if info.kind < 4 {
                     for p in tcx.generics_of(id).own_params.clone() {
                         let d = match p.kind {
@@ -1118,7 +1125,26 @@ impl Compare {
         for text in found {
             match signatures.get_mut(&text) { Some(c) if *c > 0 => *c -= 1, _ => only_rustc.push(text) }
         }
-        let only_here: Vec<String> = signatures.into_iter().flat_map(|(t, c)| std::iter::repeat_n(t, c.max(0) as usize)).collect();
+        let mut only_here: Vec<String> = signatures.into_iter().flat_map(|(t, c)| std::iter::repeat_n(t, c.max(0) as usize)).collect();
+        // Constants that are not evaluated here can be anything.
+        let fits = |with: &str, t: &str| {
+            let mut parts = with.split("{const}");
+            let Some(mut rest) = t.strip_prefix(parts.next().unwrap()) else { return false };
+            let parts: Vec<&str> = parts.collect();
+            for (i, p) in parts.iter().enumerate() {
+                let n = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '-')).unwrap_or(rest.len());
+                let Some(r) = rest[n..].strip_prefix(p) else { return false };
+                if i + 1 == parts.len() && !r.is_empty() { return false }
+                rest = r;
+            }
+            !parts.is_empty()
+        };
+        let before = only_rustc.len();
+        only_rustc.retain(|t| match only_here.iter().position(|o| fits(o, t)) { Some(k) => { only_here.swap_remove(k); false } None => true });
+        let later = before - only_rustc.len();
+        if later > 0 { println!("{later} signatures with constants that are not evaluated") }
+        let allowed = std::env::var("LATER").ok().and_then(|m| m.parse().ok()).unwrap_or(usize::MAX);
+        if later > allowed { println!("DIFFERENT: only {allowed} constants can be left") }
         for t in &only_rustc { println!("signature only by rustc: {t}") }
         for t in &only_here { println!("signature only here: {t}") }
         println!("{count} signatures and {conditions} conditions with {parts} parts: {} only by rustc, {} only here", only_rustc.len(), only_here.len());
@@ -1131,7 +1157,7 @@ impl Compare {
             // In x.0.1, the word is 0.1.
             let end = if n.kind == 23 && bytes[last.start as usize] == b'.' { let w = parsed.0[n.end as usize]; w.start + bytes[w.start as usize..].iter().position(|b| *b == b'.').unwrap() as u32 } else { last.end };
             (n.kind, world.words[n.start as usize + from].start, end) }, &|t: &[Part]| show(t, &mut 0, &called_here));
-        let wrong_types = wrong_bodies + wrong_traits + only_rustc.len().max(only_here.len()) + conditions_bad;
+        let wrong_types = wrong_bodies + wrong_traits + only_rustc.len().max(only_here.len()) + conditions_bad + usize::from(later > allowed);
         let (mut ours, mut also): (Listed, BTreeSet<(String, String)>) = Default::default();
         for ((m, name), (a, several)) in asked.iter().zip(&r.answers) {
             for s in 0..3 {
