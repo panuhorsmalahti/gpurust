@@ -305,10 +305,31 @@ struct Asked {
     const Part* parts; const Fact* facts; const u32* lists; const Impl* impls; const u32* lang; const Question* questions; u32 part_count, list_count, impl_count, question_count;
     void *to, *parts_to; void (*keep)(void* to, const Checked* c, u32 count); void (*keep_parts)(void* to, const Part* p, u32 count);
 };
+// Checks what s_check left. used: how many parts there are already
+extern "C" void cpu_check(const World* world, const Question* questions, u32 question_count, Checked* list, u32 count, u32 used, void* parts_to, void (*keep_parts)(void* to, const Part* p, u32 count)) {
+    std::vector<u32> memory(Room::words(BIG_ROOM));
+    Room room;
+    room.place(memory.data(), BIG_ROOM);
+    Checker x;
+    u32 last = NONE;
+    for (u32 i = 0; i < count; i++) {
+        Checked& c = list[i];
+        if (!(c.flags & 8)) continue;
+        const u32 env = c.bits[0], type = c.types;
+        if (env != last || !i) { x.start(*world, &room); x.environment(env); x.no_environment = x.over; last = env; }
+        c.type_count = x.check(type, questions, question_count, c, room.out, room.out_room());
+        c.types = used; used += c.type_count;
+        keep_parts(parts_to, room.out, c.type_count);
+    }
+}
 static void check_types(const Types& types, const std::vector<Part>& written, const u32* written_at, const Asked& o) {
     LocalFacts r;
     (Types&)r = types;
-    const u32 foreign = r.t.foreign, items = r.around.count, nodes = r.node_count;
+    const u32 foreign = r.t.foreign, nodes = r.node_count;
+    std::vector<u32> hidden_at(nodes);
+    u32 items = r.items = r.around.count;
+    for (u32 j = 0; j < nodes; j++) { hidden_at[j] = items - r.items; items += r.hides(j); }
+    r.hidden_at = hidden_at.data();
     std::vector<Part> parts(o.parts, o.parts + o.part_count); parts.insert(parts.end(), written.begin(), written.end());
     std::vector<Fact> facts(o.facts, o.facts + foreign); facts.resize(foreign + items);
     std::vector<u32> lists(o.lists, o.lists + o.list_count), fact_at(r.n, NONE);
@@ -319,6 +340,7 @@ static void check_types(const Types& types, const std::vector<Part>& written, co
         const u32 c = r.condition_of(j), m = r.member_of(j);
         if (c != NONE) conds[c].push_back(r.place(j));
         if (m != NONE) { u32 x[2]; r.member(j, x); members[m].insert(members[m].end(), x, x + r.member_size(j)); }
+        if (r.hides(j)) { const u32 i = foreign + r.items + hidden_at[j]; facts[i] = r.hidden_fact(j); fact_at[r.hidden_word(j)] = i; }
         if (r.kind(j) != N_ITEM || r.which[j] == NONE) continue;
         const u32 i = r.which[j];
         facts[foreign + i] = r.fact(j);

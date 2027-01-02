@@ -152,7 +152,8 @@ impl Other {
                     let (thing, own) = (self.def(tcx, def_id), self.args(tcx, item, a.args.iter().skip(count)));
                     (term::PROJECTION, thing, [vec![t], own].concat())
                 }
-                _ => (term::OPAQUE, 0, vec![]),
+                ty::AliasTyKind::Projection { def_id } | ty::AliasTyKind::Opaque { def_id } => (term::OPAQUE, self.def(tcx, def_id), self.args(tcx, item, a.args)),
+                _ => (term::OPAQUE, NONE, vec![]),
             },
             _ => (term::NONE, 0, vec![]),
         };
@@ -219,13 +220,13 @@ impl Other {
             }
             return f
         }
-        if !matches!(kind, DefKind::Struct | DefKind::Enum | DefKind::Union | DefKind::Trait | DefKind::TraitAlias | DefKind::AssocTy | DefKind::Impl { .. } | DefKind::ForeignTy) { return f }
+        if !matches!(kind, DefKind::Struct | DefKind::Enum | DefKind::Union | DefKind::Trait | DefKind::TraitAlias | DefKind::AssocTy | DefKind::OpaqueTy | DefKind::Impl { .. } | DefKind::ForeignTy) { return f }
         let params: Vec<_> = all_params(tcx, id).into_iter().filter(|p| !is_lifetime(p)).collect();
         f.params = params.len() as u32;
         for (k, p) in params.iter().enumerate().take(32) { if matches!(p.kind, ty::GenericParamDefKind::Const { .. }) { f.consts |= 1 << k } }
         if kind == DefKind::ForeignTy { f.flags = 64; return f }
-        let clauses: Vec<ty::Clause> = if kind == DefKind::AssocTy { if matches!(tcx.def_kind(tcx.parent(id)), DefKind::Trait) { tcx.explicit_item_bounds(id).skip_binder().iter().map(|c| c.0).collect() } else { vec![] } } else { tcx.explicit_clauses_of(id).clauses.iter().map(|c| c.0).collect() };
-        let may_not = if kind == DefKind::AssocTy { if matches!(tcx.def_kind(tcx.parent(id)), DefKind::Trait) { vec![Ty::new_projection_from_args(tcx, ty::IsRigid::No, id, ty::GenericArgs::identity_for_item(tcx, id))] } else { vec![] } }
+        let clauses: Vec<ty::Clause> = if kind == DefKind::OpaqueTy { f.flags = 2048; tcx.explicit_item_bounds(id).skip_binder().iter().map(|c| c.0).collect() } else if kind == DefKind::AssocTy { if matches!(tcx.def_kind(tcx.parent(id)), DefKind::Trait) { tcx.explicit_item_bounds(id).skip_binder().iter().map(|c| c.0).collect() } else { vec![] } } else { tcx.explicit_clauses_of(id).clauses.iter().map(|c| c.0).collect() };
+        let may_not = if kind == DefKind::OpaqueTy { vec![Ty::new_opaque(tcx, ty::IsRigid::No, id, ty::GenericArgs::identity_for_item(tcx, id))] } else if kind == DefKind::AssocTy { if matches!(tcx.def_kind(tcx.parent(id)), DefKind::Trait) { vec![Ty::new_projection_from_args(tcx, ty::IsRigid::No, id, ty::GenericArgs::identity_for_item(tcx, id))] } else { vec![] } }
             else { params.iter().filter(|p| matches!(p.kind, ty::GenericParamDefKind::Type { .. })).map(|p| Ty::new_param(tcx, p.index, p.name)).collect() };
         let c = self.conditions(tcx, id, &clauses, may_not);
         (f.conds, f.cond_count) = self.list(c);
@@ -241,6 +242,7 @@ impl Other {
                 f.value = self.def(tcx, id);
             }
             DefKind::AssocTy => if matches!(tcx.def_kind(tcx.parent(id)), DefKind::Trait) && tcx.associated_item(id).defaultness(tcx).has_value() { let t = self.ty(tcx, id, tcx.type_of(id).skip_binder()); f.value = self.place(t) },
+            DefKind::OpaqueTy => (),
             _ => {
                 let mut pairs = vec![];
                 for i in tcx.associated_items(id).in_definition_order().filter(|i| i.is_type()) {
@@ -268,7 +270,7 @@ impl Other {
         }
         let l = tcx.lang_items();
         for id in [l.sized_trait(), l.meta_sized_trait(), l.pointee_sized_trait(), l.copy_trait(), l.clone_trait(), l.fn_once_trait(), l.fn_mut_trait(), l.fn_trait(), l.fn_once_output(), l.tuple_trait(), l.pointee_trait(), l.metadata_type(),
-            l.discriminant_kind_trait(), l.discriminant_type(), l.destruct_trait(), l.unsize_trait(), l.fn_ptr_trait()] { let t = id.map_or(NONE, |id| self.def(tcx, id)); self.types.world.lang.push(t) }
+            l.discriminant_kind_trait(), l.discriminant_type(), l.destruct_trait(), l.unsize_trait(), l.fn_ptr_trait(), l.future_trait(), l.future_output()] { let t = id.map_or(NONE, |id| self.def(tcx, id)); self.types.world.lang.push(t) }
         for t in [tcx.types.usize, tcx.types.u8] { let t = self.ty(tcx, CRATE_DEF_ID.to_def_id(), t); let t = self.types.terms[t as usize].value; self.types.world.lang.push(t) }
         for (of, assoc) in questions(tcx) { let q = Question { of: self.def(tcx, of), assoc: assoc.map_or(NONE, |a| self.def(tcx, a)) }; self.types.world.questions.push(q) }
     }

@@ -13,7 +13,7 @@ enum TermKind : u32 {
     TY_DYN,                        // args: TY_BOUND and TY_BINDING
     TY_BOUND,                      // value: the trait. args: `Self` and the parameters of the trait
     TY_BINDING,                    // value: the associated type. args: what it is
-    TY_OPAQUE,                     // impl Trait as a result
+    TY_OPAQUE,                     // impl Trait as a result. value: a thing of its own. args: all parameters of the item, and then for `async fn` what it returns
     TY_INFER,
     TY_VALUE, TY_LITERAL, TY_MINUS, // constants: a small number, the word of another literal, a negative one
     TY_CONST,                      // that has to be evaluated
@@ -89,6 +89,7 @@ struct Types : Bodies {
     LX u32 children(u32 j, u32* out) { return kind(j) == N_GROUP ? list(groups[first(j)], group_end(first(j)), out) : list(first(j), j, out); }
     // For brackets, what they are
     LX u32 peel(u32 j) const { while (kind(j) == N_GROUP) { const u32 g = first(j), end = group_end(g); if (end == groups[g]) return NONE; j = end - 1; } return j; }
+    LX u32 item_around(u32 j) const { u32 p = parent[j]; while (p != NONE && kind(p) != N_ITEM) p = parent[p]; return p; }
     LX u32 above(u32 j) const { u32 p = parent[j]; while (p != NONE && kind(p) == N_GROUP) p = parent[p]; return p; }
     LX u32 word_before(u32 j) const { u32 k = from(j) - 1; while (invisible(at(k)) && !closes(at(k))) k--; return k; }
     LX bool after_arrow(u32 j) const { const u32 k = word_before(j); return at(k) == '>' && at(k - 1) == '-' && w[k - 1].end == w[k].start; }
@@ -609,8 +610,23 @@ struct Types : Bodies {
             if (last > first(last) && kind(last - 1) == Y_VARIADIC) { flags |= F_VARIADIC; count--; }
         }
         for (u32 k = 0; k < count; k++) x[k] = term(x[k]);
-        x[count++] = opaque ? make(TY_OPAQUE) : result == NONE ? make(TY_TUPLE) : term(result);
+        x[count++] = opaque ? hidden(j, around.items[which[j]].name - 1, result == NONE ? make(TY_TUPLE) : term(result)) : result == NONE ? make(TY_TUPLE) : term(result);
         main(TY_FN, flags, x, count);
+    }
+    // The `impl Trait` or `async fn` at this word of an item
+    LX u32 all_params(u32 item) const { u32 n = params_before(item) + own_params(item); for (u32 x = l.made_head[item]; x != NONE; x = l.made_next[x]) n++; return n; }
+    LX u32 hidden(u32 item, u32 word, u32 result) {
+        u32 x[MAX_ARGS];
+        const u32 n = all_params(item);
+        if (n + 1 > MAX_ARGS) { left = true; return term(item); }
+        for (u32 k = 0; k < n; k++) x[k] = make(TY_PARAM, k);
+        x[n] = result;
+        return make(TY_OPAQUE, t.foreign + 2 * word, x, n + (result != NONE));
+    }
+    LX bool is_async(u32 j) const { // a function
+        const Item& it = around.items[which[j]];
+        for (u32 i = it.start; i < it.name; i++) if (at(i) == K_ASYNC) return true;
+        return false;
     }
     LX void item(u32 j) {
         const u32 k = item_kind(j);
@@ -623,8 +639,9 @@ struct Types : Bodies {
                 if (kind(c - 1) == N_GROUP && nodes[c - 1].end == IN_PARAMS) params = c - 1;
                 else if (is_type(kind(c - 1)) && after_arrow(c - 1)) result = c - 1;
             }
-            bool async = false, safe = false;
-            for (u32 i = it.start; i < it.name; i++) { async |= at(i) == K_ASYNC; safe |= at(i) == K_SAFE; }
+            bool safe = false;
+            const bool async = is_async(j);
+            for (u32 i = it.start; i < it.name; i++) safe |= at(i) == K_SAFE;
             const u32 mod = owner[j];
             if (item_kind(mod) == I_FOREIGN_MOD) {
                 const u32 start = around.items[which[mod]].start;
@@ -738,7 +755,7 @@ struct Types : Bodies {
         case Y_VARIADIC: main(TY_VARIADIC); return;
         case Y_PATH: path(j); return;
         case Y_OBJECT: object(j); return;
-        case Y_IMPL: { const u32 f = made_for(j); if (f == NONE) main(TY_OPAQUE); else main(TY_PARAM, made_number(j, f)); return; }
+        case Y_IMPL: { const u32 f = made_for(j); if (f == NONE) { const u32 o = item_around(j); if (o == NONE) main(TY_OPAQUE, NONE); else same(hidden(o, from(j), NONE)); } else main(TY_PARAM, made_number(j, f)); return; }
         case N_BOUND: trait_bound(j); return;
         case N_GENERIC: if (is_param(j)) { main(TY_PARAM, param_number(j)); return; } break;
         case N_ITEM: item(j); return;

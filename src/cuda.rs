@@ -286,6 +286,15 @@ impl Gpu {
         self.used.set(bytes);
         Ok(p)
     }
+    /// Memory that is given back right after `f`, for what needs so much that other processes would have too little.
+    pub fn with_memory<T>(&self, bytes: usize, f: impl FnOnce(DevPtr) -> R<T>) -> R<T> {
+        let mut p = 0;
+        chk("cuMemAlloc", unsafe { (self.cu.alloc)(&mut p, bytes.max(1)) })?;
+        let result = f(p);
+        let freed = chk("cuMemFree", unsafe { (self.cu.free)(p) });
+        let result = result?;
+        freed.map(|()| result)
+    }
     pub fn zeros(&self, words: usize) -> R<DevPtr> {
         let p = self.alloc(4 * words)?;
         self.fill(p, 0, words)?;

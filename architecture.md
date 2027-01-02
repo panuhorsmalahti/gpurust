@@ -315,7 +315,9 @@ First collect all item signatures, then check bodies in parallel, one per warp:
 - [x] Defaults, aliases and needed traits of other crates, from rustc's metadata
 - [x] Tables of all impls, with those of other crates and the derives of the standard library
 - [x] Trait solving: which types have which traits, and what associated types are
-- [ ] The type behind `impl Trait`, and its auto traits
+- [x] What `impl Trait` and `async fn` promise: their bounds
+- [ ] The type behind `impl Trait`, and its auto traits (needs bodies)
+- [ ] Remembering answers per type: long searches, such as `Send` for the types of syn, still run on the CPU and take most of the time there
 - [ ] Evaluating constants in types, such as array lengths
 - [ ] Bodies: inference variables, literals, operators and patterns
 - [ ] Bodies: fields, method calls and automatic dereferencing
@@ -349,11 +351,14 @@ What other crates have, such as defaults, aliases and the traits that a trait ne
 
 1. A goal is `Vec<T>: Clone`, or `<I as Iterator>::Item` with the type that it has to be. Goals are in a list that is gone through until nothing changes. A goal with one candidate is replaced by what that needs.
 2. With several candidates, each is tried with a list of its own, and undone. rustc's rules then decide between those that are left.
-3. What exceeds a limit has no answer. Threads start with little room, and the few types that need more are done again with more.
+3. Automatic traits such as `Send` follow all fields, and types can have each other as fields. A goal that is already in the list is not added again.
+4. GPU threads get little room and 500 steps for each question. Types that need more go to the CPU, which runs the same code with 20,000 steps, since one GPU thread is much slower at a long search. What exceeds that has no answer.
 
-`tests/names.sh` asks for every type in every signature which of 33 traits it has, such as `Copy`, `Send` and `Iterator`, and what its associated types are. For the 96 crates, the 2.7 million pairs of a type and a trait are the same as rustc's. Less than 1% of the questions have no answer, mostly about `impl Trait`.
+Nothing in the kernels may call itself: the compiler then reserves too little stack without a warning, and threads fault, sometimes only when the GPU's memory is nearly full.
 
-Next are the types behind `impl Trait`, and then bodies.
+`tests/names.sh` asks for every type in every signature which of 33 traits it has, such as `Copy`, `Send` and `Iterator`, and what its associated types are. For the 96 crates, the 2.7 million pairs of a type and a trait are the same as rustc's, on the GPU and on the CPU. 2,615 questions have no answer, 11 of them because of limits, and the others mostly since they depend on the type behind `impl Trait`. 895 types are left out, mostly because they have constants in them that need evaluating.
+
+Next are bodies.
 
 Known dependencies between bodies: `impl Trait` return types, auto-trait leakage through them, and constants used in types. These need ordering or deferral.
 

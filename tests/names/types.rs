@@ -117,3 +117,27 @@ mod solving {
     pub fn others(_: (), _: (u8, String), _: &(u8, [u8]), _: fn(u8) -> Rc<u8>, _: unsafe extern "C" fn(), _: !, _: [String; 4], _: &[Rc<u8>], _: BTreeMap<String, Vec<Option<u8>>>, _: HashMap<u8, Rc<str>>, _: &mut str, _: &Tail<[u8]>, _: Tail<u8>) {}
     pub fn bounds<T>(_: Tail<T>, _: Vec<T>, _: &T) where Tail<T>: Copy, for<'a> &'a T: IntoIterator<Item = &'a u8>, Vec<T>: Into<String> {}
 }
+
+// What is known of types behind `impl Trait` and `async fn`
+mod opaque {
+    use std::{fmt::{Debug, Display}, future::Future, ops::Deref};
+    pub fn one() -> impl Iterator<Item = u8> + Clone { 0..3 }
+    pub fn nested<T: Clone>(t: T) -> Option<impl Iterator<Item = impl Debug + Copy> + use<T>> { let _ = t; Some([1, 2].into_iter()) }
+    pub fn both<T: Ord, U>(t: T, _: U) -> (impl Into<String>, impl Deref<Target = T>) { ("", Box::new(t)) }
+    pub fn unsized_() -> Box<impl Display + ?Sized> { let b: Box<str> = "".into(); b }
+    pub async fn later<T: Debug>(t: T, _: impl Copy) -> Vec<T> { vec![t] }
+    pub async fn nothing() {}
+    pub struct Holds<T>(T);
+    impl<T: Clone> Holds<T> {
+        pub fn all<'a>(&'a self) -> impl DoubleEndedIterator<Item = &'a T> + 'a { std::iter::once(&self.0) }
+        pub async fn wait(&self, _: u8) -> Result<T, String> { Ok(self.0.clone()) }
+        pub fn future(self) -> impl Future<Output = Option<T>> + Send where T: Send { async move { Some(self.0) } }
+    }
+    pub fn item_clone() -> std::iter::Peekable<impl Iterator<Item: Clone> + Clone> { [1u8].into_iter().peekable() }
+    // A cycle with an ordinary trait in it is not allowed, even if it starts at an automatic one.
+    pub struct Auto<T>(*const T);
+    pub struct Ordinary<T>(T);
+    unsafe impl<T> Send for Auto<T> where Ordinary<T>: Clone {}
+    impl<T> Clone for Ordinary<T> where Auto<T>: Send { fn clone(&self) -> Self { loop {} } }
+    pub fn cycle(_: Auto<u8>, _: Ordinary<u8>, _: (Auto<u8>, Ordinary<u8>)) {}
+}

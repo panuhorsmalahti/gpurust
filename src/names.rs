@@ -38,6 +38,7 @@ struct Names {
 pub struct Places { pub root: u32, pub all_crates: u32, pub extern_prelude: u32, pub prelude: u32, pub primitives: u32 }
 
 unsafe extern "C" {
+    fn cpu_check(world: *const SolveInput, questions: *const Question, question_count: u32, list: *mut Checked, count: u32, used: u32, parts_to: *mut std::ffi::c_void, keep_parts: extern "C" fn(*mut std::ffi::c_void, *const Part, u32));
     fn cpu_items(words: *const Word, n: u32, items: *mut Item) -> u32;
     fn cpu_all_items(s: *const u8, words: *const Word, n: u32, from: u32, items: *const Item, count: u32, out: *mut Item) -> u32;
     fn cpu_scopes(s: *const u8, words: *const Word, n: u32, items: *const Item, count: u32, crates: *const Crate, crate_count: u32, foreign: u32, root: u32,
@@ -84,7 +85,7 @@ pub struct Part { pub kind: u32, pub value: u32, pub count: u32 }
 pub struct Fact { pub flags: u32, pub params: u32, pub consts: u32, pub parent: u32, pub conds: u32, pub cond_count: u32, pub list: u32, pub list_count: u32, pub value: u32 }
 impl Default for Fact { fn default() -> Fact { Fact { flags: 0, params: 0, consts: 0, parent: NONE, conds: 0, cond_count: 0, list: 0, list_count: 0, value: NONE } } }
 #[repr(C)]
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub struct Impl { pub fact: u32, pub of: u32, pub bound: u32, pub key: u32, pub negative: u32 }
 /// Whether all types in signatures have this trait, or what their associated type is
 #[repr(C)]
@@ -114,7 +115,7 @@ struct GpuTypes { rank: u64, param_at: u64, made_head: u64, made_next: u64, boun
 /// The same in `kernels/names.cu`
 #[repr(C)]
 #[derive(Copy, Clone)]
-struct SolveInput { parts: u64, facts: u64, fact_at: u64, foreign: u32, pad: u32, lists: u64, impls: u64, head: u64, next: u64, trait_head: u64, trait_next: u64, buckets: u32, pad2: u32, lang: u64, written: u64, written_at: u64, first_part: u32, first_list: u32, first_impl: u32, items: u32 }
+struct SolveInput { parts: u64, facts: u64, fact_at: u64, foreign: u32, pad: u32, lists: u64, impls: u64, head: u64, next: u64, trait_head: u64, trait_next: u64, buckets: u32, pad2: u32, lang: u64, written: u64, written_at: u64, first_part: u32, first_list: u32, first_impl: u32, items: u32, hidden_at: u64, lists_count: u32, pad3: u32 }
 /// `Room::words`, in bytes: what one thread needs to solve
 const fn check_room(size: usize) -> usize { 4 * ((768 * 4 + 1024 + 256 * 3 + 64 * 4 + 32 * 3 + 32 * 2 + 256 * 3) * size + 16 * 12) }
 
@@ -245,7 +246,7 @@ static NAMES: Program = Program {
     headers: &[("lexer.h", include_str!("../kernels/lexer.h")), ("items.h", include_str!("../kernels/items.h")), ("syntax.h", include_str!("../kernels/syntax.h")),
         ("macros.h", include_str!("../kernels/macros.h")), ("resolve.h", include_str!("../kernels/resolve.h")), ("bodies.h", include_str!("../kernels/bodies.h")), ("types.h", include_str!("../kernels/types.h")), ("solve.h", include_str!("../kernels/solve.h")), ("chain.h", include_str!("../kernels/chain.h")), SCAN],
     kernels: &["l_exits", "l_files", "l_roots", "l_places", "l_follow", "l_entries", "l_starts", "l_list", "i_next", "i_real", "i_items",
-        "n_steps", "n_in_modules", "n_in_bodies", "n_blocks", "n_is_item", "n_items", "n_ends", "n_largest", "n_around", "n_is_scope", "n_scopes", "n_visible", "n_collect", "n_lists", "n_definitions", "n_macros", "n_resolve", "n_answer", "n_calls", "b_parents", "b_owners", "b_constants", "b_bindings", "b_answers", "t_is_param", "t_params", "t_bounds", "t_order", "t_lower", "t_write", "s_count", "s_fill", "s_sort", "s_tables", "s_check",
+        "n_steps", "n_in_modules", "n_in_bodies", "n_blocks", "n_is_item", "n_items", "n_ends", "n_largest", "n_around", "n_is_scope", "n_scopes", "n_visible", "n_collect", "n_lists", "n_definitions", "n_macros", "n_resolve", "n_answer", "n_calls", "b_parents", "b_owners", "b_constants", "b_bindings", "b_answers", "t_is_param", "t_params", "t_bounds", "t_order", "t_lower", "t_write", "s_hides", "s_count", "s_fill", "s_sort", "s_tables", "s_check",
         "k_scan_reduce", "k_scan_totals", "k_scan_apply"],
 };
 
@@ -409,42 +410,57 @@ impl GpuNames {
                     fn room<T: Copy>(g: &Gpu, v: &[T], more: usize) -> R<u64> { let p = g.alloc((size_of::<T>() * (v.len() + more)).max(1))?; g.upload(p, v)?; Ok(p) }
                     let parts = room(g, &f.parts, size)?;
                     g.upload(parts + size_of_val(&f.parts[..]) as u64, &signatures)?;
-                    let (facts, fact_at, lang) = (room(g, &f.facts, count)?, none(n)?, put(g, &f.lang)?);
-                    let mut s = SolveInput { parts, facts, fact_at, foreign: things as u32, pad: 0, lists: 0, impls: 0, head: 0, next: 0, trait_head: 0, trait_next: 0, buckets: 1, pad2: 0, lang, written: out, written_at: at,
-                        first_part: f.parts.len() as u32, first_list: f.lists.len() as u32, first_impl: f.impls.len() as u32, items: count as u32 };
+                    let hidden_at = g.zeros(nodes + 1)?;
+                    let mut s = SolveInput { parts, facts: put(g, &f.facts)?, fact_at: none(n)?, foreign: things as u32, pad: 0, lists: 0, impls: 0, head: 0, next: 0, trait_head: 0, trait_next: 0, buckets: 1, pad2: 0, lang: put(g, &f.lang)?, written: out, written_at: at,
+                        first_part: f.parts.len() as u32, first_list: f.lists.len() as u32, first_impl: f.impls.len() as u32, items: count as u32, hidden_at, lists_count: 0, pad3: 0 };
                     let si = put(g, &[s])?;
-                    let (sizes, impl_at, check_at, filled) = (g.zeros(2 * count + 1)?, g.zeros(nodes + 1)?, g.zeros(nodes + 1)?, g.zeros(2 * count + 1)?);
+                    g.run("s_hides", nodes, &[input, known, b, t, si, hidden_at])?;
+                    let owners = count + total(hidden_at, nodes)?;
+                    (s.facts, s.lists_count) = (room(g, &f.facts, owners)?, owners as u32);
+                    g.upload(si, &[s])?;
+                    let (sizes, impl_at, check_at, filled) = (g.zeros(2 * owners + 1)?, g.zeros(nodes + 1)?, g.zeros(nodes + 1)?, g.zeros(2 * owners + 1)?);
                     g.run("s_count", nodes, &[input, known, b, t, si, sizes, impl_at, check_at, left])?;
-                    let (more, new, jobs) = (total(sizes, 2 * count)?, total(impl_at, nodes)?, total(check_at, nodes)?);
+                    let (more, new, jobs) = (total(sizes, 2 * owners)?, total(impl_at, nodes)?, total(check_at, nodes)?);
                     let impls = f.impls.len() + new;
                     s.buckets = impls.next_power_of_two() as u32;
                     (s.lists, s.impls) = (room(g, &f.lists, more)?, room(g, &f.impls, new)?);
                     (s.head, s.next, s.trait_head, s.trait_next) = (none(s.buckets as usize)?, none(impls)?, none(s.buckets as usize)?, none(impls)?);
                     g.upload(si, &[s])?;
                     let list = g.alloc(8 * jobs.max(1))?;
-                    g.run("s_fill", nodes, &[input, known, b, t, si, sizes, filled, impl_at, check_at, facts, fact_at, s.lists, s.impls, list, left])?;
+                    g.run("s_fill", nodes, &[input, known, b, t, si, sizes, filled, impl_at, check_at, s.facts, s.fact_at, s.lists, s.impls, list, left])?;
                     if g.download::<u32>(left, 1)?[0] != 0 { return Ok(None) }
-                    g.run("s_sort", count, &[si, sizes, s.lists])?;
+                    g.run("s_sort", owners, &[si, sizes, s.lists])?;
                     g.run("s_tables", impls, &[si, impls as u64, s.head, s.next, s.trait_head, s.trait_next])?;
                     // A kernel must not run for too long where the GPU also draws the screen.
-                    const WORKERS: [(usize, usize); 2] = [(8192, 2), (1024, 16)]; // and the size of their rooms
+                    // Few enough that several processes have room on the GPU.
+                    const WORKERS: usize = 2048;
                     const AT_ONCE: usize = 16384;
-                    let (rooms, questions, answers) = (g.alloc(WORKERS.map(|(n, size)| n * check_room(size)).into_iter().max().unwrap())?, put(g, &f.questions)?, g.alloc(size_of::<Checked>() * jobs.max(1))?);
+                    let workers = WORKERS.min(jobs);
+                    let (questions, answers) = (put(g, &f.questions)?, g.alloc(size_of::<Checked>() * jobs.max(1))?);
                     let mut size = 64 * jobs + 4096;
                     loop {
                         let (to, state) = (g.alloc(size_of::<Part>() * size)?, g.zeros(3)?);
-                        for (again, (workers, room_size)) in WORKERS.into_iter().enumerate() {
-                        if again > 0 && g.download::<u32>(state + 8, 1)?[0] == 0 { break }
-                        for from in (0..jobs).step_by(AT_ONCE) {
-                            let end = (from + AT_ONCE).min(jobs);
-                            g.upload(state, &[from as u32])?;
-                            g.run("s_check", workers, &[input, known, b, t, si, list, end as u64, questions, f.questions.len() as u64, rooms, room_size as u64, again as u64, state, answers, to, size as u64, workers as u64])?;
-                            g.download::<u32>(state, 1)?;
-                        }
-                        }
+                        g.with_memory(workers * check_room(2), |rooms| {
+                            for from in (0..jobs).step_by(AT_ONCE) {
+                                let end = (from + AT_ONCE).min(jobs);
+                                g.upload(state, &[from as u32])?;
+                                g.run("s_check", workers, &[input, known, b, t, si, list, end as u64, questions, f.questions.len() as u64, rooms, state, answers, to, size as u64, workers as u64])?;
+                                g.download::<u32>(state, 1)?;
+                            }
+                            Ok(())
+                        })?;
                         let used = g.download::<u32>(state + 4, 1)?[0] as usize;
                         if used > size { size = used; continue }
                         (checked, checked_parts) = (g.download(answers, jobs)?, g.download(to, used)?);
+                        if g.download::<u32>(state + 8, 1)?[0] > 0 {
+                            let (parts, facts, fact_at, lists) = (g.download::<Part>(s.parts, f.parts.len() + signatures.len())?, g.download::<Fact>(s.facts, f.facts.len() + owners)?, g.download::<u32>(s.fact_at, n)?, g.download::<u32>(s.lists, f.lists.len() + more)?);
+                            let (all, head, next) = (g.download::<Impl>(s.impls, impls)?, g.download::<u32>(s.head, s.buckets as usize)?, g.download::<u32>(s.next, impls)?);
+                            let (trait_head, trait_next) = (g.download::<u32>(s.trait_head, s.buckets as usize)?, g.download::<u32>(s.trait_next, impls)?);
+                            let here = SolveInput { parts: parts.as_ptr() as u64, facts: facts.as_ptr() as u64, fact_at: fact_at.as_ptr() as u64, lists: lists.as_ptr() as u64, impls: all.as_ptr() as u64, head: head.as_ptr() as u64, next: next.as_ptr() as u64,
+                                trait_head: trait_head.as_ptr() as u64, trait_next: trait_next.as_ptr() as u64, lang: f.lang.as_ptr() as u64, ..s };
+                            let to = (&raw mut checked_parts).cast();
+                            unsafe { cpu_check(&here, f.questions.as_ptr(), f.questions.len() as u32, checked.as_mut_ptr(), jobs as u32, used as u32, to, keep) }
+                        }
                         break
                     }
                 }

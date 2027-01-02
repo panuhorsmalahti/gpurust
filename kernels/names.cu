@@ -286,12 +286,16 @@ extern "C" __global__ void t_write(const Node* nodes, u32 count, u32 first_node,
 }
 
 // --- traits --- see check_types, which has the same steps
-struct SolveInput { World world; const Part* written; const u32* written_at; u32 first_part, first_list, first_impl, items; };
+struct SolveInput { World world; const Part* written; const u32* written_at; u32 first_part, first_list, first_impl, items; const u32* hidden_at; u32 lists, pad; }; // lists: how many facts have some
 static __device__ LocalFacts local_facts(const Input& in, const Meaning* known, const BodiesInput& b, const TypesInput& x, const SolveInput& s) {
     LocalFacts r;
     (Types&)r = types(in, known, b, x);
-    r.written = s.written; r.written_at = s.written_at; r.first_part = s.first_part; r.foreign_facts = s.world.facts;
+    r.written = s.written; r.written_at = s.written_at; r.first_part = s.first_part; r.foreign_facts = s.world.facts; r.hidden_at = s.hidden_at; r.items = s.items;
     return r;
+}
+extern "C" __global__ void s_hides(const Input* in, const Meaning* known, const BodiesInput* b, const TypesInput* x, const SolveInput* s, u32* hides) {
+    const u32 j = self();
+    if (j < b->node_count) hides[j] = local_facts(*in, known, *b, *x, *s).hides(j);
 }
 // How much each item has: conditions, and then fields or associated types. And how many impls each node makes, and how many types there are to check
 extern "C" __global__ void s_count(const Input* in, const Meaning* known, const BodiesInput* b, const TypesInput* x, const SolveInput* s, u32* sizes, u32* impls, u32* checks, u32* left) {
@@ -316,6 +320,12 @@ extern "C" __global__ void s_fill(const Input* in, const Meaning* known, const B
     if (c != NONE) lists[starts[2 * c] + atomicAdd(&filled[2 * c], 1)] = r.place(j);
     if (m != NONE) r.member(j, lists + starts[2 * m + 1] + atomicAdd(&filled[2 * m + 1], r.member_size(j)));
     for (u32 k = check_at[j]; k < check_at[j + 1]; k++) { jobs[2 * k] = j; jobs[2 * k + 1] = k - check_at[j]; }
+    if (r.hides(j)) {
+        const u32 i = s->items + s->hidden_at[j];
+        Fact f = r.hidden_fact(j);
+        f.conds = s->first_list + starts[2 * i]; f.cond_count = starts[2 * i + 1] - starts[2 * i];
+        facts[foreign + i] = f; fact_at[r.hidden_word(j)] = foreign + i;
+    }
     if (r.kind(j) != N_ITEM || r.which[j] == NONE) return;
     const u32 i = r.which[j];
     Fact f = r.fact(j);
@@ -330,7 +340,7 @@ extern "C" __global__ void s_fill(const Input* in, const Meaning* known, const B
 // Puts the lists of each item in order
 extern "C" __global__ void s_sort(const SolveInput* s, const u32* starts, u32* lists) {
     const u32 i = self();
-    if (i >= s->items) return;
+    if (i >= s->lists) return;
     lists += s->first_list;
     for (u32 side = 0; side < 2; side++) {
         const bool pairs = side && !(s->world.facts[s->world.foreign + i].flags & W_ADT);
@@ -351,27 +361,27 @@ extern "C" __global__ void s_tables(const World* w, u32 count, u32* head, u32* n
     trait_next[i] = atomicExch(&trait_head[impl_bucket(x.trait, 0, w->buckets)], i);
 }
 // Each thread takes types to check until none are left. Those of one item are next to each other, and share what is known inside of it.
-// again: only those that had no room before
+// Of what does not fit it leaves the type and the item for cpu_check.
 extern "C" __global__ void s_check(const Input* in, const Meaning* known, const BodiesInput* b, const TypesInput* x, const SolveInput* s, const u32* jobs, u32 end, const Question* questions, u32 question_count,
-                                   u32* rooms, u32 size, u32 again, u32* state, Checked* out, Part* parts, u32 parts_room, u32 workers) {
+                                   u32* rooms, u32* state, Checked* out, Part* parts, u32 parts_room, u32 workers) {
     const u32 me = self();
     if (me >= workers) return;
     LocalFacts r = local_facts(*in, known, *b, *x, *s);
     Room room;
-    room.place(rooms + me * Room::words(size), size);
+    room.place(rooms + me * Room::words(SMALL_ROOM), SMALL_ROOM);
     Checker c;
-    u32 last = NONE;
+    u32 last = NONE, env = NONE;
     for (;;) {
         const u32 i = atomicAdd(&state[0], 1);
         if (i >= end) return;
-        if (again && !(out[i].flags & 8)) continue;
         const u32 j = jobs[2 * i], k = jobs[2 * i + 1];
-        if (j != last) { c.start(s->world, &room); c.environment(r.fact_of(r.kind(j) == N_ITEM ? j : r.owner[j])); c.no_environment = c.over; last = j; }
+        if (j != last) { c.start(s->world, &room); env = r.fact_of(r.kind(j) == N_ITEM ? j : r.owner[j]); c.environment(env); c.no_environment = c.over; last = j; }
         Checked y = {j, k, 0, {}, 0, 0};
         u32 at;
         c.parts_of(r.place(j), k, at, r.item_kind(j) == I_FN);
+        const u32 type = at;
         y.type_count = c.check(at, questions, question_count, y, room.out, room.out_room());
-        if (c.lacked && size < BIG_ROOM) { out[i].flags = 8; atomicAdd(&state[2], 1); last = NONE; continue; }
+        if (c.lacked) { y = {j, k, 8, {env}, type, 0}; out[i] = y; atomicAdd(&state[2], 1); last = NONE; continue; }
         y.types = atomicAdd(&state[1], y.type_count);
         if (y.types + y.type_count <= parts_room) for (u32 q = 0; q < y.type_count; q++) parts[y.types + q] = room.out[q];
         out[i] = y;

@@ -8,10 +8,10 @@ enum {
     TY_VAR = TY_WITH + 1, // value: its number. Not known yet
     TY_RIGID,             // like TY_PROJECTION, where nothing more is known: T::Item
 };
-enum FactFlags : u32 { W_INT = 1, W_FLOAT = 2, W_STR = 4, W_STRUCT = 8, W_ADT = 16, W_PHANTOM = 32, W_EXTERN_TYPE = 64, W_TRAIT = 128, W_AUTO = 256, W_TRAIT_ALIAS = 512, W_DERIVE = 1024 /* value: the trait */ };
+enum FactFlags : u32 { W_INT = 1, W_FLOAT = 2, W_STR = 4, W_STRUCT = 8, W_ADT = 16, W_PHANTOM = 32, W_EXTERN_TYPE = 64, W_TRAIT = 128, W_AUTO = 256, W_TRAIT_ALIAS = 512, W_DERIVE = 1024 /* value: the trait */, W_OPAQUE = 2048, W_ASYNC = 4096 };
 // Traits and others that the language knows, by their place in World::lang
 enum Lang : u32 { L_SIZED, L_META_SIZED, L_POINTEE_SIZED, L_COPY, L_CLONE, L_FN_ONCE, L_FN_MUT, L_FN, L_OUTPUT, L_TUPLE, L_POINTEE, L_METADATA, L_DISCRIMINANT_KIND, L_DISCRIMINANT, L_DESTRUCT,
-    L_UNSIZE, L_FN_PTR, L_USIZE, L_U8, L_COUNT };
+    L_UNSIZE, L_FN_PTR, L_FUTURE, L_FUTURE_OUTPUT, L_USIZE, L_U8, L_COUNT };
 // What is known of a struct, trait, function, impl and so on. Types are places in World::parts, and lists are in World::lists.
 struct Fact {
     u32 flags, params;       // params: with those of the impl or trait around it
@@ -50,8 +50,10 @@ struct Cand { u32 kind, what, result; };
 struct Snap { u32 terms, args, vars, trail, goals; };
 struct Frame { u32 first, next; bool progress, unsure, outer_unsure; Snap snap; u32 cand, cand_end, now, goal; };
 
-// Most need little room, so threads start with a small one, and what does not fit is done again with BIG_ROOM.
+// Most need little room and few steps, and get SMALL_ROOM on the GPU. The others are long searches with one step after the other, for
+// which a thread of the GPU is too slow: the CPU does those, with BIG_ROOM.
 #define BIG_ROOM 16u
+#define SMALL_ROOM 2u
 enum { SPARE_ARGS = 256 };
 struct Room {
     u32 size;
@@ -62,6 +64,7 @@ struct Room {
     LX u32 goal_room() const { return 64 * size; }
     LX u32 cand_room() const { return 32 * size; }
     LX u32 deep() const { return 16; }
+    LX u32 patience() const { return size < BIG_ROOM ? 500 : 20000; } // steps for one question
     LX u32 bound_room() const { return 32 * size; }
     LX u32 out_room() const { return 256 * size; }
     // In words. The same as in names.rs
@@ -84,14 +87,15 @@ struct Solver {
     u64 unsized_params, no_size; // of the item whose bounds count: those with ?Sized, and those with PointeeSized
     bool over, unsure;   // over: too much for the room. unsure: has something in it that is not known here
     bool infer;          // whether _ is a new variable
-    u32 alias, alias_term; // while reading the bounds of an associated type: itself
+    u32 alias, alias_term; // while reading the bounds of an associated type or `impl Trait`: itself
+    u32 around, around_term; // the one that it is an associated type of, if that has the bounds
     u32 steps;
 
     LX void start(const World& world, Room* room) {
         w = world; r = room; t = r->t; a = r->a;
         nt = 1; na = SPARE_ARGS; t[0] = {TY_NONE, 0, 0, 0};
         nv = trail = goal_count = cand_count = bound_count = equal_count = env_bounds = env_equals = steps = 0;
-        from = alias = NONE; unsized_params = no_size = 0; over = unsure = infer = false;
+        from = alias = around = NONE; unsized_params = no_size = 0; over = unsure = infer = false;
     }
     // --- terms ---
     LX u32 term(u32 kind, u32 value, u32 count) {
@@ -108,7 +112,23 @@ struct Solver {
     LX u32 shallow(u32 x) const { while (t[x].kind == TY_VAR && r->bind[t[x].value] != NONE) x = r->bind[t[x].value]; return x; }
     LX u32 arg(u32 x, u32 k) const { return a[t[x].first + k]; }
     LX u32 self_of(u32 bound) const { return shallow(arg(bound, 0)); }
-    LX void goal(u32 x, u32 target) { if (goal_count == r->goal_room()) { over = true; return; } r->goals[goal_count++] = {x, target, from, 0}; }
+    LX bool automatic(u32 bound) const { return t[bound].kind == TY_BOUND && ((w.fact(t[bound].value).flags & W_AUTO) || same_trait(t[bound].value, L_SIZED) || same_trait(t[bound].value, L_META_SIZED)); }
+    // Whether this is in the list already. Types that have each other as fields would otherwise fill it. Only for traits where a type may
+    // need itself, and only if that is so for all goals that led here: with others in between, it would be a cycle that is not allowed.
+    LX bool repeated(u32 x) {
+        if (!automatic(x)) return false;
+        u32 depth = 0;
+        for (u32 p = from; p != NONE; p = r->goals[p].parent) if (!automatic(r->goals[p].term) || ++depth == 64) return false;
+        const u32 self = self_of(x);
+        for (u32 p = 0; p < goal_count; p++) {
+            const u32 o = r->goals[p].term;
+            if (t[o].kind != TY_BOUND || t[o].value != t[x].value) continue;
+            const u32 other = self_of(o);
+            if (t[other].kind == t[self].kind && t[other].value == t[self].value && unify(o, x, true)) return true;
+        }
+        return false;
+    }
+    LX void goal(u32 x, u32 target) { if (target == NONE && repeated(x)) return; if (goal_count == r->goal_room()) { over = true; return; } r->goals[goal_count++] = {x, target, from, 0}; }
     LX u32 project(u32 x) { const u32 v = fresh(); goal(x, v); return v; }
     LX void skip(u32& at) const { for (u32 left = 1; left; left--) left += w.parts[at++].count; }
     // Makes terms of the parts at `at`. params: where in `a` the parameters are, or NONE to keep them. Associated types become variables
@@ -121,12 +141,12 @@ struct Solver {
             u32 x, in;
             bool open = false;
             if (p.kind == TY_PARAM && params != NONE) in = x = a[params + p.value];
-            else if (p.kind == TY_PROJECTION && p.value == alias) { at--; skip(at); in = x = alias_term; }
+            else if ((p.kind == TY_PROJECTION || p.kind == TY_OPAQUE) && (p.value == alias || p.value == around)) { at--; skip(at); in = x = p.value == alias ? alias_term : around_term; }
             else if (p.kind == TY_INFER && infer && !(depth && stack[depth - 1].object)) in = x = fresh();
             else {
                 in = x = term(p.kind, p.value, p.count);
                 if (p.kind == TY_PROJECTION && !(raw && first)) in = project(x);
-                if (p.kind == TY_NONE || p.kind == TY_OPAQUE) unsure = true;
+                if (p.kind == TY_NONE || (p.kind == TY_OPAQUE && p.value == NONE)) unsure = true;
                 open = p.count > 0;
             }
             const bool object = p.kind == TY_BOUND && depth > 0;
@@ -151,11 +171,12 @@ struct Solver {
         }
         return false;
     }
-    LX bool set(u32 v, u32 x) { // v: the term of a variable
+    // v: the term of a variable. Must not call itself, like everything here: the stack of GPU threads is then too small, without a warning.
+    LX bool set(u32 v, u32 x) {
+        if (t[x].kind == TY_VAR && r->var_kind[t[v].value] && !r->var_kind[t[x].value]) { const u32 a = v; v = x; x = a; }
         const u32 k = t[v].value, kind = r->var_kind[k];
         if (t[x].kind == TY_VAR) {
             const u32 other = r->var_kind[t[x].value];
-            if (kind && !other) return set(x, v);
             if (kind && other && kind != other) return false;
         } else if (kind) { if (t[x].kind != TY_THING || !(w.fact(t[x].value).flags & (kind == 1 ? W_INT : W_FLOAT))) return false; }
         else if (occurs(k, x)) return false;
@@ -178,7 +199,7 @@ struct Solver {
                 if (only || !(p.kind == TY_VAR ? set(x, y) : set(y, x))) return false;
                 continue;
             }
-            if (p.kind == TY_NONE || q.kind == TY_NONE || p.kind == TY_CONST || q.kind == TY_CONST || (p.kind == q.kind && (p.kind == TY_LITERAL || p.kind == TY_OPAQUE))) { if (only) return false; unsure = true; continue; }
+            if (p.kind == TY_NONE || q.kind == TY_NONE || p.kind == TY_CONST || q.kind == TY_CONST || (p.kind == q.kind && p.kind == TY_LITERAL)) { if (only) return false; unsure = true; continue; }
             if (p.kind != q.kind) return false;
             if (p.kind == TY_DYN) { // in any order
                 for (u32 side = 0; side < 2; side++) {
@@ -221,7 +242,7 @@ struct Solver {
             const u32 size = about_size(p, b);
             if (size) { if (which == ALL && s.kind == TY_PARAM && s.value < 64) { unsized_params |= 1ull << s.value; if (size == 2) no_size |= 1ull << s.value; } continue; }
             if (which == OF_TRAIT && !about_self(s) && !(p.value & 4)) continue;
-            if (which == OF_ALIAS && !(s.kind == TY_PROJECTION && s.value == alias)) continue;
+            if (which == OF_ALIAS && !((s.kind == TY_PROJECTION || s.kind == TY_OPAQUE) && s.value == alias)) continue;
             add_bound(read(at, params), first);
             for (u32 k = 1; k < p.count; k++) {
                 at++;
@@ -284,14 +305,25 @@ struct Solver {
         return ok;
     }
     LX void from_list(u32 b, u32 kind, u32 first, u32 end) { for (u32 k = first; k < end; k++) if (t[r->bounds[k]].value == t[b].value && could_match(b, kind, r->bounds[k])) candidate(kind, r->bounds[k]); }
-    // The bounds of the associated type `self`, after those of the environment
-    LX void alias_bounds(u32 self) {
+    LX u32 alias_params(u32 self) {
+        if (t[self].kind == TY_OPAQUE) return t[self].first;
         const u32 trait = arg(self, 0), n = t[trait].count, own = t[self].count - 1, params = slice(n + own);
         for (u32 k = 0; k < n; k++) a[params + k] = arg(trait, k);
         for (u32 k = 0; k < own; k++) a[params + n + k] = arg(self, 1 + k);
+        return params;
+    }
+    // The bounds of the associated type or `impl Trait` `self`, after those of the environment
+    LX void alias_bounds(u32 self) {
         alias = t[self].value; alias_term = self;
-        conditions(w.fact(alias), params, OF_ALIAS, env_bounds);
-        alias = NONE;
+        conditions(w.fact(alias), alias_params(self), OF_ALIAS, env_bounds);
+        // And for Item in `impl Iterator<Item: Trait>`
+        for (u32 o = self; t[o].kind == TY_RIGID;) {
+            o = self_of(arg(o, 0));
+            if (t[o].kind != TY_RIGID && t[o].kind != TY_OPAQUE) break;
+            around = t[o].value; around_term = o;
+            conditions(w.fact(around), alias_params(o), OF_ALIAS, env_bounds);
+        }
+        alias = around = NONE;
         elaborate(env_bounds);
     }
     LX void object_bounds(u32 self) {
@@ -343,11 +375,11 @@ struct Solver {
         }
         case TY_TUPLE: if (x.count) need(b, a[x.first + x.count - 1]); return R_YES;
         case TY_PARAM: if (meta ? !(x.value < 64 && no_size >> x.value & 1) : sized_param(self)) return R_YES; break;
-        case TY_RIGID: {
+        case TY_RIGID: case TY_OPAQUE: {
             if (meta) return R_YES;
             const Fact& f = w.fact(x.value);
             bool may_not = false;
-            for (u32 c = 0; c < f.cond_count; c++) { const u32 at = w.lists[f.conds + c]; may_not |= w.parts[at].kind == TY_CONDITION && w.parts[at].value & 3 && w.parts[at + 2].kind == TY_PROJECTION && w.parts[at + 2].value == x.value; }
+            for (u32 c = 0; c < f.cond_count; c++) { const u32 at = w.lists[f.conds + c]; may_not |= w.parts[at].kind == TY_CONDITION && w.parts[at].value & 3 && (w.parts[at + 2].kind == TY_PROJECTION || w.parts[at + 2].kind == TY_OPAQUE) && w.parts[at + 2].value == x.value; }
             if (!may_not) return R_YES;
             break;
         }
@@ -367,6 +399,7 @@ struct Solver {
         const u32 k = t[self].kind;
         if (same_trait(trait, L_COPY) || same_trait(trait, L_CLONE)) return k == TY_TUPLE || k == TY_FN || k == TY_PATTERN;
         if (is_fn(trait)) return k == TY_FN && !(t[self].value);
+        if (same_trait(trait, L_FUTURE)) return k == TY_OPAQUE && w.fact(t[self].value).flags & W_ASYNC;
         if (same_trait(trait, L_TUPLE)) return k == TY_TUPLE;
         if (same_trait(trait, L_FN_PTR)) return k == TY_FN;
         return same_trait(trait, L_DESTRUCT) || same_trait(trait, L_POINTEE) || same_trait(trait, L_DISCRIMINANT_KIND) || (w.fact(trait).flags & W_TRAIT_ALIAS);
@@ -467,6 +500,7 @@ struct Solver {
         }
         if (same_trait(trait, L_COPY) || same_trait(trait, L_CLONE)) { if (x.kind != TY_FN) constituents(b, self); return true; }
         if (!projects) return true;
+        if (same_trait(t[g.term].value, L_FUTURE_OUTPUT)) return unify(g.target, a[x.first + x.count - 1]);
         if (same_trait(t[g.term].value, L_METADATA)) {
             if (x.kind == TY_SLICE || (x.kind == TY_THING && w.fact(x.value).flags & W_STR)) return unify(g.target, term(TY_THING, w.lang[L_USIZE], 0));
             u32 last = NONE;
@@ -478,23 +512,23 @@ struct Solver {
                 goal(p, g.target);
                 return true;
             }
-            if (x.kind != TY_DYN && ((x.kind != TY_PARAM && x.kind != TY_RIGID) || sized(b, self, false) == R_YES)) return unify(g.target, term(TY_TUPLE, 0, 0));
+            if (x.kind != TY_DYN && ((x.kind != TY_PARAM && x.kind != TY_RIGID && x.kind != TY_OPAQUE) || sized(b, self, false) == R_YES)) return unify(g.target, term(TY_TUPLE, 0, 0));
         }
-        if (x.kind == TY_PARAM || x.kind == TY_RIGID) return rigid(g);
+        if (x.kind == TY_PARAM || x.kind == TY_RIGID || x.kind == TY_OPAQUE) return rigid(g);
         unsure = true;
         return true;
     }
     // Whether one of the goals that led to this one is the same, or one that is done. NONE if not
     LX u32 known(u32 gi) {
         const u32 x = r->goals[gi].term;
-        bool automatic = true;
+        bool all = true;
         u32 depth = 0;
         for (u32 p = gi; p != NONE; p = r->goals[p].parent) {
             if (++depth == 64) { over = true; return R_MAYBE; }
             const u32 o = r->goals[p].term;
             if (t[o].kind != TY_BOUND) continue;
-            automatic &= (w.fact(t[o].value).flags & W_AUTO) || same_trait(t[o].value, L_SIZED) || same_trait(t[o].value, L_META_SIZED);
-            if (p != gi && t[o].value == t[x].value && unify(o, x, true)) return automatic ? R_YES : R_NO;
+            all &= automatic(o);
+            if (p != gi && t[o].value == t[x].value && unify(o, x, true)) return all ? R_YES : R_NO;
         }
         for (u32 p = 0; p < goal_count; p++) if (p != gi && r->goals[p].done && t[r->goals[p].term].kind == TY_BOUND && t[r->goals[p].term].value == t[x].value && unify(r->goals[p].term, x, true)) return R_YES;
         return NONE;
@@ -525,7 +559,7 @@ struct Solver {
         const u32 self = self_of(b), trait = t[b].value, k = t[self].kind;
         first = cand_count;
         from = gi;
-        if (k == TY_NONE || k == TY_OPAQUE || k == TY_CONST) { unsure = true; return R_MAYBE; }
+        if (k == TY_NONE || k == TY_CONST || (k == TY_OPAQUE && t[self].value == NONE)) { unsure = true; return R_MAYBE; }
         if (k == TY_VAR && !r->var_kind[t[self].value]) return R_MAYBE;
         if (!projects) {
             const u32 x = known(gi);
@@ -543,7 +577,7 @@ struct Solver {
             if (k == TY_DYN) for (u32 i = 0; i < t[self].count; i++) { const u32 o = arg(self, i); if (t[o].kind == TY_BINDING && t[o].value == t[g.term].value) return unify(g.target, arg(o, 0)) ? R_YES : R_NO; }
         }
         from_list(b, C_BOUND, 0, env_bounds);
-        if (k == TY_RIGID || k == TY_DYN) {
+        if (k == TY_RIGID || k == TY_OPAQUE || k == TY_DYN) {
             if (k == TY_DYN) object_bounds(self); else alias_bounds(self);
             if (projects) { const u32 x = from_equals(g, b, env_equals, equal_count); if (x != NONE) { forget_bounds(); cand_count = first; return x; } }
             from_list(b, k == TY_DYN ? C_OBJECT : C_ALIAS, env_bounds, bound_count);
@@ -551,7 +585,8 @@ struct Solver {
         }
         const bool any = impls(b, self);
         if (builtin(trait, self)) candidate(C_BUILTIN, 0);
-        if (w.fact(trait).flags & W_AUTO && !any) {
+        if (w.fact(trait).flags & W_AUTO && k == TY_OPAQUE && cand_count == first) { unsure = true; return R_MAYBE; } // the body tells
+        if (w.fact(trait).flags & W_AUTO && !any && k != TY_OPAQUE) {
             if (k == TY_VAR) candidate(C_BUILTIN, 0);
             else if (!(k == TY_DYN || k == TY_PARAM || k == TY_RIGID || (k == TY_THING && w.fact(t[self].value).flags & W_EXTERN_TYPE))) candidate(C_AUTO, 0);
         }
@@ -572,6 +607,8 @@ struct Solver {
         }
         return false;
     }
+    // Whether only yes or no is asked for
+    LX bool settled(u32 x) { return t[x].kind == TY_BOUND && !has_vars(x); }
     // Whether everything that impl x is for, y is for as well
     LX bool special(u32 x, u32 y) {
         if (w.impls[x].bound == NONE || w.impls[y].bound == NONE) return false;
@@ -617,7 +654,7 @@ struct Solver {
         for (;;) {
             Frame& x = f[depth];
             u32 result;
-            if (over || ++steps > 20000) { over = true; unsure = true; return R_MAYBE; }
+            if (over || ++steps > r->patience()) { over = true; unsure = true; return R_MAYBE; }
             if (x.next == goal_count) {
                 bool waits = false;
                 for (u32 k = x.first; k < goal_count; k++) waits |= !r->goals[k].done;
@@ -656,6 +693,8 @@ struct Solver {
                 Frame& up = f[depth];
                 if (won == NONE) { if (any) { up.next++; break; } result = R_NO; continue; }
                 const Cand c = r->cands[won];
+                // Solving it again would add nothing, and doubles the work of each level.
+                if (c.result == R_YES && settled(r->goals[y.goal].term)) { r->goals[y.goal].done = 1; up.progress = true; up.next++; break; }
                 if (commit(y.goal, c)) { r->goals[y.goal].done = 1; up.progress = true; up.next++; break; }
                 result = R_NO;
             }
@@ -699,11 +738,21 @@ struct LocalFacts : Types {
 
     LX u32 place(u32 j) const { return first_part + written_at[j]; }
     LX u32 fact_of(u32 j) const { return j == NONE ? NONE : t.foreign + which[j]; }
-    // The item that bound j is a condition of, or NONE
+    const u32* hidden_at; u32 items; // the facts of `impl Trait` come after those of items
+    // Whether node j makes a type that only its traits are known of
+    LX bool hides(u32 j) const { return kind(j) == Y_IMPL ? made_for(j) == NONE && item_around(j) != NONE && which[item_around(j)] != NONE : item_kind(j) == I_FN && is_async(j); }
+    LX u32 hidden_word(u32 j) const { return kind(j) == Y_IMPL ? from(j) : around.items[which[j]].name - 1; }
+    LX Fact hidden_fact(u32 j) const {
+        const u32 i = kind(j) == Y_IMPL ? item_around(j) : j;
+        Fact f = fact(i);
+        f.flags = W_OPAQUE | (kind(j) == Y_IMPL ? 0u : (u32)W_ASYNC); f.parent = f.value = NONE;
+        return f;
+    }
+    // What bound j is a condition of, by its place after the facts of other crates, or NONE
     LX u32 condition_of(u32 j) const {
         if (kind(j) != N_BOUND) return NONE;
         u32 p = parent[j];
-        for (; p != NONE && kind(p) != N_ITEM; p = parent[p]) if (kind(p) == Y_OBJECT || (kind(p) == Y_IMPL && made_for(p) == NONE)) return NONE;
+        for (; p != NONE && kind(p) != N_ITEM; p = parent[p]) { if (kind(p) == Y_OBJECT) return NONE; if (kind(p) == Y_IMPL && made_for(p) == NONE) return hides(p) ? items + hidden_at[p] : NONE; }
         if (p == NONE || which[p] == NONE) return NONE;
         if (item_kind(p) == I_IMPL) { u32 type, trait; impl_parts(p, type, trait); if (trait == j) return NONE; }
         return which[p];
@@ -729,8 +778,7 @@ struct LocalFacts : Types {
     LX Fact fact(u32 j) const {
         Fact f = {0, 0, 0, NONE, 0, 0, 0, 0, NONE};
         const u32 k = item_kind(j), own = own_params(j), before = params_before(j);
-        f.params = before + own;
-        for (u32 x = l.made_head[j]; x != NONE; x = l.made_next[x]) f.params++;
+        f.params = all_params(j);
         for (u32 i = 0; i < own; i++) { const u32 p = from(l.param_at[l.rank[first(j)] + i]); if (before + i < 32 && p && at(p - 1) == K_CONST) f.consts |= 1u << (before + i); }
         f.parent = fact_of(outer(j));
         if (has_fields(k)) f.flags = W_ADT | (k == I_STRUCT ? (u32)W_STRUCT : 0u);
@@ -812,7 +860,7 @@ struct Checker : Solver {
         return p.kind == TY_IMPL ? 1 : p.count;
     }
     // What is left of something that had no room
-    LX void clean() { cand_count = 0; from = alias = NONE; forget_bounds(); }
+    LX void clean() { cand_count = 0; from = alias = around = NONE; forget_bounds(); }
     // Returns the number of parts in `out`
     LX u32 check(u32 at, const Question* q, u32 count, Checked& c, Part* out, u32 room) {
         const Snap s = snap();
@@ -836,7 +884,7 @@ struct Checker : Solver {
                 if (q[i].assoc == NONE) goal(b, NONE);
                 else { const u32 p = term(TY_PROJECTION, q[i].assoc, 1); a[t[p].first] = b; v = project(p); }
                 u32 x = run();
-                if (over) { x = 3; over = false; lacked = true; }
+                if (over) { x = 3; over = false; lacked = true; if (r->size < BIG_ROOM) { undo(here); break; } }
                 c.bits[i / 16] |= x << (2 * (i % 16));
                 if (v != NONE && x == R_YES) size += write(v, out + size, room - size);
                 undo(here);
