@@ -151,6 +151,7 @@ Not done:
 
 - [ ] Run these passes on the GPU (see below)
 - [ ] Optimize across crates (LTO), which is ignored with a warning
+- [ ] Merge functions with the same code (section 5.3)
 - [ ] Unroll loops
 - [ ] Use vector instructions for ordinary loops (automatic vectorization)
 
