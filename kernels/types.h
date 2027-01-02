@@ -363,7 +363,8 @@ struct Types : Bodies {
         fill(j, open, thing, NONE, term(j), out, count);
         main(TY_PROJECTION, thing, out, count);
     }
-    LX void path(u32 j) {
+    // drop: how many names at the end are left out
+    LX void path(u32 j, u32 drop = 0) {
         Answer a = answers[j];
         Segment p[32];
         u32 count = 0, traits = 0, k = from(j), as = NONE;
@@ -378,7 +379,8 @@ struct Types : Bodies {
             for (u32 c = j; c > first(j); c = before(c - 1) + 1) qself = c - 1;
             if (qself != NONE && kind(qself) == N_GROUP && nodes[qself].end == IN_MADE_PATH) { u32 x[MAX_ARGS]; qself = children(qself, x) ? x[0] : NONE; }
         } else segments(k, p, count);
-        if (!count || left) { main(TY_NONE); return; }
+        if (count <= drop || left) { main(TY_NONE); return; }
+        count -= drop; a.rest -= drop;
         const Segment& last = p[count - 1];
         if (a.kind == A_TYPE_ONLY && qself != NONE && a.rest == 1) { // <T>::Name
             const u32 q = peel(qself);
@@ -810,8 +812,10 @@ struct Types : Bodies {
     LX bool used_in_type(u32 j) const { while (above(j) != NONE && (kind(above(j)) == E_BLOCK || kind(above(j)) == N_BLOCK || kind(above(j)) == E_CONST_BLOCK)) j = above(j); return in_type(j); }
     LX bool in_type(u32 j) const { const u32 p = above(j), k = p == NONE ? (u32)N_ITEM : kind(p); return (k >= Y_SLICE && k <= Y_VARIADIC) || k == N_BOUND || k == N_GENERIC; }
 
+    // Whether an expression can be T::Name::value, where T::Name is needed as a type
+    LX static bool has_front(const Answer& a) { return ((a.kind == A_PARAM || a.kind == A_SELF) && a.rest == 2) || (a.kind == A_THING && a.rest == 1); }
     // Also the types in bodies, see infer.h
-    LX static bool has_signature(u32 k) { return k == N_ITEM || k == N_FIELD || k == N_BOUND || (k >= Y_SLICE && k <= Y_VARIADIC); }
+    LX static bool has_signature(u32 k, const Answer& a) { return (k == E_PATH && has_front(a)) || k == N_ITEM || k == N_FIELD || k == N_BOUND || (k >= Y_SLICE && k <= Y_VARIADIC); }
     // extra: the first of its other terms
     LX static u32 signature(u32 k, u32 main, u32 extra) { return k == N_BOUND ? extra : main; }
     // The terms of node j: its main one, and as many others as it needs
@@ -877,6 +881,7 @@ struct Types : Bodies {
         case E_UNARY: if (at(from(j)) == '-' && j > first(j)) { main(TY_MINUS, 0, term(j - 1)); return; } break;
         case E_PATH: {
             const Answer a = answers[j];
+            if (has_front(a) && !used_in_type(j)) { if (a.kind != A_THING || kind_of(a.value) == INFO_ASSOCIATED) path(j, 1); else main(TY_NONE); return; }
             if (a.kind == A_PARAM && !a.rest && l.param_node[a.value] != NONE) same(term(l.param_node[a.value])); else lower_constant(j);
             return;
         }

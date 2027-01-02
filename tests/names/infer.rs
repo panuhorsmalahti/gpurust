@@ -557,3 +557,18 @@ mod taken {
     fn constant(x: u32) -> u32 { (const { 3 + 4 }) + x + const { let y = 5; y } }
     fn text(s: &str) -> u8 { match s.to_lowercase().as_ref() { "upper" => 1, "camel" | "kebab" => 2, _ => 3 } }
 }
+// Names in associated types
+mod fronts {
+    use std::{borrow::Cow, ops::Add};
+    trait Unsigned { const U64: u64; const LEN: usize; fn new(x: u8) -> Self; type Next: Unsigned; }
+    trait Sized2: Sized { type Size: Unsigned + Copy; type Seed: Default + AsMut<[u8]>; type List<T>: Default + Extend<T>;
+        fn own() -> u64 { let n = Self::Size::U64; n * 2 + <Self::Size as Unsigned>::Next::U64 }
+        fn seed(x: u64) -> Self::Seed { let mut seed = Self::Seed::default(); for c in seed.as_mut().chunks_exact_mut(4) { c[0] = 1; } seed }
+        fn list() -> usize { let mut l = Self::List::<u16>::default(); l.extend([1, 2]); 3 + Self::Size::LEN }
+    }
+    struct Four; impl Unsigned for Four { const U64: u64 = 4; const LEN: usize = 4; fn new(_: u8) -> Self { Four } type Next = Four; }
+    impl Clone for Four { fn clone(&self) -> Self { *self } } impl Copy for Four {}
+    impl Sized2 for u8 { type Size = Four; type Seed = [u8; 4]; type List<T> = Vec<T>; fn own() -> u64 { let s = Self::Size::new(3); let t = Self::Seed::default(); Self::Size::U64 + t.len() as u64 } }
+    fn param<T: Sized2, U: Add<Output = T>>(a: U, b: U) -> T::Size { let x = <U as Add>::Output::own() + T::Size::U64; let y = T::Size::new(9); let z = y; let _ = a + b; y }
+    fn owned<C: ToOwned<Owned: Default>>() -> Cow<'static, C> { let o = C::Owned::default(); Cow::Owned(o) }
+}

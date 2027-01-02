@@ -250,9 +250,9 @@ extern "C" __global__ void t_lower(const Input* in, const Meaning* known, const 
     if (!terms) { term_at[j] = r.made; arg_at[j] = r.used; }
     if (r.left) *left = 1;
 }
-extern "C" __global__ void t_write(const Node* nodes, u32 count, u32 first_node, const Term* terms, const u32* args, const u32* term_at, u32 first_extra, u32* at, Part* out) {
+extern "C" __global__ void t_write(const Node* nodes, u32 count, u32 first_node, const Term* terms, const u32* args, const u32* term_at, u32 first_extra, u32* at, Part* out, const Answer* answers) {
     const u32 j = self();
-    if (j >= count || !Types::has_signature(nodes[j].kind)) return;
+    if (j >= count || !Types::has_signature(nodes[j].kind, answers[j])) return;
     Writer x;
     x.terms = terms; x.args = args;
     const u32 size = x.write(Types::signature(nodes[j].kind, first_node + j, first_extra + term_at[j]), out ? out + at[j] : nullptr);

@@ -473,7 +473,7 @@ static bool lower_types(const Bodies& b, const Answer* answers, const u32* node_
     x.terms = r.terms; x.args = r.args;
     for (u32 pass = 0; pass < 2; pass++) {
         u32 at = 0;
-        for (u32 j = 0; j < count; j++) { o.at[j] = at; if (Types::has_signature(r.kind(j))) at += x.write(Types::signature(r.kind(j), r.term(j), term_at[j]), pass ? out.data() + at : nullptr); }
+        for (u32 j = 0; j < count; j++) { o.at[j] = at; if (Types::has_signature(r.kind(j), r.answers[j])) at += x.write(Types::signature(r.kind(j), r.term(j), term_at[j]), pass ? out.data() + at : nullptr); }
         o.at[count] = at;
         out.resize(at);
     }

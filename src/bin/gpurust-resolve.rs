@@ -1054,7 +1054,7 @@ impl Compare {
         for (j, n) in nodes.iter().enumerate() {
             let (a, b) = (r.signature_at[j] as usize, r.signature_at[j + 1] as usize);
             if a == b { continue }
-            if (50..70).contains(&n.kind) { continue } // types in bodies
+            if n.kind < 70 { continue } // types in bodies, and those in front of names there
             if n.kind == 101 {
                 let all = &r.signatures[a..b];
                 let i = r.bodies.len().min(j);

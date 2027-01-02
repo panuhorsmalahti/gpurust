@@ -424,7 +424,7 @@ struct Infer : Solver {
     LX_NOINLINE u32 value(u32 j) {
         const Answer& p = f->answers[j];
         was_const = false;
-        if (p.rest) return p.rest == 1 ? of_type(j) : 0;
+        if (p.rest) return p.rest == 1 || Types::has_front(p) ? of_type(j) : 0;
         if (p.kind == A_PARAM) { // a constant
             const u32 n = f->l.param_node[p.value];
             for (u32 c = n == NONE ? NONE : kids(n); c != NONE; c = tree.next[c]) if (is_type(kind(c))) return read_at(f->place(c), NONE);
@@ -470,6 +470,8 @@ struct Infer : Solver {
     // --- members ---
     // The names of a path, where the last one needs the type before it
     struct Path { u32 count, name, before, type, trait; }; // words of the last two names. type: that the name is looked for in, or 0. trait: if it says which one
+    LX bool is_associated(const Answer& x) const { return x.kind == A_THING && x.rest == 1 && f->kind_of(x.value) == INFO_ASSOCIATED; }
+    LX u32 front(u32 j) { const u32 x = written_type(j); return t[x].kind == TY_CONST || t[x].kind == TY_NONE ? 0 : x; }
     LX_NOINLINE Path path_of(u32 j) {
         u32 p[32], count = 0, start = 0, as = NONE;
         bool too_long = false;
@@ -482,12 +484,14 @@ struct Infer : Solver {
         if (!q.count) return q;
         if (typed) {
             const u32 c = kids(j);
+            if (count == 2 && is_associated(x)) { q.type = front(j); return q; } // <T as Trait>::Name::value
             if (count != 1 || c == NONE || !is_type(kind(c))) { q.count = 0; return q; }
             q.type = written_type(c);
             if (as != NONE) { if (x.kind == A_THING) q.trait = x.value; else q.count = 0; }
             return q;
         }
         if (count < 2) { q.count = 0; return q; }
+        if (x.kind != A_THING && Types::has_front(x)) { q.type = front(j); return q; }
         if (x.kind == A_SELF) { q.type = self_type(x.value); return q; }
         if (x.kind == A_PARAM) { const u32 n = f->l.param_node[x.value]; q.type = n == NONE ? 0 : make(TY_PARAM, f->param_number(n)); return q; }
         if (x.kind != A_THING || (x.value >= w.foreign && (x.value - w.foreign) & 1)) { q.count = 0; return q; }
