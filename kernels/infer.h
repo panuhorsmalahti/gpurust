@@ -52,6 +52,7 @@ struct Flatten : LocalFacts {
         }
         return NONE;
     }
+    LX u32 outer_of(u32 j) const { return kind(j) == N_ITEM ? outer(j) : NONE; }
     // Whether node j is a member of a trait or an impl without one
     LX_NOINLINE bool is_member(u32 j) const {
         const u32 k = item_kind(j), in = kind(j) == N_ITEM ? outer(j) : NONE;

@@ -13,7 +13,7 @@ enum {
     TY_ASYNC,             // a block. args: only the result
 };
 enum FactFlags : u32 { W_INT = 1, W_FLOAT = 2, W_STR = 4, W_STRUCT = 8, W_ADT = 16, W_PHANTOM = 32, W_EXTERN_TYPE = 64, W_TRAIT = 128, W_AUTO = 256, W_TRAIT_ALIAS = 512, W_DERIVE = 1024 /* value: the trait */, W_OPAQUE = 2048, W_ASYNC = 4096,
-    W_VARIANT = 8192 /* value: the enum */, W_VALUE = 16384 /* functions, constants and so on. value: their type */, W_UNION = 32768, W_CONST = 65536, W_ALIAS = 131072 /* value: what it is */ };
+    W_VARIANT = 8192 /* value: the enum */, W_VALUE = 16384 /* functions, constants and so on. value: their type */, W_UNION = 32768, W_CONST = 65536, W_ALIAS = 131072 /* value: what it is */, W_FUNDAMENTAL = 262144 /* Box and Pin, which count as what is in them */ };
 // Traits and others that the language knows, by their place in World::lang
 enum Lang : u32 { L_SIZED, L_META_SIZED, L_POINTEE_SIZED, L_COPY, L_CLONE, L_FN_ONCE, L_FN_MUT, L_FN, L_OUTPUT, L_TUPLE, L_POINTEE, L_METADATA, L_DISCRIMINANT_KIND, L_DISCRIMINANT, L_DESTRUCT,
     L_UNSIZE, L_FN_PTR, L_FUTURE, L_FUTURE_OUTPUT, L_USIZE, L_U8,

@@ -291,12 +291,23 @@ impl Other {
             DefKind::Struct | DefKind::Enum | DefKind::Union => {
                 let d = tcx.adt_def(id);
                 f.value = self.def(tcx, id);
-                f.flags = 16 | match kind { DefKind::Struct => 8, DefKind::Union => 32768, _ => 0 } | if d.is_phantom_data() { 32 } else { 0 };
+                f.flags = 16 | match kind { DefKind::Struct => 8, DefKind::Union => 32768, _ => 0 } | if d.is_phantom_data() { 32 } else { 0 } | if d.is_fundamental() { 262144 } else { 0 };
                 (f.list, f.list_count) = self.fields(tcx, id, d.all_fields());
             }
             DefKind::Trait | DefKind::TraitAlias => {
                 f.flags = 128 | if kind == DefKind::TraitAlias { 512 } else if tcx.trait_is_auto(id) { 256 } else { 0 };
                 f.value = self.def(tcx, id);
+                // Its items, see TraitItem in kernels/checks.h
+                let mut items = vec![];
+                for i in tcx.associated_items(id).in_definition_order() {
+                    let Some(name) = i.opt_name() else { continue };
+                    let h = name_hash(name.as_str());
+                    let params = tcx.generics_of(i.def_id).own_params.iter().filter(|p| !matches!(p.kind, ty::GenericParamDefKind::Lifetime | ty::GenericParamDefKind::Type { synthetic: true, .. })).count() as u32;
+                    let kind = match i.tag() { ty::AssocTag::Fn => i.is_method() as u32 * 8 | (tcx.fn_sig(i.def_id).skip_binder().inputs().skip_binder().len() as u32) << 12, ty::AssocTag::Const => 1, ty::AssocTag::Type => 2 };
+                    items.extend([h as u32, (h >> 32) as u32, kind | i.defaultness(tcx).has_value() as u32 * 4 | (params & 255) << 4]);
+                }
+                (f.list, f.list_count) = self.list(items);
+                f.list_count /= 3;
             }
             DefKind::AssocTy => if matches!(tcx.def_kind(tcx.parent(id)), DefKind::Trait) && tcx.associated_item(id).defaultness(tcx).has_value() { let t = self.ty(tcx, id, tcx.type_of(id).skip_binder()); f.value = self.place(t) },
             DefKind::OpaqueTy => (),
@@ -921,6 +932,23 @@ impl Compare {
             asked.iter().map(|(m, n)| Query { name: name_hash(n), module: *m, pad: 0 }).collect()
         });
         let Some(mut r) = resolved else { println!("left to rustc"); return 1 };
+        let errors = |r: &Resolved| {
+            let mut all: Vec<(u32, u32, usize, usize)> = r.found.iter().map(|e| {
+                let byte = world.words[parsed.2.nodes[e.node as usize].start as usize + from].start;
+                let (file, start) = world.text.starts.iter().enumerate().take_while(|s| *s.1 <= byte).last().unwrap();
+                (e.node, e.part, file, world.text.bytes[*start as usize..byte as usize].iter().filter(|b| **b == b'\n').count() + 1)
+            }).collect();
+            all.sort();
+            all
+        };
+        if !self.cpu && std::env::var_os("CHECK").is_some() {
+            let g = GpuNames::new().unwrap_or_else(|e| fail(e));
+            let Some(g) = g.resolve(&world.text, &world.words, from, &world.crates, &other.all, Some(&bodies), &[]).unwrap_or_else(|e| fail(e)) else { fail("left to rustc on the GPU") };
+            if errors(&g) != errors(&r) { println!("other errors on the GPU: {:?}", errors(&g)); return 2 }
+        }
+        let found_errors = errors(&r);
+        for (_, code, file, line) in &found_errors { println!("error[E{code:04}] in file {file}, line {line}") }
+        if std::env::var_os("CHECK").is_some() { return !found_errors.is_empty() as i32 }
         // Those in bodies are found without the parser.
         let mut syntax = 0;
         let found: BTreeSet<u32> = r.items.iter().filter(|i| !matches!(i.kind, 0 | 1 | 19 | 20)).map(|i| i.start).collect();
@@ -956,7 +984,7 @@ impl Compare {
                 println!("signature of {}: {:?} on the GPU, or {:?}", concat(&world.text, &parsed.0[n.start as usize..(n.end as usize).min(n.start as usize + 60)]), of(&g), of(&r));
             }
             for (what, same) in [("items", g.items == r.items), ("modules", g.scopes == r.scopes && g.item_scope == r.item_scope && g.own_scope == r.own_scope), ("entries", g.entries == r.entries),
-                ("types in bodies", other_types == 0), ("imports", g.meanings == r.meanings), ("names", g.answers == r.answers), ("macros", g.rules == r.rules), ("variables", g.bindings == r.bindings), ("paths", g.bodies == r.bodies), ("signatures", g.signatures == r.signatures && g.signature_at == r.signature_at), ("traits", same_checks(&g, &r)), ("rounds", g.rounds == r.rounds)] { if !same { fail(format!("DIFFERENT {what} on the GPU")) } }
+                ("types in bodies", other_types == 0), ("errors", errors(&g) == found_errors), ("imports", g.meanings == r.meanings), ("names", g.answers == r.answers), ("macros", g.rules == r.rules), ("variables", g.bindings == r.bindings), ("paths", g.bodies == r.bodies), ("signatures", g.signatures == r.signatures && g.signature_at == r.signature_at), ("traits", same_checks(&g, &r)), ("rounds", g.rounds == r.rounds)] { if !same { fail(format!("DIFFERENT {what} on the GPU")) } }
         }
         let mut path = vec![String::from("?"); r.scopes.len()];
         path[other.all.scopes.len()] = "crate".into();
@@ -1184,7 +1212,7 @@ impl Compare {
             // In x.0.1, the word is 0.1.
             let end = if n.kind == 23 && bytes[last.start as usize] == b'.' { let w = parsed.0[n.end as usize]; w.start + bytes[w.start as usize..].iter().position(|b| *b == b'.').unwrap() as u32 } else { last.end };
             (n.kind, world.words[n.start as usize + from].start, end) }, &|t: &[Part]| show(t, &mut 0, &called_here));
-        let wrong_types = wrong_bodies + wrong_traits + only_rustc.len().max(only_here.len()) + conditions_bad + usize::from(later > allowed);
+        let wrong_types = wrong_bodies + wrong_traits + only_rustc.len().max(only_here.len()) + conditions_bad + usize::from(later > allowed) + found_errors.len();
         let (mut ours, mut also): (Listed, BTreeSet<(String, String)>) = Default::default();
         for ((m, name), (a, several)) in asked.iter().zip(&r.answers) {
             for s in 0..3 {

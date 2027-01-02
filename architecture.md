@@ -328,7 +328,8 @@ First collect all item signatures, then check bodies in parallel, one per warp:
 - [x] Bodies on the GPU. Of 63,334 in the 96 crates, about 440 need more time or memory than a GPU thread gets and go to the CPU
 - [ ] Making it faster than one core of the CPU, which it is not yet
 - [ ] Impls and bodies that derive macros and proc macros make
-- [ ] Checks that reject invalid code: missing trait items, overlapping impls, visibility, `unsafe`, exhaustive `match`
+- [x] Checks of items: missing, unknown and duplicate items of impls, impls for types and traits of other crates, unconstrained parameters, numbers of arguments for types and traits
+- [ ] Other checks that reject invalid code: lifetimes in arguments, overlapping impls, visibility, `unsafe`, exhaustive `match`, and errors in bodies
 - [ ] Using the results in builds, with rustc for what exceeds a limit
 
 Borrow checking is separate ([6.5](#65-borrow-checking-and-const-evaluation)).

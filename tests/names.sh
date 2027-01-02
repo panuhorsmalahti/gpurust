@@ -36,3 +36,15 @@ compare macros_dep tests/macros_dep.rs 2018 --crate-type=lib
 compare macros_user tests/macros_user.rs 2021 --extern "macros_dep=$out/libmacros_dep-1.rmeta"
 compare syntax tests/syntax.rs 2018
 compare threads tests/run/threads.rs 2021
+# Errors: each on the line that says so
+rejects() { # name, file, edition
+    local name=$1 base="$out/$1"
+    printf '%s\n' "$here" --crate-name "$1" --edition="$3" -C extra-filename=-1 "$2" > "$base.args"
+    echo "$cfg" > "$base.cfg"
+    CHECK=1 "target/${GPURUST_BUILD:-debug}/gpurust-resolve" $flags "$base" "${std[@]}" > "$out/$name.txt" 2>&1 && { echo "$2 has no errors"; exit 1; }
+    sed -n 's/^error\[\(E[0-9]*\)\] in file [0-9]*, line \([0-9]*\)$/\2 \1/p' "$out/$name.txt" | sort > "$out/$name.found"
+    grep -n '//~ E' "$2" | sed 's/^\([0-9]*\):.*\/\/~ /\1 /' | awk '{ for (i = 2; i <= NF; i++) print $1, $i }' | sort > "$out/$name.expected"
+    diff "$out/$name.expected" "$out/$name.found" || { grep -v "^error.E" "$out/$name.txt" | head; echo "$2 is DIFFERENT"; exit 1; }
+    echo "$2: $(wc -l < "$out/$name.found") errors, as expected"
+}
+rejects names_errors tests/names/errors.rs 2021

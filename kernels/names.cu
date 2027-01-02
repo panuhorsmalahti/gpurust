@@ -1,5 +1,6 @@
 // Resolves the imports of a crate on the GPU. The code is in resolve.h, which the CPU uses as well.
 #include "inputs.h"
+#include "checks.h"
 #include "chain.h"
 #define FAN 16u
 using namespace on_gpu;
@@ -439,4 +440,19 @@ extern "C" __global__ void i_check(const Input* in, const Meaning* known, const 
             if (at < k->out_room) out[at] = y;
         }
     }
+}
+
+extern "C" __global__ void c_outer(const Input* in, const Meaning* known, const BodiesInput* b, const TypesInput* x, const SolveInput* s, u32* up) {
+    const u32 j = self();
+    if (j < b->node_count) up[j] = flatten(*in, known, *b, *x, *s).outer_of(j);
+}
+// --- errors --- state: how many there are. Those that do not fit in out are only counted.
+extern "C" __global__ void c_check(const Input* in, const Meaning* known, const BodiesInput* b, const TypesInput* x, const SolveInput* s, const InferInput* o, u32* state, Checked* out, u32 room, const u32* item_head, const u32* item_next) {
+    const u32 j = self();
+    if (j >= b->node_count) return;
+    Checks c;
+    (Flatten&)c = flatten(*in, known, *b, *x, *s);
+    c.tree = o->tree; c.world = &s->world; c.inside = {item_head, item_next, nullptr};
+    c.check(j);
+    for (u32 k = 0; k < c.n; k++) { const u32 at = atomicAdd(state, 1); if (at < room) out[at] = {c.where[k], c.code[k], 0, {}, 0, 0}; }
 }

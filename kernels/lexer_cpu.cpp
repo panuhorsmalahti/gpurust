@@ -1,6 +1,7 @@
 #include <cstring>
 // The lexer for the CPU, for differential testing.
 #include "inputs.h"
+#include "checks.h"
 #include <algorithm>
 #include <vector>
 
@@ -306,6 +307,7 @@ struct Asked {
     const Part* parts; const Fact* facts; const u32* lists; const Impl* impls; const u32* lang; const Question* questions; u32 part_count, list_count, impl_count, question_count;
     const Member* members; u64 member_count;
     void *typed_to, *typed_parts_to; // of nodes in bodies
+    void* found_to;                  // errors: a node, and the code as part
     void *to, *parts_to; void (*keep)(void* to, const Checked* c, u32 count); void (*keep_parts)(void* to, const Part* p, u32 count);
 };
 // Checks what s_check left. used: how many parts there are already
@@ -373,6 +375,15 @@ static void infer_types(const LocalFacts& facts, const World& world, const Asked
     Infer x;
     x.m = {members.data(), member_head.data(), member_next.data(), buckets, traits.data(), trait_head.data(), trait_next.data(), trait_buckets};
     x.tree = {head.data(), next.data(), named.data()};
+    Checks c;
+    (Flatten&)c = r;
+    c.tree = x.tree; c.world = &world;
+    std::vector<u32> items, item_head(nodes, NONE), item_next(nodes, NONE);
+    for (u32 j = 0; j < nodes; j++) if (r.outer_of(j) != NONE) items.push_back(j);
+    std::sort(items.begin(), items.end(), [&](u32 a, u32 b) { return r.from(a) != r.from(b) ? r.from(a) > r.from(b) : a > b; });
+    for (u32 j : items) { u32& h = item_head[r.outer_of(j)]; item_next[j] = h; h = j; }
+    c.inside = {item_head.data(), item_next.data(), nullptr};
+    for (u32 j = 0; j < nodes; j++) { c.check(j); for (u32 k = 0; k < c.n; k++) { const Checked y = {c.where[k], c.code[k], 0, {}, 0, 0}; o.keep(o.found_to, &y, 1); } }
     std::vector<u32> jobs;
     for (u32 j = 0; j < nodes; j++) if (r.body_of(x.tree, j) != NONE) jobs.push_back(j);
     check_bodies(x, r, world, jobs.data(), (u32)jobs.size(), o.keep, o.typed_to, o.keep_parts, o.typed_parts_to);
