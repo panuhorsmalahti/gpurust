@@ -143,11 +143,11 @@ struct Around { items: *const Item, around: *const u32, count: u32, at: *const u
 /// As in `kernels/resolve.h`
 /// Errors in bodies come between the types of their nodes, marked as in kernels/infer.h
 fn take_errors(items: &[Item], typed: &mut Vec<Checked>, found: &mut Vec<Checked>) {
-    found.extend(typed.iter().filter(|c| c.flags & 16 != 0).map(|c| Checked { flags: 0, types: 0, ..*c }));
+    found.extend(typed.iter().filter(|c| c.flags & 16 != 0).map(|c| Checked { flags: c.flags / 32, types: 0, ..*c }));
     typed.retain(|c| c.flags & 16 == 0);
     // A macro that is not expanded can make any name and any impl.
     const MACRO_CALL: u32 = 17;
-    if items.iter().any(|i| i.kind == MACRO_CALL) { found.retain(|c| !matches!(c.part, 271 | 277 | 404 | 405 | 422 | 423 | 425 | 432 | 433 | 531 | 532 | 573 | 574)) }
+    if items.iter().any(|i| i.kind == MACRO_CALL) { found.retain(|c| !matches!(c.part, 271 | 277 | 599 | 404 | 405 | 422 | 423 | 425 | 432 | 433 | 531 | 532 | 573 | 574)) }
 }
 
 pub fn name_hash(name: &str) -> u64 {

@@ -339,7 +339,7 @@ static void check_bodies(Infer& x, const Flatten& r, const World& world, const u
     u32 all = 0;
     for (u32 k = 0; k < count; k++) {
         if (!x.body(world, &room, jobs[k])) continue;
-        for (u32 c = 0; c < x.wrong_count; c++) { const Checked y = {x.wrong_node[c], x.wrong_code[c], Infer::IS_ERROR, {}, all, 0}; keep(to, &y, 1); }
+        for (u32 c = 0; c < x.wrong_count; c++) { const Checked y = {x.wrong_node[c], x.wrong_code[c], x.wrong_flags[c], {}, all, 0}; keep(to, &y, 1); }
         for (u32 c = x.last_seen; c != NONE; c = seen[c]) {
             Checked y = {c, x.broken, 0, {}, all, 0};
             if (!x.broken) y.type_count = x.write(x.look(type_of[c]), room.out, room.out_room());

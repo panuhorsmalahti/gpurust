@@ -655,3 +655,5 @@ mod written {
         let f = <char as Qp<u8>>::one(1, 2, 3i8); let g = <char as Qp<_, u32>>::one(1, 2, 'a'); let h = Qp::<u16, _>::two(&'a'); let i = <char as Qp<u16, u32>>::two(&g); let j = <char as Qp<u8>>::one::<char>(1, 2, 'a'); g }
     pub trait Make { type Made; type Kept; fn make(self) -> Self::Made; } pub struct Two<A, B> { a: A, b: B } impl<X: Clone> Make for Vec<X> { type Made = Two<Self, u8>; type Kept = (); fn make(self) -> Self::Made { let Self::Made { a, b: _ } = Self::Made { a: self.clone(), b: 1 }; Self::Made { b: 2, a } } }
 }
+macro_rules! from_to { ($a:literal, $b:expr) => { { let mut v = Vec::new(); for i in $a .. $b { v.push(i); } let w = ..$b; let x = $a..; v.len() } }; }
+fn ranges_in_macros() { let a = from_to!(3, 5); let b = from_to!(-3, 2 + 2); }

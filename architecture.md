@@ -348,8 +348,8 @@ First collect all item signatures, then check bodies in parallel, one per warp:
 - [ ] Impls and bodies that derive macros and proc macros make
 - [x] Checks of items: missing, unknown and duplicate items of impls, impls for types and traits of other crates, unconstrained and unused parameters, numbers of arguments for types and traits, names that are there twice, and overlapping impls
 - [x] Names in paths and imports that stand for nothing, for something else, or for something private
-- [x] Errors in bodies: types that do not fit, and traits that a type does not have. Crates with `#![feature(..)]` are left out, as unstable features have rules that are not known here
-- [ ] Other checks that reject invalid code: lifetimes in arguments, visibility, `unsafe`, exhaustive `match`, and unknown methods and fields, wrong numbers of arguments and missing fields in bodies
+- [x] Errors in bodies: types that do not fit, traits that a type does not have, unknown methods and fields, missing fields, wrong numbers of arguments, and operators that a type does not have. Crates with `#![feature(..)]` are left out, as unstable features have rules that are not known here
+- [ ] Other checks that reject invalid code: lifetimes in arguments, visibility of methods, `unsafe`, and exhaustive `match`
 - [ ] Using the results in builds, with rustc for what exceeds a limit
 
 Borrow checking is separate ([6.5](#65-borrow-checking-and-const-evaluation)).

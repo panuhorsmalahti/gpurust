@@ -431,7 +431,7 @@ extern "C" __global__ void i_check(const Input* in, const Meaning* known, const 
         room.until = clock64() + k->cycles;
         if (!c.body(s->world, &room, jobs[i])) continue;
         if (c.lacked || c.broken) { again[atomicAdd(&state[3], 1)] = jobs[i]; continue; }
-        for (u32 q = 0; q < c.wrong_count; q++) { const u32 at = atomicAdd(&state[2], 1); if (at < k->out_room) out[at] = {c.wrong_node[q], c.wrong_code[q], Infer::IS_ERROR, {}, 0, 0}; }
+        for (u32 q = 0; q < c.wrong_count; q++) { const u32 at = atomicAdd(&state[2], 1); if (at < k->out_room) out[at] = {c.wrong_node[q], c.wrong_code[q], c.wrong_flags[q], {}, 0, 0}; }
         for (u32 j = c.last_seen; j != NONE; j = o->seen[j]) {
             Checked y = {j, c.broken, 0, {}, 0, 0};
             if (!c.broken) y.type_count = c.write(c.look(o->type_of[j]), room.out, room.out_room());

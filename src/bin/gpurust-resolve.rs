@@ -333,15 +333,15 @@ impl Other {
             let kind = tcx.def_kind(*id);
             if !matches!(kind, DefKind::AssocFn | DefKind::AssocConst { .. }) { continue }
             let name = name_hash(tcx.item_name(*id).as_str());
-            if !self.wanted.contains(&name) || !(of_trait || tcx.visibility(*id).is_public()) { continue }
-            if tcx.lookup_stability(*id).is_some_and(|s| s.is_unstable() && !tcx.features().enabled(s.feature)) { continue }
+            if !self.wanted.contains(&name) { continue }
+            let hidden = !(of_trait || tcx.visibility(*id).is_public()) || tcx.lookup_stability(*id).is_some_and(|s| s.is_unstable() && !tcx.features().enabled(s.feature));
             let (mut self_type, mut key) = (NONE, 0);
             if !of_trait {
                 let t = self.ty(tcx, of, tcx.type_of(of).skip_binder());
                 self_type = self.place(t);
                 key = impl_key(self.types.world.parts[self_type as usize]);
             }
-            let flags = if kind == DefKind::AssocFn { tcx.associated_item(*id).is_method() as u32 } else { 2 };
+            let flags = if kind == DefKind::AssocFn { tcx.associated_item(*id).is_method() as u32 } else { 2 } | if hidden { 4 } else { 0 };
             let m = Member { name, thing: self.def(tcx, *id), of: if of_trait { self.def(tcx, of) } else { NONE }, self_type, key, place: NONE, flags };
             self.types.world.members.push(m);
         }
